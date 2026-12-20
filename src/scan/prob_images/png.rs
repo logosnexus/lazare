@@ -81,17 +81,25 @@ fn be32(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
-/// Bytes the decoder holds for the image whose `IHDR` is in `head`.
-pub(in crate::scan) fn store_bytes(head: &[u8]) -> Option<u64> {
+/// D-306: the row length the `IHDR` in `head` declares.
+pub(in crate::scan) fn head_row_bytes(head: &[u8]) -> Option<usize> {
     if head.get(..8)? != SIGNATURE || head.get(12..16)? != b"IHDR" {
         return None;
     }
-    let ihdr = parse_ihdr(head.get(16..29)?)?;
-    Some(
-        (ihdr.row_bytes as u64)
-            .saturating_mul(4)
-            .saturating_add((WINDOW + std::mem::size_of::<DecompressorOxide>()) as u64 * 2),
-    )
+    Some(parse_ihdr(head.get(16..29)?)?.row_bytes)
+}
+
+/// D-306: what one decoder, or one of its snapshots, holds for rows of
+/// `row_bytes`: the two rows, the inflate window and state, and the
+/// struct itself.
+pub(in crate::scan) fn decoder_bytes(row_bytes: usize) -> u64 {
+    (row_bytes as u64)
+        .saturating_mul(2)
+        .saturating_add(
+            (WINDOW + std::mem::size_of::<DecompressorOxide>() + std::mem::size_of::<PngDecoder>())
+                as u64,
+        )
+        .saturating_add(64)
 }
 
 fn parse_ihdr(body: &[u8]) -> Option<Ihdr> {
@@ -442,8 +450,18 @@ impl super::ClusterDecoder for PngDecoder {
     }
 
     fn held_bytes(&self) -> u64 {
-        (WINDOW + std::mem::size_of::<DecompressorOxide>() + self.cur.len() + self.prev.len())
-            as u64
+        // D-306: every allocation of the decoder, so that a snapshot (a
+        // clone) is counted at what it really holds.
+        (std::mem::size_of::<Self>()
+            + std::mem::size_of::<DecompressorOxide>()
+            + self.window.capacity()
+            + self.cur.capacity()
+            + self.prev.capacity()
+            + self.ihdr_bytes.capacity()) as u64
+    }
+
+    fn snap_bytes(snap: &PngDecoder) -> u64 {
+        super::ClusterDecoder::held_bytes(snap)
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Step {

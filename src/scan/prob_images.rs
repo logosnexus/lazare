@@ -113,8 +113,10 @@ pub(super) trait ClusterDecoder {
     fn commit(&mut self);
     /// No snapshot older than `snap` will be restored again.
     fn forget_before(&mut self, _snap: &Self::Snap) {}
-    /// Memory the decoder holds now.
+    /// Memory the decoder holds now, its own allocations included.
     fn held_bytes(&self) -> u64;
+    /// D-306: memory one rollback point holds.
+    fn snap_bytes(snap: &Self::Snap) -> u64;
 }
 
 /// Where clusters are read from.
@@ -184,15 +186,49 @@ struct Run<'a, D: ClusterDecoder> {
     nodes: Vec<Node<D::Snap>>,
     /// Indices of the choice nodes that still hold a rollback point.
     choices: std::collections::VecDeque<usize>,
+    /// D-306: bytes the nodes' rollback points and alternatives hold.
+    heap: u64,
     stopped: bool,
 }
 
+/// D-306: what one node holds besides its own slot in `Run::nodes`.
+fn node_bytes<D: ClusterDecoder>(node: &Node<D::Snap>) -> u64 {
+    node.snap.as_ref().map_or(0, D::snap_bytes).saturating_add(
+        node.alts.as_ref().map_or(0, |alts| {
+            (alts.capacity() * std::mem::size_of::<Cand>()) as u64
+        }),
+    )
+}
+
 impl<D: ClusterDecoder> Run<'_, D> {
+    /// D-306: everything the search holds: the decoder, every rollback
+    /// point, the node list, the alternatives and the read buffer. The
+    /// reservation in `attempt_one` bounds this, not the decoder alone.
+    fn held(&self) -> u64 {
+        self.dec
+            .held_bytes()
+            .saturating_add(self.heap)
+            .saturating_add((self.nodes.capacity() * std::mem::size_of::<Node<D::Snap>>()) as u64)
+            .saturating_add(self.buf.capacity() as u64)
+            .saturating_add((self.choices.capacity() * std::mem::size_of::<usize>()) as u64)
+    }
+
+    fn push_node(&mut self, node: Node<D::Snap>) {
+        self.heap = self.heap.saturating_add(node_bytes::<D>(&node));
+        self.nodes.push(node);
+    }
+
+    fn pop_node(&mut self) -> Option<Node<D::Snap>> {
+        let node = self.nodes.pop()?;
+        self.heap = self.heap.saturating_sub(node_bytes::<D>(&node));
+        Some(node)
+    }
+
     /// Give up the oldest rollback points until the decoder fits its
     /// memory limit again; progressive JPEG refinement scans touch most
     /// blocks in every cluster, so their undo log outgrows the window.
     fn shrink(&mut self) {
-        while self.dec.held_bytes() > self.lim.max_held {
+        while self.held() > self.lim.max_held {
             let Some(oldest) = self.nodes.iter().position(|node| node.snap.is_some()) else {
                 return;
             };
@@ -217,7 +253,7 @@ impl<D: ClusterDecoder> Run<'_, D> {
         self.shrink();
         if self.found.feeds >= self.lim.max_feeds
             || Instant::now() >= self.lim.deadline
-            || self.dec.held_bytes() > self.lim.max_held
+            || self.held() > self.lim.max_held
             || self.stop.check()
         {
             self.stopped = true;
@@ -280,7 +316,7 @@ impl<D: ClusterDecoder> Run<'_, D> {
 
     fn push(&mut self, snap: D::Snap, cand: Cand, alts: Option<Vec<Cand>>, barrier: bool) {
         let is_choice = alts.is_some();
-        self.nodes.push(Node {
+        self.push_node(Node {
             snap: Some(snap),
             pos: cand.pos,
             cost: cand.cost,
@@ -312,7 +348,9 @@ impl<D: ClusterDecoder> Run<'_, D> {
 
     fn drop_snap(&mut self, index: usize) {
         if let Some(node) = self.nodes.get_mut(index) {
-            node.snap = None;
+            if let Some(snap) = node.snap.take() {
+                self.heap = self.heap.saturating_sub(D::snap_bytes(&snap));
+            }
         }
     }
 
@@ -373,7 +411,7 @@ impl<D: ClusterDecoder> Run<'_, D> {
         let mut points = 0usize;
         let mut popped = 0usize;
         let mut past_choice = false;
-        while let Some(mut node) = self.nodes.pop() {
+        while let Some(mut node) = self.pop_node() {
             while self
                 .choices
                 .back()
@@ -382,7 +420,7 @@ impl<D: ClusterDecoder> Run<'_, D> {
                 self.choices.pop_back();
             }
             if node.barrier || points >= WINDOW + DEPTH || self.nodes.is_empty() {
-                self.nodes.push(node);
+                self.push_node(node);
                 return Some(false);
             }
             // A kept contiguous cluster is reconsidered only right before
@@ -470,6 +508,7 @@ pub(super) fn search<D: ClusterDecoder>(
         found: Found::default(),
         nodes: Vec::new(),
         choices: std::collections::VecDeque::new(),
+        heap: 0,
         stopped: false,
     };
     let first = run.dec.snapshot();
@@ -478,7 +517,7 @@ pub(super) fn search<D: ClusterDecoder>(
         None if run.stopped => return Outcome::Stopped,
         _ => return Outcome::NotFound,
     }
-    run.nodes.push(Node {
+    run.push_node(Node {
         snap: Some(first),
         pos: head,
         cost: 0.0,
@@ -583,31 +622,88 @@ impl ClusterReader for SourceReader<'_> {
 /// segment is at most 64 KiB, so this covers some 250 segments of metadata.
 const MAX_HEAD_READ: usize = 16 << 20;
 
+/// What the head of one image says about its decoder (D-306).
+struct HeadNeed {
+    /// Bytes one decoder holds.
+    need: u64,
+    /// The PNG row length its `IHDR` declares (0 for a JPEG).
+    row: usize,
+}
+
 /// Bytes held in memory for the decoder of the file at `cand`, and the
 /// decoder's own limit. D-303: the head is read only up to the end of the
 /// candidate's extent, so an unallocated scan never reads allocated bytes.
-fn decoder_bytes(source: &dyn ImageSource, cand: &Candidate) -> Option<u64> {
+/// D-306: the head buffer (up to 16 MiB) is drawn from `--max-memory`.
+fn decoder_bytes(
+    ctx: &ReassemblyCtx<'_>,
+    cand: &Candidate,
+) -> std::result::Result<Option<HeadNeed>, BudgetWaitError> {
+    let source = ctx.source;
     let end = source.len().min(cand.extent_end);
     let avail = usize::try_from(end.saturating_sub(cand.offset)).unwrap_or(usize::MAX);
     let mut size = 64 * 1024;
     loop {
-        let mut head = vec![0u8; size.min(avail)];
-        read_exact_at(source, &mut head, cand.offset).ok()?;
+        let len = size.min(avail);
+        let _guard = match BudgetGuard::reserve_interruptible(
+            ctx.budget,
+            len as u64,
+            "reading an image-reassembly head",
+            ctx.stop,
+        ) {
+            Ok(guard) => guard,
+            Err(BudgetWaitError::TooLarge(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut head = Vec::new();
+        if head.try_reserve_exact(len).is_err() {
+            return Ok(None);
+        }
+        head.resize(len, 0);
+        if read_exact_at(source, &mut head, cand.offset).is_err() {
+            return Ok(None);
+        }
         match cand.kind {
-            FileType::Png => return png::store_bytes(&head),
+            FileType::Png => {
+                return Ok(png::head_row_bytes(&head).map(|row| HeadNeed {
+                    need: png::decoder_bytes(row),
+                    row,
+                }))
+            }
             FileType::Jpeg => match jpeg::store_bytes(&head) {
-                jpeg::Store::Needs(bytes) => return Some(bytes),
-                jpeg::Store::Unsupported => return None,
+                jpeg::Store::Needs(need) => return Ok(Some(HeadNeed { need, row: 0 })),
+                jpeg::Store::Unsupported => return Ok(None),
                 // D-179: metadata before the frame ran past the bytes read.
                 jpeg::Store::Truncated if head.len() < size || size >= MAX_HEAD_READ => {
-                    return None
+                    return Ok(None)
                 }
                 jpeg::Store::Truncated => size = size.saturating_mul(4).min(MAX_HEAD_READ),
             },
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 }
+
+/// D-306: rollback points one search keeps at most (the window, the
+/// choices and the node being decided).
+const MAX_SNAPSHOTS: u64 = (WINDOW + DEPTH + 3) as u64;
+
+/// D-306: what to reserve for the search of a decoder that needs `need`:
+/// the decoder and every rollback point it may keep. A JPEG snapshot is the
+/// small state, and its undo log can grow to twice the store; a PNG
+/// snapshot clones the whole decoder.
+fn search_reservation(kind: FileType, need: u64) -> u64 {
+    match kind {
+        FileType::Jpeg => need
+            .saturating_mul(3)
+            .saturating_add(MAX_SNAPSHOTS.saturating_mul(jpeg::SNAP_MAX_BYTES)),
+        _ => need.saturating_mul(MAX_SNAPSHOTS + 1),
+    }
+    .saturating_add(SEARCH_OVERHEAD)
+}
+
+/// D-306: the node list, the alternatives and the read buffer of one
+/// search, beyond the decoder and its snapshots.
+const SEARCH_OVERHEAD: u64 = 4 << 20;
 
 /// Inputs of the D-155 stage.
 pub(super) struct ReassemblyCtx<'a> {
@@ -743,9 +839,13 @@ fn attempt_one(
     warnings: &mut Vec<Warning>,
 ) -> Result<Attempt> {
     let opts = ctx.opts;
-    let Some(need) = decoder_bytes(ctx.source, cand) else {
-        return Ok(Attempt::Nothing);
+    let head = match decoder_bytes(ctx, cand) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(Attempt::Nothing),
+        Err(BudgetWaitError::Interrupted) => return Ok(Attempt::Stopped),
+        Err(error) => return Err(error.into()),
     };
+    let need = head.need;
     let limit = opts.max_validator_memory.min(ctx.budget.limit());
     if need > limit {
         warnings.push(Warning::new(
@@ -759,9 +859,10 @@ fn attempt_one(
         ));
         return Ok(Attempt::Nothing);
     }
-    // The decoder state plus its snapshots and undo log: room for one
-    // cluster that rewrites every block (a progressive refinement scan).
-    let held = need.saturating_mul(3).min(limit);
+    // D-306: the decoder, every snapshot and the search's own state. The
+    // search counts all of them against this reservation and gives up old
+    // rollback points, then the head, when they do not fit.
+    let held = search_reservation(cand.kind, need).min(limit);
     let decoder_guard = match BudgetGuard::reserve_interruptible(
         ctx.budget,
         held,
@@ -795,8 +896,9 @@ fn attempt_one(
             search(&mut dec, &reader, cand.offset, &lim, ctx.stop)
         }
         _ => {
-            let row = usize::try_from(need).unwrap_or(usize::MAX);
-            let mut dec = png::PngDecoder::new(row);
+            // D-306: the row the head's own IHDR declares; a decoder that
+            // meets a longer one refuses it.
+            let mut dec = png::PngDecoder::new(head.row);
             search(&mut dec, &reader, cand.offset, &lim, ctx.stop)
         }
     };
@@ -1070,12 +1172,9 @@ mod tests {
             kind,
         };
         let plain = MemSource::new(jpeg.clone());
-        let expected = decoder_bytes(&plain, &cand(FileType::Jpeg)).unwrap();
+        let expected = need_of(&plain, &cand(FileType::Jpeg)).unwrap();
         let source = MemSource::new(file.clone());
-        assert_eq!(
-            decoder_bytes(&source, &cand(FileType::Jpeg)),
-            Some(expected)
-        );
+        assert_eq!(need_of(&source, &cand(FileType::Jpeg)), Some(expected));
         assert_eq!(
             jpeg::store_bytes(&file[..64 * 1024]),
             jpeg::Store::Truncated
@@ -1085,7 +1184,129 @@ mod tests {
             extent_end: 128 * 1024,
             ..cand(FileType::Jpeg)
         };
-        assert_eq!(decoder_bytes(&source, &short), None);
+        assert_eq!(need_of(&source, &short), None);
+    }
+
+    /// D-306: a decoder whose state is small but whose rollback points are
+    /// large. Every cluster decodes; the tenth ends the file.
+    struct FatSnapshots {
+        fed: u32,
+    }
+
+    impl ClusterDecoder for FatSnapshots {
+        type Snap = (u32, Vec<u8>);
+        fn snapshot(&self) -> Self::Snap {
+            (self.fed, vec![0u8; 1 << 20])
+        }
+        fn restore(&mut self, snap: &Self::Snap) {
+            self.fed = snap.0;
+        }
+        fn feed(&mut self, _bytes: &[u8]) -> Step {
+            self.fed += 1;
+            let score = Score {
+                sum: 1.0,
+                n: 1,
+                proof: false,
+            };
+            if self.fed >= 10 {
+                Step::End { used: 1, score }
+            } else {
+                Step::More(score)
+            }
+        }
+        fn commit(&mut self) {}
+        fn held_bytes(&self) -> u64 {
+            64
+        }
+        fn snap_bytes(snap: &Self::Snap) -> u64 {
+            snap.1.capacity() as u64
+        }
+    }
+
+    struct Varied;
+
+    impl ClusterReader for Varied {
+        fn read(&self, pos: u64, buf: &mut Vec<u8>) -> bool {
+            buf.clear();
+            buf.extend((0..16u8).map(|i| i.wrapping_add(pos as u8)));
+            true
+        }
+    }
+
+    /// D-306: the search counts its rollback points against `max_held`.
+    /// Before, only the decoder's own bytes were counted, so a search whose
+    /// snapshots alone outgrew the reservation ran on unaccounted.
+    #[test]
+    fn d306_rollback_points_count_against_the_reservation() {
+        let stop = Stop::new(Instant::now(), std::time::Duration::from_secs(60), None);
+        let lim = |max_held| Limits {
+            cluster: 16,
+            max_gap: 2,
+            max_size: 1 << 20,
+            max_feeds: 10_000,
+            max_held,
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+        };
+        // Room for every snapshot the window keeps: the file is found.
+        let mut dec = FatSnapshots { fed: 0 };
+        let found = search(&mut dec, &Varied, 0, &lim(64 << 20), &stop);
+        assert!(matches!(found, Outcome::Found(_)), "{found:?}");
+        // Room for three: older rollback points are given up, and the
+        // contiguous file is still found.
+        let mut dec = FatSnapshots { fed: 0 };
+        let found = search(&mut dec, &Varied, 0, &lim(3 << 20 | 1 << 19), &stop);
+        assert!(matches!(found, Outcome::Found(_)), "{found:?}");
+        // Less than one rollback point: the search cannot hold even the
+        // head's, so it stops instead of growing past the reservation.
+        let mut dec = FatSnapshots { fed: 0 };
+        let found = search(&mut dec, &Varied, 0, &lim(512 << 10), &stop);
+        assert!(matches!(found, Outcome::Stopped), "{found:?}");
+    }
+
+    /// D-306: a PNG decoder counts its rows and its own state, so a
+    /// snapshot (a clone) is charged at what it holds.
+    #[test]
+    fn d306_png_decoder_counts_its_rows() {
+        let png = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/d155_photo.png"),
+        )
+        .unwrap();
+        let row = png::head_row_bytes(&png).unwrap();
+        let mut dec = png::PngDecoder::new(row);
+        let _ = dec.feed(&png[..4096]);
+        let held = ClusterDecoder::held_bytes(&dec);
+        assert!(held >= 2 * row as u64, "{held} < two rows of {row}");
+        assert_eq!(held, png::PngDecoder::snap_bytes(&dec.snapshot()));
+        assert!(
+            held <= png::decoder_bytes(row),
+            "the estimate covers the decoder"
+        );
+        // A decoder limited below the declared row refuses the head.
+        let mut small = png::PngDecoder::new(row - 1);
+        assert!(matches!(small.feed(&png[..4096]), Step::Invalid));
+    }
+
+    /// [`decoder_bytes`] with a context of its own and a 64 MiB pool.
+    fn need_of(source: &dyn ImageSource, cand: &Candidate) -> Option<u64> {
+        let budget = Arc::new(MemoryBudget::new(64 << 20));
+        let stop = Stop::new(Instant::now(), std::time::Duration::from_secs(60), None);
+        let opts = ScanOptions::default();
+        let ctx = ReassemblyCtx {
+            source,
+            candidates: &[],
+            extents: &[],
+            volumes: &[],
+            opts: &opts,
+            budget: &budget,
+            stop: &stop,
+        };
+        let need = decoder_bytes(&ctx, cand).unwrap().map(|head| head.need);
+        assert_eq!(
+            *budget.used.lock().unwrap(),
+            0,
+            "the head read is given back"
+        );
+        need
     }
 
     /// D-261 (tested by D-304): a head left untried because the stage's
