@@ -243,33 +243,40 @@ impl Lock {
     pub fn acquire(path: &Path) -> Result<Self> {
         for _ in 0..4 {
             let file = open_lock_file(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                {
-                    Ok(()) => {}
-                    Err(rustix::io::Errno::WOULDBLOCK) => bail!(in_use(path)),
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("cannot lock '{}'", path.display()))
-                    }
-                }
-                // The previous holder may have removed the name while this
-                // run waited for it: lock the file the name now points at.
-                let held = file.metadata()?;
-                match std::fs::metadata(path) {
-                    Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {}
-                    _ => continue,
-                }
+            if still_named(&file, path)? {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    file: Some(file),
+                });
             }
-            return Ok(Self {
-                path: path.to_path_buf(),
-                file: Some(file),
-            });
         }
         bail!(in_use(path))
     }
+}
+
+/// Lock `file` and say whether `path` still names it. The previous holder
+/// may have removed the name while this run waited for it; then the caller
+/// locks the file the name now points at.
+#[cfg(unix)]
+fn still_named(file: &File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => bail!(in_use(path)),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot lock '{}'", path.display()));
+        }
+    }
+    let held = file.metadata()?;
+    Ok(matches!(std::fs::metadata(path),
+        Ok(now) if now.dev() == held.dev() && now.ino() == held.ino()))
+}
+
+/// On Windows the open itself is the lock (no sharing), so the name is
+/// always the file just opened.
+#[cfg(windows)]
+fn still_named(_file: &File, _path: &Path) -> Result<bool> {
+    Ok(true)
 }
 
 fn in_use(path: &Path) -> String {
