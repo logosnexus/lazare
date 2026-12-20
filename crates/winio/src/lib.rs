@@ -177,6 +177,42 @@ mod imp {
             .collect()
     }
 
+    /// Longest path `GetFinalPathNameByHandleW` can return, in UTF-16 units.
+    const MAX_FINAL_PATH: usize = 32_768;
+
+    pub fn final_path(file: &File) -> io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+        };
+        let mut buffer = vec![0u16; MAX_FINAL_PATH];
+        let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+        // SAFETY: the handle is owned by `file` and open for the whole call;
+        // `buffer` is a live, writable allocation of `capacity` UTF-16 units,
+        // and the call writes at most that many (it returns the needed size
+        // instead when the buffer is too small, checked below).
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                buffer.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        let written = written as usize;
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written >= buffer.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the opened file's path is longer than Windows allows",
+            ));
+        }
+        buffer.truncate(written);
+        Ok(std::ffi::OsString::from_wide(&buffer).into())
+    }
+
     pub fn allow_extended_volume_reads(file: &File) -> io::Result<()> {
         let mut returned = 0u32;
         // SAFETY: as in `ioctl_out`; this control code takes no input and
@@ -233,4 +269,14 @@ pub fn device_number(file: &std::fs::File) -> std::io::Result<u32> {
 #[cfg(windows)]
 pub fn volume_extents(file: &std::fs::File) -> std::io::Result<Vec<DiskExtent>> {
     imp::volume_extents(file)
+}
+
+/// The full path of the file behind an opened handle
+/// (`GetFinalPathNameByHandleW`, normalized, in the `\\?\C:\...` form that
+/// `std::fs::canonicalize` also returns). The path is the one the handle was
+/// opened at after every link was followed, so a check on it is a check on
+/// the file actually opened (D-343).
+#[cfg(windows)]
+pub fn final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    imp::final_path(file)
 }

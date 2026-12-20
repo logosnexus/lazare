@@ -138,8 +138,7 @@ impl VmdkImage {
                     ExtentKind::Zero
                 }
                 "FLAT" => {
-                    let resolved = resolve(parent, &line.filename, allow_external)?;
-                    let file = RawFile::open(&resolved)?;
+                    let (resolved, file) = open_extent(parent, &line.filename, allow_external)?;
                     let base = line.offset.saturating_mul(SECTOR);
                     if base
                         .checked_add(extent_len)
@@ -155,12 +154,12 @@ impl VmdkImage {
                     ExtentKind::Flat { file, base }
                 }
                 "SPARSE" => {
-                    let resolved = if self_sparse {
-                        path.to_path_buf()
+                    let (resolved, file) = if self_sparse {
+                        (path.to_path_buf(), RawFile::open(path)?)
                     } else {
-                        resolve(parent, &line.filename, allow_external)?
+                        open_extent(parent, &line.filename, allow_external)?
                     };
-                    let image = VmdkSparse::open(&resolved, limits, &mut metadata)?;
+                    let image = VmdkSparse::open(&resolved, file, limits, &mut metadata)?;
                     paths.push(resolved);
                     ExtentKind::Sparse(image)
                 }
@@ -398,7 +397,16 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn resolve(parent: &Path, name: &str, allow_external: bool) -> Result<PathBuf> {
+/// Open a FLAT or SPARSE extent file named by the descriptor.
+///
+/// D-343 (review R7): the name is resolved and checked against the
+/// descriptor directory, the resolved file is opened, and then the file
+/// that was actually opened is checked again, by the path of its handle
+/// ([`RawFile::opened_path`]) or, where the platform cannot give one, by
+/// device and inode. Checking only the name and opening it later left a
+/// window in which a symlink swapped into the directory could make the open
+/// reach a file outside it.
+fn open_extent(parent: &Path, name: &str, allow_external: bool) -> Result<(PathBuf, RawFile)> {
     let path = Path::new(name);
     if path.is_absolute() {
         if !allow_external {
@@ -406,22 +414,46 @@ fn resolve(parent: &Path, name: &str, allow_external: bool) -> Result<PathBuf> {
                 "VMDK absolute extent path '{name}' is not allowed (use --allow-external-extents to permit it)"
             );
         }
-        return Ok(path.to_path_buf());
+        return Ok((path.to_path_buf(), RawFile::open(path)?));
     }
     let joined = parent.join(path);
     let canonical_parent = std::fs::canonicalize(parent)
         .with_context(|| format!("cannot canonicalize VMDK directory {}", parent.display()))?;
     let canonical = std::fs::canonicalize(&joined)
         .with_context(|| format!("VMDK extent '{name}' cannot be resolved"))?;
-    if !canonical.starts_with(&canonical_parent) && !allow_external {
+    if allow_external {
+        return Ok((canonical.clone(), RawFile::open(&canonical)?));
+    }
+    refuse_escape(name, &canonical_parent, &canonical)?;
+    let file = RawFile::open(&canonical)?;
+    match file.opened_path() {
+        Some(opened) => refuse_escape(name, &canonical_parent, &opened)?,
+        None => refuse_swapped(name, &file, &canonical)?,
+    }
+    Ok((canonical, file))
+}
+
+fn refuse_escape(name: &str, canonical_parent: &Path, resolved: &Path) -> Result<()> {
+    if !resolved.starts_with(canonical_parent) {
         bail!(
             "VMDK extent '{}' escapes the descriptor directory (parent {}, resolved {}); use --allow-external-extents to permit it",
             name,
             canonical_parent.display(),
-            canonical.display()
+            resolved.display()
         );
     }
-    Ok(canonical)
+    Ok(())
+}
+
+/// D-343: the fallback check where the opened file's path is unknown.
+fn refuse_swapped(name: &str, file: &RawFile, canonical: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if !file.is_file_at(canonical) {
+        bail!("VMDK extent '{name}' changed while it was being opened; open the image again");
+    }
+    #[cfg(not(unix))]
+    let _ = (name, file, canonical);
+    Ok(())
 }
 
 /// LRU of decoded grain tables.  Duplicate grain-directory entries share a
@@ -480,8 +512,12 @@ struct VmdkSparse {
 impl VmdkSparse {
     /// `metadata` accumulates the open-time bytes of every sparse extent of
     /// one descriptor, so a split image is charged as a whole (D-143).
-    fn open(path: &Path, limits: &ContainerLimits, metadata: &mut u64) -> Result<Self> {
-        let file = RawFile::open(path)?;
+    fn open(
+        path: &Path,
+        file: RawFile,
+        limits: &ContainerLimits,
+        metadata: &mut u64,
+    ) -> Result<Self> {
         let file_len = file.len();
         let header = read_vec_at(&file, 0, 512)?;
         if !header.starts_with(b"KDMV") {
@@ -732,5 +768,45 @@ mod tests {
             "# Extent description\nRW 8 FLAT \"a.img\" 0\nNOACCESS 8 ZERO\nRW 8 FLAT \"b.img\" 0\n";
         let err = parse_descriptor(text).unwrap_err();
         assert!(err.to_string().contains("NOACCESS"), "{err}");
+    }
+
+    /// D-343 (review R7): the check runs on the file that was opened. The
+    /// handle's own path is the link's target, so an escape through a link is
+    /// caught on what was opened, and the device-and-inode fallback notices a
+    /// file replaced after the open.
+    #[cfg(unix)]
+    #[test]
+    fn d343_extent_checks_the_opened_file_not_the_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vm");
+        let outside = root.path().join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("inside.bin"), [1u8; 512]).unwrap();
+        std::fs::write(outside.join("secret.bin"), [2u8; 512]).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.bin"), dir.join("link.bin")).unwrap();
+
+        let (resolved, file) = open_extent(&dir, "inside.bin", false).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(&canonical_dir));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(file.opened_path().unwrap(), resolved);
+        let Err(escape) = open_extent(&dir, "link.bin", false) else {
+            panic!("a link out of the directory must be refused");
+        };
+        assert!(escape
+            .to_string()
+            .contains("escapes the descriptor directory"));
+        assert!(open_extent(&dir, "link.bin", true).is_ok());
+
+        let linked = RawFile::open(&dir.join("link.bin")).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(refuse_escape("link.bin", &canonical_dir, &linked.opened_path().unwrap()).is_err());
+
+        // The fallback: the name now points at another file than the handle.
+        std::fs::rename(dir.join("inside.bin"), dir.join("moved.bin")).unwrap();
+        std::fs::write(dir.join("inside.bin"), [3u8; 512]).unwrap();
+        assert!(refuse_swapped("inside.bin", &file, &resolved).is_err());
+        assert!(refuse_swapped("link.bin", &linked, &outside.join("secret.bin")).is_ok());
     }
 }

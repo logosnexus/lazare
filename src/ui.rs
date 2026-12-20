@@ -47,9 +47,9 @@ use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How much a run prints. Warnings, errors and findings are shown at every
 /// level; `Quiet` hides everything else.
@@ -315,6 +315,14 @@ struct Shared {
     stopping: AtomicBool,
     /// Columns the visible status line occupies (`0` when none).
     status_cols: AtomicUsize,
+    /// D-342: a producer gave up waiting for room; later display events are
+    /// dropped at once until the renderer empties the queue.
+    congested: AtomicBool,
+    /// D-342: display events dropped since the renderer last said so.
+    dropped: AtomicU64,
+    /// D-342: phases whose end event was dropped, so the renderer still
+    /// clears their status line.
+    ended: Mutex<Vec<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -353,9 +361,62 @@ const QUEUE_DEPTH: usize = 4096;
 /// How long [`shutdown`] waits for the renderer to drain its queue.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+/// D-342: how long a producer waits for room in a full queue before it
+/// drops a display event. Scan workers report through the UI, so a renderer
+/// stuck on a stalled terminal or pipe must not stop them.
+const PRODUCER_WAIT: Duration = Duration::from_millis(250);
+
+/// How often a waiting producer retries a full queue.
+const PRODUCER_RETRY: Duration = Duration::from_millis(2);
+
+/// D-342: queue a display event without blocking for long. A full queue is
+/// retried for at most `wait`; then the event is dropped and counted, and,
+/// when `routine`, the queue is marked congested so later routine events are
+/// dropped at once instead of each waiting again. An urgent event (the fatal
+/// error) waits its full time even then. Returns whether the event was queued.
+fn offer(tx: &SyncSender<Event>, shared: &Shared, event: Event, routine: bool) -> bool {
+    let wait = if routine {
+        PRODUCER_WAIT
+    } else {
+        SHUTDOWN_WAIT
+    };
+    let mut event = match tx.try_send(event) {
+        Ok(()) => return true,
+        Err(TrySendError::Disconnected(_)) => return false,
+        Err(TrySendError::Full(back)) => back,
+    };
+    if !routine || !shared.congested.load(Ordering::SeqCst) {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            std::thread::sleep(PRODUCER_RETRY);
+            match tx.try_send(event) {
+                Ok(()) => return true,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(back)) => event = back,
+            }
+        }
+        if routine {
+            shared.congested.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Event::PhaseEnd(id) = event {
+        if let Ok(mut ended) = shared.ended.lock() {
+            ended.push(id);
+        }
+    }
+    shared.dropped.fetch_add(1, Ordering::SeqCst);
+    false
+}
+
+impl Sink {
+    fn offer(&self, event: Event) -> bool {
+        offer(&self.tx, &self.shared, event, true)
+    }
+}
+
 fn send(event: Event) {
     if let Some(sink) = SINK.get() {
-        let _ = sink.tx.send(event);
+        sink.offer(event);
     }
 }
 
@@ -516,7 +577,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
         return;
     }
     let text = fmt::format(args);
-    let _ = sink.tx.send(Event::Log {
+    sink.offer(Event::Log {
         unix: unix_now(),
         level,
         text,
@@ -615,7 +676,13 @@ pub fn finding(finding: &Finding) {
     if let Ok(mut seen) = sink.announced.lock() {
         seen.insert(finding.path.clone());
     }
-    let _ = sink.tx.send(Event::Finding(finding.clone()));
+    // D-342: a dropped finding is not marked shown, so the closing list
+    // (`findings_not_shown`) offers it again.
+    if !sink.offer(Event::Finding(finding.clone())) {
+        if let Ok(mut seen) = sink.announced.lock() {
+            seen.remove(&finding.path);
+        }
+    }
 }
 
 /// Print every finding that [`finding`] has not shown yet (files merged or
@@ -629,8 +696,10 @@ pub fn findings_not_shown(all: &[Finding]) {
             .announced
             .lock()
             .is_ok_and(|mut seen| seen.insert(item.path.clone()));
-        if fresh {
-            let _ = sink.tx.send(Event::Finding(item.clone()));
+        // D-342: the scan is over here, so this waits for the renderer
+        // instead of dropping: the closing list must equal the report.
+        if fresh && sink.tx.send(Event::Finding(item.clone())).is_err() {
+            return;
         }
     }
 }
@@ -666,7 +735,7 @@ where
         spec,
         probe: Box::new(probe),
     };
-    let _ = sink.tx.send(Event::PhaseStart(phase));
+    sink.offer(Event::PhaseStart(phase));
     PhaseGuard { id }
 }
 
@@ -733,8 +802,10 @@ pub fn footer<R: Into<Row>>(rows: Vec<R>) {
 /// there is one, so the status line is cleared first; otherwise it is written
 /// directly. A closed pipe is ignored.
 pub fn out_text(text: &str) {
-    if SINK.get().is_some() {
-        send(Event::Data(text.to_string()));
+    if let Some(sink) = SINK.get() {
+        // D-342: command output is the result itself, so it is never
+        // dropped; it waits for the renderer like a write to stdout would.
+        let _ = sink.tx.send(Event::Data(text.to_string()));
     } else {
         let mut stdout = std::io::stdout().lock();
         let _ = stdout.write_all(text.as_bytes());
@@ -770,14 +841,16 @@ pub fn fatal(err: &anyhow::Error) {
         urgent(Level::Info, &format!("hint: {hint}"));
         return;
     };
-    let _ = sink.tx.send(Event::Log {
+    // D-342: the error waits longer than routine lines, but not forever.
+    let urgent = |event| offer(&sink.tx, &sink.shared, event, false);
+    urgent(Event::Log {
         unix: unix_now(),
         level: Level::Error,
         text: message,
     });
-    let _ = sink.tx.send(Event::Hint(hint.to_string()));
+    urgent(Event::Hint(hint.to_string()));
     if sink.debug {
-        let _ = sink.tx.send(Event::Log {
+        urgent(Event::Log {
             unix: unix_now(),
             level: Level::Debug,
             text: format!("{err:?}"),
@@ -822,6 +895,27 @@ fn install_panic_hook(debug: bool) {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-342: with nobody draining the queue, the first producer waits at
+    /// most `PRODUCER_WAIT`, later ones drop at once, and a dropped phase end
+    /// is kept for the renderer.
+    #[test]
+    fn d342_a_full_queue_drops_display_events_instead_of_blocking() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let shared = Shared::default();
+        assert!(offer(&tx, &shared, Event::Banner, true));
+        let started = Instant::now();
+        assert!(!offer(&tx, &shared, Event::Ending(0), true));
+        assert!(started.elapsed() < PRODUCER_WAIT * 4);
+        assert!(shared.congested.load(Ordering::SeqCst));
+        let quick = Instant::now();
+        assert!(!offer(&tx, &shared, Event::PhaseEnd(7), true));
+        assert!(quick.elapsed() < PRODUCER_WAIT);
+        assert_eq!(shared.dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(*shared.ended.lock().unwrap(), vec![7]);
+        drop(rx);
+        assert!(!offer(&tx, &shared, Event::Banner, true));
+    }
 
     #[test]
     fn verbosity_follows_the_flags() {

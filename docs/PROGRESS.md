@@ -5156,3 +5156,21 @@ allocation failures that are a silent miss in head.rs, joins.rs and gap.rs,
 the VMDK open race and extent cap, other device spellings in the guard,
 install.sh, scaling and architecture items, and the feature gaps.
 ```
+
+### Stops, VMDK open race, device spellings, install.sh — D-340 to D-346 (2026-12-20, branch `fix/stop-vmdk-install`)
+
+```text
+Source: the items left over from the review of 2026-12-20 (R3, R4, R7, R8,
+R9). D-340 every budget wait honours Stop. D-341 session save and load stop.
+D-342 display events dropped and counted instead of blocking. D-343 VMDK
+extent checked after it is opened. D-344 Windows device spellings in the
+same-device guard. D-345 install.sh verifies the attestation when gh is
+signed in, LAZARE_SHA256 pin. D-346 fragment head allocation failure is
+fatal. The metadata pass already stopped (D-290).
+Tests: d340_* (scan budget), d341_* (session), d342_* (ui), d343_* (vmdk),
+d344_* (device_guard), scripts/test_install.sh (D-345).
+No dedicated test: D-346 (an allocation failure cannot be forced in a test).
+Not changed: the Option allocation paths in joins.rs and gap.rs (left to the
+--max-memory work, D-306 to D-339), the VMDK extent cap.
+```
+

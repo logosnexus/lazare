@@ -63,6 +63,13 @@ impl Stop {
     pub(super) fn expired(&self) -> bool {
         self.time.expired()
     }
+
+    /// D-340: a stop that never fires, for the entry points that run without
+    /// a scan (fuzz targets, unit tests) and still have to pass one to every
+    /// blocking budget wait.
+    pub(super) fn never() -> Self {
+        Self::new(Instant::now(), Duration::ZERO, None)
+    }
 }
 
 /// Bytes examined by one candidate's analyzers and validators.
@@ -195,6 +202,10 @@ impl MemoryBudget {
         self.limit
     }
 
+    /// D-340: test-only. Every blocking wait of a scan goes through
+    /// [`Self::reserve_interruptible`], so SIGINT and `--time-budget` can end
+    /// it.
+    #[cfg(test)]
     fn reserve(&self, bytes: u64, what: &str) -> Result<()> {
         self.reserve_impl(bytes, what, None)
             .map_err(anyhow::Error::new)
@@ -380,9 +391,27 @@ pub(super) struct BudgetGuard<'a> {
 }
 
 impl<'a> BudgetGuard<'a> {
+    /// D-340: test-only, like [`MemoryBudget::reserve`].
+    #[cfg(test)]
     pub(super) fn reserve(budget: &'a MemoryBudget, bytes: u64, what: &str) -> Result<Self> {
         budget.reserve(bytes, what)?;
         Ok(Self { budget, bytes })
+    }
+
+    /// D-340: a blocking reserve that ends when `stop` fires. `Ok(None)` means
+    /// the caller was stopped while waiting and holds nothing; a request that
+    /// can never fit, or an accounting overflow, is an error.
+    pub(super) fn reserve_or_stop(
+        budget: &'a MemoryBudget,
+        bytes: u64,
+        what: &str,
+        stop: &Stop,
+    ) -> Result<Option<Self>> {
+        match Self::reserve_interruptible(budget, bytes, what, stop) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(BudgetWaitError::Interrupted) => Ok(None),
+            Err(error) => Err(anyhow::Error::new(error)),
+        }
     }
 
     /// H-53: blocking reserve that wakes on `Stop`.

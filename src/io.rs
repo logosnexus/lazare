@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use crate::image::{
     open_image, open_image_with_options, open_image_with_read_retries, ContainerLimits,
@@ -66,6 +66,46 @@ pub struct RawFile {
 }
 
 impl RawFile {
+    /// D-343: the path of the file this handle has open, after every link was
+    /// followed, from the handle itself: `/proc/self/fd` on Linux,
+    /// `F_GETPATH` on macOS, `GetFinalPathNameByHandleW` on Windows. `None`
+    /// where the platform cannot tell, or when the file has been deleted.
+    pub(crate) fn opened_path(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let link =
+                std::fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd())).ok()?;
+            let deleted = link.as_os_str().as_encoded_bytes().ends_with(b" (deleted)");
+            (link.is_absolute() && !deleted).then_some(link)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = rustix::fs::getpath(&self.file).ok()?;
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
+        }
+        #[cfg(windows)]
+        {
+            lazare_winio::final_path(&self.file).ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            None
+        }
+    }
+
+    /// D-343: whether this handle and `path` are the same file, by device and
+    /// inode, for Unix systems where [`Self::opened_path`] cannot tell.
+    #[cfg(unix)]
+    pub(crate) fn is_file_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.file.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
     /// Open `path` read-only and determine its length.
     ///
     /// `metadata().len()` returns zero for block devices on some platforms, so

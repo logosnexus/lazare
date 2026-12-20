@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Ctrl-C and the time limit now stop a run that is waiting for memory, saving
+  or loading a session; a session stopped while it was written is not saved.
+- A slow terminal or log no longer holds up a scan: display lines are dropped
+  and counted instead, and reports and recovered files are not affected.
+- A failed allocation while joining fragment heads ends the scan instead of
+  skipping the candidate.
 - A volume whose boot sector claims more sectors than its partition is now
   bounded by the partition, and overlapping volumes never treat each other's
   files as free space.
@@ -107,6 +113,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- A VMDK extent is checked after it is opened, so a symlink swapped in
+  while the image opens cannot point it outside the descriptor's directory.
+- The same-device check recognises `\\?\C:`, `//./PhysicalDrive0`, `C:` and
+  `C:\` as the device behind `\\.\C:`.
+- `install.sh` verifies the GitHub build attestation whenever the GitHub CLI
+  is signed in, and `LAZARE_SHA256` pins the archive's checksum.
 - Output subdirectories are created one level at a time, and a symlink in
   the path is refused.
 - Recovered files are created owner-only (0600) and the directories a run

@@ -175,6 +175,7 @@ impl Renderer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            self.caught_up();
             self.tick();
             self.flush();
         }
@@ -366,6 +367,32 @@ impl Renderer {
         self.last_draw = Instant::now()
             .checked_sub(DRAW_INTERVAL)
             .unwrap_or_else(Instant::now);
+    }
+
+    /// D-342: the queue is empty, so producers may wait for room again. Say
+    /// how many display events were dropped while it was full, and clear the
+    /// phases whose end was among them.
+    fn caught_up(&mut self) {
+        self.shared.congested.store(false, Ordering::SeqCst);
+        let ended: Vec<u64> = self
+            .shared
+            .ended
+            .lock()
+            .map(|mut ended| std::mem::take(&mut *ended))
+            .unwrap_or_default();
+        for id in ended {
+            self.end_phase(id);
+        }
+        let dropped = self.shared.dropped.swap(0, Ordering::SeqCst);
+        if dropped > 0 {
+            self.log_line(
+                Level::Warn,
+                super::unix_now(),
+                &format!(
+                    "{dropped} display line(s) were dropped because the terminal or log did not keep up (reports and recovered files are not affected)"
+                ),
+            );
+        }
     }
 
     fn end_phase(&mut self, id: u64) {

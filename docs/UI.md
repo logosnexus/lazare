@@ -39,6 +39,9 @@ shows them.
   `grep '^\[+\] '` works. Fields: type, offset in hex and decimal, size,
   validity class, file name. On a narrow terminal the decimal offset and the
   middle of the name are dropped; a pipe and the log file always get all of it.
+  If the terminal or log falls behind, other display lines may be dropped
+  (a warning says how many), and a finding dropped during the scan is
+  printed in the closing list instead.
 * **Validity classes** stay five columns (`VERIFIED`, `STRUCT`, `SUSPECT`,
   `PARTIAL`, `REPAIRED`), not "valid/corrupt": a structurally intact file whose
   content was not decoded is `STRUCT`, and the legend says "content not checked".

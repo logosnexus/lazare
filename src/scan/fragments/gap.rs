@@ -143,11 +143,17 @@ pub(in crate::scan) fn find_footers(
     // H-39: the bounded hit lists are working memory, so charge them to the
     // shared permit pool. The estimate includes the per-entry map overhead and
     // the copies handed to the members of a footer family.
-    let _footer_guard = BudgetGuard::reserve(
+    // D-340: a stop while waiting ends the footer search with nothing found.
+    let never = Stop::never();
+    let Some(_footer_guard) = BudgetGuard::reserve_or_stop(
         budget,
         cap.saturating_mul(kinds.len()).saturating_mul(32) as u64,
         "bounded fragment footer lists",
-    )?;
+        stop.unwrap_or(&never),
+    )?
+    else {
+        return Ok(found);
+    };
     // H-12b: fragment footer scanning also avoids a per-chunk task vector.
     // D-204: one chunk buffer for the whole scan, not a fresh 1 MiB per task.
     let mut buf: Vec<u8> = Vec::new();
