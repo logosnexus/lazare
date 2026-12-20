@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! file header | header2 | header2 | header | volume |
-//!   (sectors | table | table2) x N | data | [error2] | hash | done
+//!   (sectors | table | table2) x N | data | [error2] | digest | hash | done
 //! ```
 //!
 //! * Chunks are 64 sectors of 512 bytes (32 KiB), zlib-compressed when that
@@ -15,13 +15,19 @@
 //!   mirrored by a `table2`.
 //! * `header2` holds the case fields in UTF-16 (any script); `header` holds
 //!   the same fields in ASCII, with other characters written as `?`.
-//! * `hash` holds the MD5 of the media; `error2` lists the sectors that were
-//!   written as zeroes because the source could not return them.
+//! * `digest` holds the MD5 and SHA-1 of the media and `hash` the MD5 again,
+//!   as `EnCase` 6 and libewf write them (D-446); `error2` lists the sectors
+//!   that were written as zeroes because the source could not return them.
 //! * A source whose length is not a multiple of 512 is padded with zeroes to
 //!   the next sector, as EWF counts whole sectors.
 //!
-//! Not written: multiple segment files, `digest` (SHA-1), EWF2 (`.Ex01`),
-//! encryption and passwords.
+//! Not written: multiple segment files, EWF2 (`.Ex01`), encryption and
+//! passwords.
+//!
+//! D-441: a copy that stops can be continued. [`EwfWriter::checkpoint`]
+//! records where the file stands after a whole chunk, [`replay`] reads the
+//! partial file back (and checks it) and [`EwfWriter::resume`] carries on
+//! from that point.
 
 use crate::image::{adler32, UnreadableRegion};
 use anyhow::{bail, ensure, Context, Result};
@@ -29,7 +35,9 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use md5::{Digest, Md5};
 use rayon::prelude::*;
-use std::io::{Seek, SeekFrom, Write};
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Bytes per sector of a written image.
 pub const BYTES_PER_SECTOR: u64 = 512;
@@ -157,8 +165,10 @@ pub struct EwfSpec {
 /// The result of a finished image.
 #[derive(Debug, Clone)]
 pub struct EwfSummary {
-    /// MD5 of the media data, as stored in the `hash` section.
+    /// MD5 of the media data, as stored in the `hash` and `digest` sections.
     pub md5: [u8; 16],
+    /// SHA-1 of the media data, as stored in the `digest` section (D-446).
+    pub sha1: [u8; 20],
     /// Bytes of media the image holds (the source rounded up to a sector).
     pub media_len: u64,
     /// Size of the segment file.
@@ -183,6 +193,92 @@ struct Group {
     entries: Vec<u32>,
 }
 
+/// D-441: a `sectors` group whose `table` is already in the file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedGroup {
+    /// Offset of the `sectors` descriptor.
+    pub descriptor: u64,
+    /// Offset of the first chunk (the table's base).
+    pub base: u64,
+    /// Offset of the `table` descriptor.
+    pub table: u64,
+    /// Chunks in the group.
+    pub chunks: usize,
+}
+
+/// D-441: the group still being filled when a checkpoint was taken. Its
+/// `sectors` descriptor is still zeroes in the file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenGroup {
+    /// Offset of the `sectors` descriptor.
+    pub descriptor: u64,
+    /// Offset of the first chunk.
+    pub base: u64,
+    /// Table entries so far (bit 31 set for a compressed chunk).
+    pub entries: Vec<u32>,
+}
+
+/// D-441: where an unfinished E01 file stands after a whole chunk: enough to
+/// read it back and to carry on writing. The case fields, the acquisition
+/// time and the set identifier stay those of the first run, because the
+/// headers already hold them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EwfCheckpoint {
+    /// Chunk compression.
+    pub compression: String,
+    /// Case number.
+    pub case_number: String,
+    /// Evidence number.
+    pub evidence_number: String,
+    /// Description.
+    pub description: String,
+    /// Examiner.
+    pub examiner: String,
+    /// Notes.
+    pub notes: String,
+    /// Acquisition time (Unix seconds).
+    pub acquired: u64,
+    /// Set identifier, hex.
+    pub set_id: String,
+    /// Bytes of the file that hold data; anything after is discarded.
+    pub file_len: u64,
+    /// Chunks written.
+    pub chunks: u64,
+    /// Bytes before the first group, and their SHA-256.
+    pub head_len: u64,
+    /// SHA-256 of the head, hex.
+    pub head_sha256: String,
+    /// Groups with a table.
+    pub closed: Vec<ClosedGroup>,
+    /// The open group, if any.
+    pub open: Option<OpenGroup>,
+}
+
+impl EwfCheckpoint {
+    /// The writer settings the checkpoint was taken with.
+    pub fn spec(&self, len: u64) -> Result<EwfSpec> {
+        let compression = match self.compression.as_str() {
+            "none" => EwfCompression::None,
+            "fast" => EwfCompression::Fast,
+            "best" => EwfCompression::Best,
+            other => bail!("unknown E01 compression '{other}' in the resume state"),
+        };
+        Ok(EwfSpec {
+            len,
+            compression,
+            metadata: EwfMetadata {
+                case_number: self.case_number.clone(),
+                evidence_number: self.evidence_number.clone(),
+                description: self.description.clone(),
+                examiner: self.examiner.clone(),
+                notes: self.notes.clone(),
+            },
+            acquired: self.acquired,
+            set_id: crate::util::unhex(&self.set_id).context("the resume state's set id")?,
+        })
+    }
+}
+
 /// Streams a raw source into one EWF-E01 segment file.
 pub struct EwfWriter<W: Write + Seek> {
     out: W,
@@ -197,7 +293,16 @@ pub struct EwfWriter<W: Write + Seek> {
     /// Media bytes accepted so far (the padding included at the end).
     accepted: u64,
     group: Option<Group>,
+    /// D-441: groups already closed, kept for [`Self::checkpoint`].
+    closed: Vec<ClosedGroup>,
+    /// D-441: bytes before the first `sectors` group (file header, `header2`,
+    /// `header`, `volume`), and their SHA-256 (hashed while [`Self::new`]
+    /// writes them).
+    head_len: u64,
+    head_sha256: String,
+    head_hasher: Option<sha2::Sha256>,
     md5: Md5,
+    sha1: Sha1,
     volume: [u8; VOLUME_LEN],
     /// A compressed all-zero chunk, reused for empty space.
     zero_chunk: Option<Vec<u8>>,
@@ -236,7 +341,12 @@ impl<W: Write + Seek> EwfWriter<W> {
             pending: Vec::with_capacity(CHUNK_SIZE),
             accepted: 0,
             group: None,
+            closed: Vec::new(),
+            head_len: 0,
+            head_sha256: String::new(),
+            head_hasher: Some(sha2::Sha256::new()),
             md5: Md5::new(),
+            sha1: Sha1::new(),
             volume,
             zero_chunk,
         };
@@ -253,6 +363,10 @@ impl<W: Write + Seek> EwfWriter<W> {
         writer.section("header", &header)?;
         let volume = writer.volume;
         writer.section("volume", &volume)?;
+        writer.head_len = writer.pos;
+        if let Some(hasher) = writer.head_hasher.take() {
+            writer.head_sha256 = crate::util::hex(&hasher.finalize());
+        }
         Ok(writer)
     }
 
@@ -265,6 +379,7 @@ impl<W: Write + Seek> EwfWriter<W> {
         );
         self.accepted += data.len() as u64;
         self.md5.update(data);
+        self.sha1.update(data);
         if !self.pending.is_empty() {
             let take = (CHUNK_SIZE - self.pending.len()).min(data.len());
             let (head, rest) = data.split_at(take);
@@ -319,6 +434,8 @@ impl<W: Write + Seek> EwfWriter<W> {
             self.section("error2", &error2_payload(&errors))?;
         }
         let md5: [u8; 16] = self.md5.clone().finalize().into();
+        let sha1: [u8; 20] = self.sha1.clone().finalize().into();
+        self.section("digest", &digest_payload(&md5, &sha1))?;
         let mut hash = Vec::with_capacity(36);
         hash.extend_from_slice(&md5);
         hash.extend_from_slice(&[0u8; 16]);
@@ -332,6 +449,7 @@ impl<W: Write + Seek> EwfWriter<W> {
         self.out.flush()?;
         let summary = EwfSummary {
             md5,
+            sha1,
             media_len: self.media_len,
             file_len: self.pos,
             chunks: self.chunks_done,
@@ -340,7 +458,98 @@ impl<W: Write + Seek> EwfWriter<W> {
         Ok((self.out, summary))
     }
 
+    /// D-441: the output, to flush it to disk before a checkpoint is saved.
+    pub fn out_mut(&mut self) -> &mut W {
+        &mut self.out
+    }
+
+    /// D-441: where the file stands, after a flush. Only at a chunk boundary:
+    /// a partly filled chunk lives in memory and would be lost.
+    pub fn checkpoint(&mut self) -> Result<EwfCheckpoint> {
+        ensure!(
+            self.pending.is_empty(),
+            "an E01 checkpoint needs a whole chunk"
+        );
+        self.out.flush().context("cannot flush the E01 image")?;
+        let meta = &self.spec.metadata;
+        Ok(EwfCheckpoint {
+            compression: self.spec.compression.as_str().to_string(),
+            case_number: meta.case_number.clone(),
+            evidence_number: meta.evidence_number.clone(),
+            description: meta.description.clone(),
+            examiner: meta.examiner.clone(),
+            notes: meta.notes.clone(),
+            acquired: self.spec.acquired,
+            set_id: crate::util::hex(&self.spec.set_id),
+            file_len: self.pos,
+            chunks: self.chunks_done,
+            head_len: self.head_len,
+            head_sha256: self.head_sha256.clone(),
+            closed: self.closed.clone(),
+            open: self.group.as_ref().map(|group| OpenGroup {
+                descriptor: group.descriptor,
+                base: group.base,
+                entries: group.entries.clone(),
+            }),
+        })
+    }
+
+    /// D-441: carry on writing a file that [`replay`] has read back. `media`
+    /// is what the replay found, with the hashes of those bytes.
+    pub fn resume(mut out: W, point: &EwfCheckpoint, len: u64, media: Replayed) -> Result<Self> {
+        let spec = point.spec(len)?;
+        spec.metadata.validate()?;
+        let media_len = media_len(len);
+        let chunks_total = media_len.div_ceil(CHUNK_SIZE as u64);
+        ensure!(
+            media.bytes == point.chunks.saturating_mul(CHUNK_SIZE as u64)
+                && media.bytes < media_len,
+            "the resume state does not match the partial E01 file"
+        );
+        ensure!(
+            point
+                .open
+                .as_ref()
+                .is_none_or(|group| group.entries.len() < MAX_TABLE_ENTRIES),
+            "the resume state's open E01 group is too large"
+        );
+        let volume = volume_payload(&spec, media_len, chunks_total)?;
+        let level = spec.compression.level();
+        let zero_chunk = match level {
+            Some(level) => Some(compress(&vec![0u8; CHUNK_SIZE], level)?),
+            None => None,
+        };
+        out.seek(SeekFrom::Start(point.file_len))?;
+        Ok(Self {
+            out,
+            pos: point.file_len,
+            spec,
+            media_len,
+            chunks_total,
+            chunks_done: point.chunks,
+            level,
+            pending: Vec::with_capacity(CHUNK_SIZE),
+            accepted: media.bytes,
+            group: point.open.as_ref().map(|group| Group {
+                descriptor: group.descriptor,
+                base: group.base,
+                entries: group.entries.clone(),
+            }),
+            closed: point.closed.clone(),
+            head_len: point.head_len,
+            head_sha256: point.head_sha256.clone(),
+            head_hasher: None,
+            md5: media.md5,
+            sha1: media.sha1,
+            volume,
+            zero_chunk,
+        })
+    }
+
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(hasher) = &mut self.head_hasher {
+            hasher.update(bytes);
+        }
         self.out
             .write_all(bytes)
             .context("cannot write the E01 image")?;
@@ -417,9 +626,254 @@ impl<W: Write + Seek> EwfWriter<W> {
             .context("cannot write the E01 sectors descriptor")?;
         self.out.seek(SeekFrom::Start(end))?;
         let table = table_payload(&group.entries, group.base)?;
+        self.closed.push(ClosedGroup {
+            descriptor: group.descriptor,
+            base: group.base,
+            table: end,
+            chunks: group.entries.len(),
+        });
         self.section("table", &table)?;
         self.section("table2", &table)
     }
+}
+
+/// D-441: what [`replay`] read back from a partial E01 file.
+pub struct Replayed {
+    /// Media bytes read back (whole chunks).
+    pub bytes: u64,
+    /// MD5 of those bytes, to go on with.
+    pub md5: Md5,
+    /// SHA-1 of those bytes, to go on with.
+    pub sha1: Sha1,
+}
+
+/// D-441: read back the media of a partial E01 file up to `point`, checking
+/// the head against its hash and every descriptor, table and chunk checksum,
+/// and hand each chunk to `sink`. Anything wrong is an error: a file that
+/// does not read back exactly is not continued.
+pub fn replay<R: Read + Seek>(
+    file: &mut R,
+    point: &EwfCheckpoint,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<Replayed> {
+    ensure!(
+        (13..=1 << 20).contains(&point.head_len),
+        "the resume state's E01 head length is implausible"
+    );
+    let head = read_bytes(file, 0, point.head_len)?;
+    ensure!(
+        head.starts_with(MAGIC) && crate::util::sha256_hex(&head) == point.head_sha256,
+        "the partial E01 file's headers changed since it was written"
+    );
+    let mut out = Replayed {
+        bytes: 0,
+        md5: Md5::new(),
+        sha1: Sha1::new(),
+    };
+    let mut chunk_count = 0u64;
+    {
+        let mut feed = |data: &[u8]| -> Result<()> {
+            out.md5.update(data);
+            out.sha1.update(data);
+            out.bytes += data.len() as u64;
+            chunk_count += 1;
+            sink(data)
+        };
+        replay_groups(file, point, &mut feed)?;
+    }
+    ensure!(
+        chunk_count == point.chunks,
+        "the partial E01 file holds {chunk_count} chunks, its resume state {}",
+        point.chunks
+    );
+    Ok(out)
+}
+
+fn replay_groups<R: Read + Seek>(
+    file: &mut R,
+    point: &EwfCheckpoint,
+    feed: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut at = point.head_len;
+    for group in &point.closed {
+        ensure!(group.descriptor == at, "the E01 groups are out of order");
+        let entries = read_closed_group(file, group)?;
+        replay_chunks(file, group.base, &entries, group.table, feed)?;
+        at = after_tables(file, group.table)?;
+    }
+    if let Some(group) = &point.open {
+        ensure!(
+            group.descriptor == at && group.entries.len() < MAX_TABLE_ENTRIES,
+            "the open E01 group is out of place"
+        );
+        let placeholder = read_bytes(file, group.descriptor, DESCRIPTOR_LEN)?;
+        ensure!(
+            placeholder.iter().all(|&b| b == 0) && group.base == group.descriptor + DESCRIPTOR_LEN,
+            "the open E01 group's descriptor is not the expected placeholder"
+        );
+        replay_chunks(file, group.base, &group.entries, point.file_len, feed)
+    } else {
+        ensure!(
+            at == point.file_len,
+            "the partial E01 file ends in the wrong place"
+        );
+        Ok(())
+    }
+}
+
+fn read_bytes<R: Read + Seek>(file: &mut R, at: u64, len: u64) -> Result<Vec<u8>> {
+    let len = usize::try_from(len).context("E01 read length")?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| anyhow::anyhow!("cannot reserve {len} bytes to read back the E01 file"))?;
+    buf.resize(len, 0);
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut buf)
+        .with_context(|| format!("cannot read the partial E01 file at byte {at}"))?;
+    Ok(buf)
+}
+
+/// A descriptor at `at` with its checksum and name checked: `(next, size)`.
+fn read_descriptor<R: Read + Seek>(file: &mut R, at: u64, name: &str) -> Result<(u64, u64)> {
+    let raw = read_bytes(file, at, DESCRIPTOR_LEN)?;
+    let mut padded = [0u8; 16];
+    for (slot, byte) in padded.iter_mut().zip(name.bytes()) {
+        *slot = byte;
+    }
+    let field = |offset: usize| -> u64 {
+        raw.get(offset..offset + 8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map_or(0, u64::from_le_bytes)
+    };
+    let stored = raw
+        .get(72..76)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes);
+    ensure!(
+        raw.get(..16) == Some(&padded[..]) && stored == adler32(raw.get(..72).unwrap_or_default()),
+        "the E01 '{name}' descriptor at byte {at} is damaged"
+    );
+    Ok((field(16), field(24)))
+}
+
+/// The entries of a closed group, after its `sectors` and `table` sections
+/// were checked.
+fn read_closed_group<R: Read + Seek>(file: &mut R, group: &ClosedGroup) -> Result<Vec<u32>> {
+    let (next, size) = read_descriptor(file, group.descriptor, "sectors")?;
+    ensure!(
+        next == group.table
+            && size == group.table - group.descriptor
+            && group.base == group.descriptor + DESCRIPTOR_LEN,
+        "the E01 sectors section at byte {} does not match its resume state",
+        group.descriptor
+    );
+    ensure!(
+        group.chunks <= MAX_TABLE_ENTRIES,
+        "the resume state lists an E01 group of {} chunks",
+        group.chunks
+    );
+    let (_, size) = read_descriptor(file, group.table, "table")?;
+    let expected = table_payload_entries(group)?;
+    ensure!(
+        size == DESCRIPTOR_LEN + expected as u64,
+        "the E01 table at byte {} has the wrong size",
+        group.table
+    );
+    let payload = read_bytes(file, group.table + DESCRIPTOR_LEN, expected as u64)?;
+    let count = u32::try_from(group.chunks).context("E01 table entry count")?;
+    let mut entries = Vec::with_capacity(group.chunks);
+    for raw in payload
+        .get(24..24 + group.chunks * 4)
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+    {
+        entries.push(u32::from_le_bytes(*raw));
+    }
+    ensure!(
+        table_payload(&entries, group.base)? == payload && entries.len() == count as usize,
+        "the E01 table at byte {} does not check out",
+        group.table
+    );
+    Ok(entries)
+}
+
+fn table_payload_entries(group: &ClosedGroup) -> Result<usize> {
+    group
+        .chunks
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(28))
+        .context("E01 table size")
+}
+
+/// Where the next group starts: after the `table` and `table2` at `table`.
+fn after_tables<R: Read + Seek>(file: &mut R, table: u64) -> Result<u64> {
+    let (next, size) = read_descriptor(file, table, "table")?;
+    ensure!(
+        next == table + size,
+        "the E01 table at byte {table} is linked wrongly"
+    );
+    let (after, size2) = read_descriptor(file, next, "table2")?;
+    ensure!(
+        size2 == size && after == next + size2,
+        "the E01 table2 at byte {next} does not mirror its table"
+    );
+    Ok(after)
+}
+
+/// Decode the chunks listed by `entries` (relative to `base`); the last one
+/// ends at `end`.
+fn replay_chunks<R: Read + Seek>(
+    file: &mut R,
+    base: u64,
+    entries: &[u32],
+    end: u64,
+    feed: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut chunk = vec![0u8; CHUNK_SIZE];
+    for (index, entry) in entries.iter().enumerate() {
+        let start = base + u64::from(entry & 0x7fff_ffff);
+        let stop = match entries.get(index + 1) {
+            Some(next) => base + u64::from(next & 0x7fff_ffff),
+            None => end,
+        };
+        ensure!(
+            stop > start && stop - start <= CHUNK_SIZE as u64 + 4,
+            "an E01 chunk at byte {start} has an impossible length"
+        );
+        let stored = read_bytes(file, start, stop - start)?;
+        if entry & 0x8000_0000 != 0 {
+            let mut decoder = flate2::read::ZlibDecoder::new(stored.as_slice());
+            decoder
+                .read_exact(&mut chunk)
+                .with_context(|| format!("the E01 chunk at byte {start} does not inflate"))?;
+            ensure!(
+                decoder.read(&mut [0u8; 1]).is_ok_and(|n| n == 0),
+                "the E01 chunk at byte {start} inflates to more than a chunk"
+            );
+        } else {
+            let (data, sum) = stored.split_at(stored.len().saturating_sub(4));
+            ensure!(
+                data.len() == CHUNK_SIZE && sum == adler32(data).to_le_bytes(),
+                "the stored E01 chunk at byte {start} fails its checksum"
+            );
+            chunk.copy_from_slice(data);
+        }
+        feed(&chunk)?;
+    }
+    Ok(())
+}
+
+/// The `digest` payload: MD5, SHA-1, 40 bytes of padding and the Adler-32 of
+/// the 76 bytes before it (libewf `ewf_digest_t`).
+fn digest_payload(md5: &[u8; 16], sha1: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(md5);
+    out.extend_from_slice(sha1);
+    out.extend_from_slice(&[0u8; 40]);
+    let checksum = adler32(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
 }
 
 /// One chunk as stored: zlib when smaller, else the data and its Adler-32.
@@ -747,7 +1201,7 @@ mod tests {
             names,
             [
                 "header2", "header2", "header", "volume", "sectors", "table", "table2", "data",
-                "hash", "done"
+                "digest", "hash", "done"
             ]
         );
         assert_eq!(summary.media_len, 100_352);

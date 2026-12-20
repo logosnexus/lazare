@@ -1,6 +1,6 @@
 #![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -47,6 +47,11 @@ pub fn create_private_temp(path: &Path) -> Result<(PathBuf, File)> {
         "cannot create a unique temporary file next to '{}'",
         path.display()
     )
+}
+
+/// D-440: create `path` owner-only, failing if it exists.
+pub fn create_private_file(path: &Path) -> Result<File> {
+    open_create_new(path).with_context(|| format!("cannot create '{}'", path.display()))
 }
 
 /// H-38/D-143: replace `final_path` with a finished temporary file.
@@ -213,6 +218,24 @@ pub fn hex(data: &[u8]) -> String {
         s.push(HEX.get((b & 0x0f) as usize).copied().unwrap_or(b'0') as char);
     }
     s
+}
+
+/// Decode `N` bytes of hexadecimal (either case), as written by [`hex`].
+pub fn unhex<const N: usize>(text: &str) -> Result<[u8; N]> {
+    let digits = text.as_bytes();
+    ensure!(
+        digits.len() == N * 2,
+        "expected {} hex digits, got {}",
+        N * 2,
+        digits.len()
+    );
+    ensure!(digits.iter().all(u8::is_ascii_hexdigit), "not hexadecimal");
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair.as_slice()).context("not hexadecimal")?;
+        *slot = u8::from_str_radix(pair, 16).context("not hexadecimal")?;
+    }
+    Ok(out)
 }
 
 /// Format a byte count for humans, using binary units.

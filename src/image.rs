@@ -103,7 +103,7 @@ impl Default for VhdSectorBitmap {
 }
 
 /// A byte range that could not be read from the source, with the reason.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct UnreadableRegion {
     /// Start offset of the unreadable region.
     pub offset: u64,
@@ -112,7 +112,7 @@ pub struct UnreadableRegion {
     /// Stable failure key, without the request offset (H-36).
     pub reason: String,
     /// First human-readable failure text for this merged region (H-36).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
 }
 

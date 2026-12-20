@@ -87,6 +87,8 @@ struct Walk {
     sections: Vec<String>,
     media: Vec<u8>,
     md5: String,
+    digest_md5: String,
+    digest_sha1: String,
     header2: String,
     header: String,
     errors: Vec<(u32, u32)>,
@@ -180,6 +182,14 @@ fn walk(file: &[u8]) -> Walk {
                     .map(|i| (u32_at(entries, 8 * i), u32_at(entries, 8 * i + 4)))
                     .collect();
             }
+            "digest" => {
+                // D-446: MD5, SHA-1, 40 bytes of padding, Adler-32.
+                assert_eq!(data.len(), 80);
+                assert_eq!(u32_at(data, 76), adler32(&data[..76]));
+                assert!(data[36..76].iter().all(|&b| b == 0));
+                walk.digest_md5 = lazare::util::hex(&data[..16]);
+                walk.digest_sha1 = lazare::util::hex(&data[16..36]);
+            }
             "hash" => {
                 assert_eq!(data.len(), 36);
                 assert_eq!(u32_at(data, 32), adler32(&data[..32]));
@@ -202,6 +212,12 @@ fn walk(file: &[u8]) -> Walk {
     assert_eq!(walk.media.len(), sectors * 512);
     assert_eq!(chunks, walk.compressed + walk.stored);
     assert_eq!(md5_hex(&walk.media), walk.md5, "hash section");
+    assert_eq!(walk.digest_md5, walk.md5, "digest section");
+    assert_eq!(
+        lazare::util::hex(&sha1::Sha1::digest(&walk.media)),
+        walk.digest_sha1,
+        "digest section"
+    );
     walk
 }
 
@@ -249,8 +265,8 @@ fn a_raw_source_becomes_an_e01_that_reads_back_with_its_hashes_and_case_fields()
     assert_eq!(
         walk.sections,
         [
-            "header2", "header2", "header", "volume", "sectors", "table", "table2", "data", "hash",
-            "done"
+            "header2", "header2", "header", "volume", "sectors", "table", "table2", "data",
+            "digest", "hash", "done"
         ]
     );
     assert_eq!(walk.media, padded);
@@ -267,6 +283,7 @@ fn a_raw_source_becomes_an_e01_that_reads_back_with_its_hashes_and_case_fields()
     assert_eq!(doc["image_size"], 300_032);
     assert_eq!(doc["sha256"], sha256_hex(&padded));
     assert_eq!(doc["md5"], md5_hex(&padded));
+    assert_eq!(doc["sha1"], lazare::util::hex(&sha1::Sha1::digest(&padded)));
     assert_eq!(doc["complete"], true);
 
     // lazare reads its own E01 back to the same bytes.

@@ -151,6 +151,11 @@
 [image.reports]
 # map = "evidence.map.json"           # SHA-256 and unreadable ranges; unset
 
+[image.resume]                        # continue an interrupted copy
+# resume = false                      # continue FILE.lazare-partial instead of starting over
+# resume-check = "sample"             # sample | full (how much of the copied part is compared)
+# checkpoint-every = "1G"             # bytes copied between two saved resume points
+
 [image.e01]                           # stored in the E01 header
 # compression = "fast"                # none | fast | best
 # case-number = "2026-0042"
