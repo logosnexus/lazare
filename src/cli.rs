@@ -1834,6 +1834,18 @@ fn hash_scan_source(
     Ok(Hashed::Done(Some(digest)))
 }
 
+/// D-255: a post-pass that cannot run is refused before the scan writes
+/// anything, not after it.
+fn refuse_unrunnable_post_passes(args: &ScanArgs, volumes: &[FsInfo]) -> Result<()> {
+    if args.free_stream && volumes.len() != 1 {
+        bail!("--recover free-stream requires exactly one selected volume; use --partition <N>");
+    }
+    if args.metadata && volumes.is_empty() {
+        bail!("--recover metadata requires at least one selected volume");
+    }
+    Ok(())
+}
+
 fn scan(args: ScanArgs) -> Result<i32> {
     ui::banner();
     let interrupt = scan::install_interrupt_handler()?;
@@ -1874,14 +1886,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
     // H-55: opening counts against --time-budget; a scan that starts after the
     // deadline stops on its first check instead of inheriting a fresh budget.
     remaining_time_budget(&mut opts, args.time_budget, open_started);
-    // D-255: a post-pass that cannot run is refused before the scan writes
-    // anything, not after it.
-    if args.free_stream && selection.volumes.len() != 1 {
-        bail!("--recover free-stream requires exactly one selected volume; use --partition <N>");
-    }
-    if args.metadata && selection.volumes.is_empty() {
-        bail!("--recover metadata requires at least one selected volume");
-    }
+    refuse_unrunnable_post_passes(&args, &selection.volumes)?;
     let input = scan::ScanInput {
         source,
         image: &image.display,
