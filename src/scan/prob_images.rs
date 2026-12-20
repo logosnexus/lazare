@@ -584,9 +584,11 @@ impl ClusterReader for SourceReader<'_> {
 const MAX_HEAD_READ: usize = 16 << 20;
 
 /// Bytes held in memory for the decoder of the file at `cand`, and the
-/// decoder's own limit.
+/// decoder's own limit. D-303: the head is read only up to the end of the
+/// candidate's extent, so an unallocated scan never reads allocated bytes.
 fn decoder_bytes(source: &dyn ImageSource, cand: &Candidate) -> Option<u64> {
-    let avail = usize::try_from(source.len().saturating_sub(cand.offset)).unwrap_or(usize::MAX);
+    let end = source.len().min(cand.extent_end);
+    let avail = usize::try_from(end.saturating_sub(cand.offset)).unwrap_or(usize::MAX);
     let mut size = 64 * 1024;
     loop {
         let mut head = vec![0u8; size.min(avail)];
@@ -1076,6 +1078,79 @@ mod tests {
             jpeg::store_bytes(&file[..64 * 1024]),
             jpeg::Store::Truncated
         );
+        // D-303: a frame past the end of the candidate's extent is not read.
+        let short = Candidate {
+            extent_end: 128 * 1024,
+            ..cand(FileType::Jpeg)
+        };
+        assert_eq!(decoder_bytes(&source, &short), None);
+    }
+
+    /// D-261 (tested by D-304): a head left untried because the stage's
+    /// deadline passed marks the run nondeterministic; a stage that tries
+    /// every head does not.
+    #[test]
+    fn d261_a_stage_deadline_marks_the_run_nondeterministic() {
+        let jpeg = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/d155_baseline.jpg"),
+        )
+        .unwrap();
+        let cluster = 4096u64;
+        let len = (jpeg.len() as u64).div_ceil(cluster) * cluster;
+        let mut data = jpeg;
+        data.resize(len as usize, 0);
+        let source = MemSource::new(data);
+        let fs = FsInfo {
+            kind: crate::fs::FsKind::Fat32,
+            offset: 0,
+            length: len,
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: cluster,
+            data_start: 0,
+            total_clusters: len / cluster,
+            free_clusters: len / cluster,
+            free_extents: vec![Extent { offset: 0, len }],
+            partition_index: None,
+            partition_type: None,
+            label: None,
+            details: std::collections::BTreeMap::new(),
+            fat_cache: None,
+            boot_at: None,
+        };
+        let candidates = [Candidate {
+            offset: 0,
+            extent_end: len,
+            extent_id: 0,
+            kind: FileType::Jpeg,
+        }];
+        let extents = [Extent { offset: 0, len }];
+        let budget = Arc::new(MemoryBudget::new(64 << 20));
+        let stop = Stop::new(Instant::now(), std::time::Duration::from_secs(60), None);
+        let run = |limit: std::time::Duration| {
+            let opts = ScanOptions {
+                types: vec![FileType::Jpeg],
+                frag_time_limit: limit,
+                ..ScanOptions::default()
+            };
+            let ctx = ReassemblyCtx {
+                source: &source,
+                candidates: &candidates,
+                extents: &extents,
+                volumes: std::slice::from_ref(&fs),
+                opts: &opts,
+                budget: &budget,
+                stop: &stop,
+            };
+            let mut state = FragmentScanState::new(Instant::now(), &[], &opts, &[]);
+            let mut warnings = Vec::new();
+            let mut errors = Vec::new();
+            reassemble_images(&ctx, &[], &mut state, &mut warnings, &mut errors).unwrap();
+            state.image_time_limit
+        };
+        assert!(run(std::time::Duration::ZERO));
+        assert!(!run(std::time::Duration::from_secs(60)));
     }
 
     /// The fuzz entry runs to the end on the committed seeds, on every

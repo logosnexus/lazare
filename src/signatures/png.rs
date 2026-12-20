@@ -3,6 +3,12 @@ use super::{png_chunk_crc_check, Analysis, Need, ValidationCheck, ValidationLimi
 use crc32fast::Hasher;
 
 const PNG_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+/// The largest chunk length the PNG specification allows (D-275).
+const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
+
+/// The CRC failures kept as separate checks (D-276); the rest are counted.
+const MAX_CRC_CHECKS: usize = 16;
+
 pub(crate) const IEND_SUFFIX: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
 ];
@@ -89,9 +95,18 @@ pub fn analyze_with_limits(data: &[u8], at_limit: bool, limits: ValidationLimits
                 if progress.idat {
                     return Need::Reject("PNG PLTE follows IDAT".into());
                 }
+                if let Err(need) = apply_plte(&chunk, &mut progress) {
+                    return need;
+                }
                 progress.plte = true;
             }
             b"IDAT" => {
+                // D-277: the image data is one run of consecutive IDAT
+                // chunks. A later IDAT is not part of this image; what came
+                // before it is a salvageable prefix.
+                if progress.idat_closed {
+                    return progress.truncated(true, "IDAT chunks are not consecutive");
+                }
                 progress.idat = true;
                 progress.idat_ranges.push((pos + 8, pos + 8 + chunk.len));
             }
@@ -104,6 +119,9 @@ pub fn analyze_with_limits(data: &[u8], at_limit: bool, limits: ValidationLimits
                 break;
             }
             _ => {}
+        }
+        if progress.idat && chunk.ctype != b"IDAT" {
+            progress.idat_closed = true;
         }
 
         chunks += 1;
@@ -161,8 +179,13 @@ fn read_png_chunk<'a>(
         }
         return Err(Need::Reject("PNG chunk type is not alphabetic".into()));
     }
-    if len > 256 * 1024 * 1024 {
-        return Err(Need::Reject(format!("implausible PNG chunk length {len}")));
+    // D-275: the specification allows chunks up to 2^31-1 bytes. A longer
+    // declared length is not PNG; a shorter one that runs past the buffer is
+    // a cut chunk, decided by a longer read like any other.
+    if len > PNG_MAX_CHUNK_LEN {
+        return Err(Need::Reject(format!(
+            "PNG chunk length {len} exceeds 2^31-1"
+        )));
     }
     let chunk_end = match pos.checked_add(12).and_then(|v| v.checked_add(len)) {
         Some(v) if v <= data.len() => v,
@@ -325,9 +348,50 @@ fn update_chunk_crc(pos: usize, chunk: &PngChunk<'_>, progress: &mut PngProgress
     if hasher.finalize() != chunk.stored_crc {
         progress.bad_crc += 1;
         progress.crc_failed = true;
-        progress.checks.push(png_chunk_crc_check(chunk.ctype, pos));
+        // D-276: one check per bad chunk up to a bound; the note counts all.
+        if (progress.bad_crc as usize) <= MAX_CRC_CHECKS {
+            progress.checks.push(png_chunk_crc_check(chunk.ctype, pos));
+        }
     } else if !progress.crc_failed {
         progress.validated_prefix = chunk.chunk_end as u64;
+    }
+}
+
+/// D-274: a palette holds whole RGB triples, at least one, and no more than
+/// the bit depth can index. An indexed image cannot be decoded without a
+/// valid one, so it is refused; in a truecolour image the palette is only a
+/// suggestion (decoders ignore a bad one) and a greyscale image must not have
+/// one, so those are failed checks, not refusals.
+fn apply_plte(chunk: &PngChunk<'_>, progress: &mut PngProgress) -> Result<(), Need> {
+    if progress.plte {
+        return Err(Need::Reject("duplicate PNG PLTE".into()));
+    }
+    let entries = chunk.len / 3;
+    let indexed = progress.color_type == 3;
+    let max = if indexed {
+        1usize << progress.bit_depth.min(8)
+    } else {
+        256
+    };
+    let problem = if matches!(progress.color_type, 0 | 4) {
+        Some("greyscale PNG has a PLTE chunk".to_string())
+    } else if !chunk.len.is_multiple_of(3) || entries == 0 || entries > max {
+        Some(format!(
+            "PNG PLTE length {} is not 1 to {max} RGB entries",
+            chunk.len
+        ))
+    } else {
+        None
+    };
+    match problem {
+        Some(why) if indexed => Err(Need::Reject(why)),
+        Some(why) => {
+            progress
+                .checks
+                .push(ValidationCheck::new("png_palette", Some(false), why));
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -481,6 +545,8 @@ struct PngProgress {
     ihdr: bool,
     idat: bool,
     plte: bool,
+    /// A chunk other than IDAT followed the image data (D-277).
+    idat_closed: bool,
     bad_crc: u32,
     width: u32,
     height: u32,
@@ -652,5 +718,117 @@ mod tests {
         d.extend(chunk(b"IDAT", &[1, 2, 3]));
         d.extend(chunk(b"IEND", &[]));
         assert!(matches!(analyze(&d, true), Need::Reject(_)));
+    }
+
+    fn indexed(depth: u8, palette: &[u8]) -> Vec<u8> {
+        let mut d = PNG_MAGIC.to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[depth, 3, 0, 0, 0]);
+        d.extend(chunk(b"IHDR", &ihdr));
+        d.extend(chunk(b"PLTE", palette));
+        d.extend(chunk(b"IDAT", &[0x78, 0x9C, 0x63, 0, 0, 0, 1, 0, 1]));
+        d.extend(chunk(b"IEND", &[]));
+        d
+    }
+
+    /// D-274 (T3): an indexed PNG needs a palette of whole RGB entries, at
+    /// least one and no more than its bit depth indexes.
+    #[test]
+    fn d274_indexed_palette_length_is_checked() {
+        assert!(matches!(
+            analyze(&indexed(8, &[0; 3]), true),
+            Need::Analyzed(_)
+        ));
+        assert!(matches!(
+            analyze(&indexed(8, &[0; 768]), true),
+            Need::Analyzed(_)
+        ));
+        for (depth, len) in [(8, 4), (8, 771), (8, 0), (1, 9)] {
+            assert!(
+                matches!(
+                    analyze(&indexed(depth, &vec![0; len]), true),
+                    Need::Reject(_)
+                ),
+                "depth {depth} PLTE length {len}"
+            );
+        }
+        // A suggested palette in a truecolour image is only a failed check.
+        let mut d = png(2);
+        let at = d.len() - 12 - 21;
+        let plte = chunk(b"PLTE", &[0; 4]);
+        d.splice(at..at, plte);
+        match analyze(&d, true) {
+            Need::Analyzed(a) => {
+                assert!(a.integrity_checks.iter().any(|c| c.name == "png_palette"))
+            }
+            _ => panic!("expected an analysis"),
+        }
+    }
+
+    /// D-275 (T5): a chunk longer than 256 MiB but within the specification
+    /// is a cut chunk when the buffer ends inside it, not a refusal.
+    #[test]
+    fn d275_long_chunk_within_the_spec_is_a_cut() {
+        let mut d = png(2);
+        let iend = d.len() - 12;
+        d.truncate(iend);
+        d.extend_from_slice(&(300u32 << 20).to_be_bytes());
+        d.extend_from_slice(b"tEXt");
+        d.extend_from_slice(&[b'a'; 64]);
+        assert!(matches!(analyze(&d, false), Need::More));
+        assert!(matches!(analyze(&d, true), Need::Analyzed(a) if !a.complete));
+        d.truncate(iend);
+        d.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+        d.extend_from_slice(b"tEXt");
+        assert!(matches!(analyze(&d, true), Need::Reject(_)));
+    }
+
+    /// D-276: the CRC failures kept as checks are bounded; the note counts
+    /// every one.
+    #[test]
+    fn d276_bad_crc_checks_are_bounded() {
+        let mut d = png(2);
+        let iend = d.len() - 12;
+        let tail = d.split_off(iend);
+        for _ in 0..100 {
+            let mut bad = chunk(b"tEXt", b"k\0v");
+            let n = bad.len();
+            bad[n - 1] ^= 0xff;
+            d.extend(bad);
+        }
+        d.extend(tail);
+        match analyze(&d, true) {
+            Need::Analyzed(a) => {
+                assert_eq!(a.integrity_checks.len(), MAX_CRC_CHECKS);
+                assert!(
+                    a.notes.iter().any(|n| n.contains("100 chunk CRC")),
+                    "{:?}",
+                    a.notes
+                );
+            }
+            _ => panic!("expected an analysis"),
+        }
+    }
+
+    /// D-277: IDAT chunks are consecutive; a later IDAT ends the image at
+    /// the chunk before it.
+    #[test]
+    fn d277_idat_after_another_chunk_ends_the_image() {
+        let mut d = png(2);
+        let iend = d.len() - 12;
+        let tail = d.split_off(iend);
+        let keep = d.len() + 12 + 3;
+        d.extend(chunk(b"tEXt", b"k\0v"));
+        d.extend(chunk(b"IDAT", &[0, 0]));
+        d.extend(tail);
+        match analyze(&d, true) {
+            Need::Analyzed(a) => {
+                assert!(!a.complete);
+                assert_eq!(a.end, keep);
+            }
+            _ => panic!("expected an analysis"),
+        }
     }
 }

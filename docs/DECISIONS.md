@@ -7022,3 +7022,255 @@ byte, so `/Size` and `/Root` sit inside a hex string; in 9042 an unmatched `(`
 in the trailer opens a literal string that holds `/Root`. Neither trailer has a
 direct key, so the new "no direct /Root" verdict is right. The digest was
 refreshed; the code did not change.
+
+## D-269. Bound and charge the PDF `startxref` target check (2026-12-20)
+
+Review (2026-12-20), F1: each `%%EOF` candidate checked its `startxref`
+target by walking an arbitrary run of whitespace, and only 16 bytes per EOF
+were charged, so a file of thousands of EOFs pointing into one long run took
+seconds and `--max-work-per-candidate` could not stop it. The target token is
+read within 256 bytes (`STARTXREF_TOKEN_WINDOW`) and the window is charged.
+The reproduction (3000 EOFs, 256 KiB of whitespace) fell from 5.7 s to 0.03 s.
+
+## D-270. Charge the window scans of xref entries (2026-12-20)
+
+Review (2026-12-20), F2: finding the end of each object named by a classic
+table or a type-1 xref stream entry scanned windows that were not charged.
+The bytes each search reads are charged.
+
+## D-271. Bound a PDF predictor row by the validator memory (2026-12-20)
+
+Review (2026-12-20), N2: a PNG predictor row was bounded by a 16 MiB constant,
+not by `--max-validator-memory`. It is held in memory, so it is bounded by
+that limit.
+
+## D-272. An MP4 walk stopped by its box cap is not complete (2026-12-20)
+
+Review (2026-12-20), T1: the top-level walk ended at `MAX_TOP_BOXES` as if the
+file ended there, and an unknown well-formed box ended the walk. A cap now
+stops as `Capped` and is not an end; an unknown box with a printable type is
+stepped over by its size, as ISO BMFF readers do. A file is complete only
+when its structural problem list is empty.
+
+## D-273. Report MP4 tracks past the track limit (2026-12-20)
+
+Review (2026-12-20): tracks past 256 were dropped silently, so their samples
+were never checked. They are named in a note and the file is not called
+complete.
+
+## D-274. A PNG palette must be whole and fit the bit depth (2026-12-20)
+
+Review (2026-12-20), T3: `PLTE` was not checked. An indexed image needs a
+palette of whole RGB triples, at least one and at most what its bit depth
+indexes; otherwise it is refused. In a truecolour image a bad palette is a
+failed check, and a greyscale image with one fails a check too.
+
+## D-275. PNG chunks may be as long as the specification allows (2026-12-20)
+
+Review (2026-12-20), T5: a chunk longer than 256 MiB was refused although the
+specification allows 2^31-1 bytes. A longer length is not PNG; a shorter one
+that runs past the buffer is a cut chunk, decided by a longer read.
+
+## D-276. Bound the PNG CRC failures kept as checks (2026-12-20)
+
+Review (2026-12-20): every bad chunk CRC became its own check, so a crafted
+file could make the report grow with its chunk count. Sixteen are kept
+(`MAX_CRC_CHECKS`) and the note counts all of them.
+
+## D-277. PNG image data is one run of IDAT chunks (2026-12-20)
+
+Review (2026-12-20): IDAT chunks after another chunk were taken as part of the
+image, and the image reassembly decoder accepted a second IHDR. A later IDAT
+ends the image at the chunk before it, and a second IHDR is not part of a PNG.
+
+## D-278. A JPEG has one frame unless it is hierarchical (2026-12-20)
+
+Review (2026-12-20), T4: a second SOF was accepted, and a frame header was not
+checked against the components it names. A second frame is refused unless
+the file is hierarchical (differential frames); the header must name 1 to 4
+components and hold 3 bytes for each.
+
+## D-279. Filter a session's candidates while loading it (2026-12-20)
+
+Review (2026-12-20), T2: `--resume` parsed the whole candidate list into
+memory before filtering it. The list is filtered and bounded as it is parsed,
+so a large or hostile session file cannot hold more than a scan would.
+
+## D-280. Bound the E01 reader's unreadable-chunk record and report its cache (2026-12-20)
+
+Review (2026-12-20), N5 and fourth pass: the set of chunks already reported unreadable grew
+with every bad chunk. It holds at most `MAX_REPORTED_CHUNKS`; past the bound,
+a chunk counts as reported only when the last logged range covers it, so the
+log may at worst name a range twice. The chunk cache always keeps the chunk
+it just loaded, so the size it reports for memory accounting is at least one
+chunk, however low the cap is set.
+
+## D-281. Share the ZIP index entries and check the deadline (2026-12-20)
+
+Review (2026-12-20), N6: each ZIP plan copied its directory's entries, which
+were charged once, so the memory held was larger than counted, and matching
+heads against directories did not check the deadline. Entries and tails are
+shared (`Arc`) and the loops check the stage deadline.
+
+## D-282. MP4 and splice reads in reassembly allocate fallibly (2026-12-20)
+
+Review (2026-12-20): sample reads in MP4 reassembly and the splice window
+allocated with `vec!`. They use `try_reserve`; a read that cannot be
+allocated is a miss, not an abort, and only the best placement is kept.
+
+## D-283. Check an NTFS read against its runlist before allocating (2026-12-20)
+
+Review (2026-12-20): an NTFS attribute read allocated its declared size before
+checking that the runlist covered it, and the bitmap read could exceed the
+volume. A read the runlist cannot cover is refused before allocation, and only
+the bitmap bytes that cover the volume's clusters are used.
+
+## D-284. NTFS data runs must start at VCN 0 and be contiguous (2026-12-20)
+
+Review (2026-12-20): runs with gaps or overlaps between their VCNs were
+accepted, so the pieces were written in the wrong place. The metadata reader
+requires the runs to start at VCN 0 and follow one another.
+
+## D-285. Checked arithmetic in SQLite record headers (2026-12-20)
+
+Review (2026-12-20): crafted serial types and header sizes could wrap the sums
+in the SQLite placer. The sums are checked; a record that would wrap is
+refused.
+
+## D-286. Map `$LogFile` operations by record (2026-12-20)
+
+Review (2026-12-20): matching a deallocation to its allocation searched every
+operation, so the history walk grew with the square of the log. Operations are
+indexed by record.
+
+## D-287. Use the backup GPT when the primary is damaged (2026-12-20)
+
+Review (2026-12-20): the GPT header and entry CRC-32s were not checked. The
+primary is used when both match, otherwise the backup (at the primary's
+alternate LBA or the last LBA) when its CRCs match. When neither matches, the
+primary is still read: its partitions are worth trying, and each volume found
+is checked on its own.
+
+## D-288. Refuse a VMDK NOACCESS extent (2026-12-20)
+
+Review (2026-12-20): a NOACCESS extent line ended the extent list, so the disk
+looked shorter. Such an extent is part of the address space and cannot be
+read, so the descriptor is refused.
+
+## D-289. Probe at most 128 partitions for a filesystem (2026-12-20)
+
+Review (2026-12-20): a GPT may list thousands of partitions, and each probe can
+read a whole FAT or MFT. At most 128 are probed (`MAX_PROBED_PARTITIONS`);
+the rest are listed as not probed.
+
+## D-290. The metadata pass stops at Ctrl-C and its deadline (2026-12-20)
+
+Review (2026-12-20): the NTFS, FAT32 and exFAT walks and the NTFS
+history readers did not poll the deadline or the interrupt. `MetadataReads`
+carries a `MetadataStop` (deadline and interrupt) that the long loops poll;
+the rest of the MFT is counted as unscanned and history sources are skipped.
+A Ctrl-C that stops the pass marks the run interrupted
+(`METADATA_INTERRUPTED`).
+
+## D-291. The fragment footer scan reads only the heads' windows (2026-12-20)
+
+Review (2026-12-20): the footer scan read one range up to the farthest head
+window, a footer straddling two chunks could be missed, and the scan did not
+check the deadline. The windows are merged and only chunks that meet one are
+read; every footer that starts in a chunk is found with the plan's overlap;
+the deadline is checked per chunk.
+
+## D-292. A command-line argument that is not UTF-8 is escaped (2026-12-20)
+
+Review (2026-12-20): `std::env::args` panics on an argument that is not valid
+UTF-8. The report's argv is built from `args_os`; on Unix invalid bytes are
+written as `\xNN`.
+
+## D-293. Refuse a report named as the next image segment (2026-12-20)
+
+Review (2026-12-20): a report, session or log written beside an E01 or split
+set under the name of its next segment would be read as part of the image the
+next time it is opened. That name (the next E01 extension, or a split number
+below the first or one past the last) is refused.
+
+## D-294. `info` escapes control characters (2026-12-20)
+
+Review (2026-12-20): `info` printed volume labels and file names raw, so they
+could drive the terminal. Each line is sanitized as `docs/UI.md` promises;
+line breaks are kept.
+
+## D-295. `info` reports volumes that failed to parse (2026-12-20)
+
+Review (2026-12-20): a recognised volume that failed to parse disappeared from
+`info`. Each is reported as `VOLUME_PARSE_FAILED` and the command exits 3.
+
+## D-296. Compare output paths through missing directories (2026-12-20)
+
+Review (2026-12-20): the guard that keeps outputs off the input compared
+canonical paths only when the path existed, so `out/../disk.img` through a
+missing `out/` was not seen. The longest existing prefix is canonicalized and
+the rest is normalised by name.
+
+## D-297. `--json` prints the partial report on an abort (2026-12-20)
+
+Review (2026-12-20), F26: an aborted scan wrote its partial report but printed
+no NDJSON lines. The lines are built from the partial report.
+
+## D-298. `--no-fs` with a filesystem mode is a usage error (2026-12-20)
+
+Review (2026-12-20): `--no-fs --mode unallocated` (or `allocated`) was refused
+only after the image was opened, with exit 1. It is a usage error (exit 2)
+before anything is opened.
+
+## D-299. Release the held log once and say what was dropped (2026-12-20)
+
+Review (2026-12-20), N1: a second release of the held log replaced an open log,
+and bytes past the hold limit were dropped silently. Only a held log is
+released, and the released log says how many bytes were not kept.
+
+## D-300. Tooling fails closed (2026-12-20)
+
+Review (2026-12-20), N7 and T6: `perf_gate.py` printed green when its binary,
+thresholds or baseline were missing; `check-msrv.sh` passed without the
+toolchain; `fetch_cfreds.sh` skipped SHA-1 checks without `sha1sum`. Each is
+now an error; skipping the MSRV check takes `LAZARE_SKIP_MSRV=1`. The dead
+`BASELINE` constant was removed from `perf_gate_o.py`.
+
+## D-301. The schema counts four newer counters (2026-12-20)
+
+Review (2026-12-20), F6: `report.schema.json` said five newer stats counters;
+there are four.
+
+## D-302. The work meter covers JPEG, PNG, SQLite and the index judge (2026-12-20)
+
+Review (2026-12-20): the JPEG, PNG and SQLite analyzers and the JPEG and PNG
+decode checks took no meter (D-194), and index-guided reassembly judged its
+bytes with none. Each pass is charged before it runs: the JPEG walk once, the
+PNG walk and inflate twice, the SQLite header, and the JPEG and PNG checks
+twice. The judge uses one meter of `--max-work-per-candidate`; a spent budget
+leaves the file unplaced and is named in the stage's warning. Decoded pixels
+stay bounded by `--max-validator-memory`, not the meter, so a large valid
+photo needs no larger work budget than before.
+
+## D-303. Read an image head only within its extent (2026-12-20)
+
+Review (2026-12-20): `decoder_bytes` read up to 16 MiB from the source, so an
+unallocated scan could read allocated bytes past the candidate's extent. It
+reads only up to the extent's end.
+
+## D-304. Tests for D-254, D-258 and D-261 (2026-12-20)
+
+Review (2026-12-20), N3: three fixes had no test although existing fixtures
+reach them. `d254_*` checks what a post-pass gets of `--time-budget`,
+`d258_*` allocates a cluster inside a PNG CRC join's tail, and `d261_*` runs
+image reassembly past its deadline. The second and third were checked to fail
+with their fix removed.
+
+## D-305. Accept the E01 all-or-nothing checksum rule (2026-12-20)
+
+Review (2026-12-20), N4: D-239 refuses a segment that stores some checksums
+and leaves others zero. Genuine libewf and EnCase 6 output and the project's
+writer store all of them, and no writer that mixes them is known; accepting a
+mix would let a forged segment skip the checks it zeroes. The rule stays, and
+LIMITATIONS.md names it. A sample from another writer would be added to the
+corpus if one appears.

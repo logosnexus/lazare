@@ -217,6 +217,9 @@ enum TopStop {
     Clean,
     /// The last box runs past the end of the read limit.
     Cut,
+    /// The walk reached [`MAX_TOP_BOXES`] with more boxes after it (D-272):
+    /// what follows was not walked, so the carve is not complete.
+    Capped,
 }
 
 struct TopWalk {
@@ -227,6 +230,18 @@ struct TopWalk {
     /// Kind of the box the read limit cut, when its header was readable
     /// (D-151). A cut `mdat` is not a missing `mdat`.
     cut: Option<[u8; 4]>,
+    /// Well-formed top-level boxes of a type the walk does not know, which
+    /// it stepped over by size (D-272).
+    unknown: usize,
+}
+
+/// A box type made of printable ASCII, as every registered and private
+/// ISO BMFF type is (D-272). Other bytes after the last box are the end of
+/// the file, not an unknown box.
+fn printable_kind(kind: [u8; 4]) -> bool {
+    kind.iter().all(|b| (0x20..=0x7e).contains(b))
+        && kind.first() != Some(&b' ')
+        && kind != *b"ftyp"
 }
 
 enum TopOutcome {
@@ -249,13 +264,30 @@ fn walk_top(
     let mut boxes = Vec::new();
     let mut pos = ftyp_end;
     let mut cut = None;
+    let mut unknown = 0usize;
     let stop = loop {
         charge(work, 16)?;
+        let header = read_header(data, pos, data.len());
         if boxes.len() >= MAX_TOP_BOXES {
-            break TopStop::Clean;
+            // D-272: a cap is not an end. Only a walk whose next bytes are no
+            // box at all, or that has reached the end of the data, ended.
+            let more = pos < data.len() && !matches!(header, Header::Bad);
+            break if more {
+                TopStop::Capped
+            } else {
+                TopStop::Clean
+            };
         }
-        match read_header(data, pos, data.len()) {
+        match header {
             Header::Box(found) if TOP_LEVEL.contains(&&found.kind) => {
+                pos = found.end;
+                boxes.push(found);
+            }
+            // D-272: ISO BMFF readers step over a box they do not know by its
+            // size, so a well-formed box with a printable type is part of the
+            // file, not the end of it.
+            Header::Box(found) if printable_kind(found.kind) => {
+                unknown += 1;
                 pos = found.end;
                 boxes.push(found);
             }
@@ -284,6 +316,7 @@ fn walk_top(
         end,
         stop,
         cut,
+        unknown,
     }))
 }
 
@@ -308,6 +341,8 @@ struct Movie {
     has_mvhd: bool,
     fragmented: bool,
     tracks: Vec<Track>,
+    /// Tracks past [`MAX_TRACKS`], which are not parsed or checked (D-273).
+    skipped_tracks: usize,
 }
 
 /// Width and height from a `tkhd` (16.16 fixed point).
@@ -398,6 +433,7 @@ fn parse_moov(data: &[u8], moov: &BoxAt, work: Option<&WorkMeter>) -> Result<Mov
             b"trak" if movie.tracks.len() < MAX_TRACKS => {
                 movie.tracks.push(parse_track(data, &part));
             }
+            b"trak" => movie.skipped_tracks += 1,
             _ => {}
         }
     }
@@ -474,18 +510,42 @@ fn analyze_inner(
             if !media && !media_cut && movie.tracks.iter().any(|t| t.stco.is_some()) {
                 problems.push("tracks index samples but the file has no mdat box".to_string());
             }
+            // D-273: tracks past the limit are not parsed, so their samples
+            // were never checked.
+            if movie.skipped_tracks > 0 {
+                problems.push(format!(
+                    "{} track(s) past the {MAX_TRACKS}-track limit were not checked",
+                    movie.skipped_tracks
+                ));
+            }
         }
         None => notes.push("no moov box: the sample index is missing; media data kept".into()),
     }
     let damaged = movie.as_ref().and_then(|m| m.damaged.clone());
-    let complete = walk.stop == TopStop::Clean && movie.is_some() && damaged.is_none();
+    let damaged_free = damaged.is_none();
+    // D-272: a structural problem (no mvhd, samples with no mdat, unchecked
+    // tracks) leaves the file usable but not complete.
+    let complete =
+        walk.stop == TopStop::Clean && movie.is_some() && damaged.is_none() && problems.is_empty();
     if let Some(reason) = damaged {
         notes.push(reason);
     }
-    if walk.stop == TopStop::Cut {
-        notes.push("the last box runs past the end of the carve".into());
+    if walk.unknown > 0 {
+        notes.push(format!(
+            "{} top-level box(es) of an unknown type stepped over by size",
+            walk.unknown
+        ));
+    }
+    match walk.stop {
+        TopStop::Cut => notes.push("the last box runs past the end of the carve".into()),
+        TopStop::Capped => notes.push(format!(
+            "the walk stopped at the {MAX_TOP_BOXES}-box limit; later boxes are not carved"
+        )),
+        TopStop::Clean => {}
     }
     let score = if complete {
+        100
+    } else if movie.is_some() && walk.stop == TopStop::Clean && damaged_free {
         100u8.saturating_sub((problems.len().min(4) as u8).saturating_mul(15))
     } else if movie.is_some() {
         50
@@ -1433,5 +1493,86 @@ mod tests {
             let _ = declared_len(head_window(&noisy));
             let _ = last_video_sample_start(&noisy, None);
         }
+    }
+
+    /// D-272 (T1): an unknown, well-formed top-level box is stepped over by
+    /// size, so the `mdat` after it is carved.
+    #[test]
+    fn d272_unknown_top_level_box_is_stepped_over() {
+        let whole = movie(b"isom", &samples(), true);
+        let ftyp_len = 24;
+        let moov_len = u32::from_be_bytes(whole[ftyp_len..ftyp_len + 4].try_into().unwrap());
+        let split = ftyp_len + moov_len as usize;
+        let zzzz = boxed(b"zzzz", &[0u8; 16]);
+        let mut data = whole[..split].to_vec();
+        data.extend_from_slice(&zzzz);
+        data.extend_from_slice(&whole[split..]);
+        let a = analysis(analyze(&data, true, None));
+        assert_eq!(a.end, data.len(), "{:?}", a.notes);
+        assert!(
+            a.notes.iter().any(|n| n.contains("unknown type")),
+            "{:?}",
+            a.notes
+        );
+        // Bytes that are no box at all still end the walk cleanly.
+        let mut tail = whole.clone();
+        tail.extend_from_slice(&[0xffu8; 32]);
+        let a = analysis(analyze(&tail, true, None));
+        assert_eq!(a.end, whole.len());
+        assert!(a.complete);
+    }
+
+    /// D-272 (T1): a walk that hits the top-level box cap with more boxes
+    /// after it is not complete.
+    #[test]
+    fn d272_box_cap_is_not_a_clean_end() {
+        let mut data = movie(b"isom", &samples(), true);
+        let free = boxed(b"free", &[]);
+        for _ in 0..MAX_TOP_BOXES + 4 {
+            data.extend_from_slice(&free);
+        }
+        let a = analysis(analyze(&data, true, None));
+        assert!(!a.complete);
+        assert!(a.end < data.len());
+        assert!(
+            a.notes.iter().any(|n| n.contains("box limit")),
+            "{:?}",
+            a.notes
+        );
+    }
+
+    /// D-272 (T1): a movie whose tracks index samples but that has no media
+    /// box is not complete.
+    #[test]
+    fn d272_samples_without_mdat_are_incomplete() {
+        let whole = movie(b"isom", &samples(), true);
+        let moov_len = u32::from_be_bytes(whole[24..28].try_into().unwrap()) as usize;
+        let data = whole[..24 + moov_len].to_vec();
+        let a = analysis(analyze(&data, true, None));
+        assert!(!a.complete, "{:?}", a.notes);
+        assert!(
+            a.notes.iter().any(|n| n.contains("no mdat")),
+            "{:?}",
+            a.notes
+        );
+    }
+
+    /// D-273: tracks past the track limit are named, and the file is not
+    /// complete, because their samples were never checked.
+    #[test]
+    fn d273_tracks_past_the_limit_are_reported() {
+        let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let mut moov_body = full(b"mvhd", &[0u8; 96]);
+        for _ in 0..MAX_TRACKS + 2 {
+            moov_body.extend_from_slice(&boxed(b"trak", &[]));
+        }
+        let data = [ftyp, boxed(b"moov", &moov_body), boxed(b"mdat", &[0u8; 8])].concat();
+        let a = analysis(analyze(&data, true, None));
+        assert!(!a.complete);
+        assert!(
+            a.notes.iter().any(|n| n.contains("2 track(s) past")),
+            "{:?}",
+            a.notes
+        );
     }
 }

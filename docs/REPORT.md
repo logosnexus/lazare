@@ -386,9 +386,10 @@ first error, so that end is back-end-dependent; a test pins the current
 
 The resource-limit work made the measured PDF validator paths linear and put the
 PDF, ZIP-family, MP4, RAR and repair loops under a deterministic per-candidate work
-budget. The JPEG, PNG and SQLite analyzers and validators, and the reassembly
-`judge` step, take no meter: they are bounded instead by `--max-size`,
-`--max-validator-memory` and the JPEG preflight. A meter charges xref merging, token scans, decoded object-stream bytes
+budget. The JPEG, PNG and SQLite analyzers and validators, and the index-guided
+reassembly `judge` step, are charged for each pass over their bytes;
+decoded JPEG and PNG pixels are bounded by `--max-validator-memory` and the JPEG
+preflight instead. A meter charges xref merging, token scans, decoded object-stream bytes
 and repair revalidation; when `--max-work-per-candidate` is exhausted the
 candidate ends as `CARVEOUT WorkLimit`, which becomes the coded `WORK_LIMIT`
 warning, a partial report and exit 3 (the default 256 MiB budget is unchanged).

@@ -23,6 +23,8 @@ pub struct MetadataPassStats {
     pub extended: usize,
     /// True when the pass stopped at its time limit.
     pub time_limited: bool,
+    /// True when a Ctrl-C stopped the pass (D-290).
+    pub interrupted: bool,
     /// True when `--max-memory` shortened at least one entry (D-151).
     pub memory_limited: bool,
     /// True when the candidate budget stopped the pass.
@@ -73,6 +75,8 @@ pub struct MetadataPassSpec<'a> {
     pub initial_output_bytes: u64,
     /// Metadata read policy and unreadable-region log (H-43).
     pub reads: MetadataReads<'a>,
+    /// Cooperative interrupt of the scan, when the CLI installed one (D-290).
+    pub interrupt: Option<&'a Interrupt>,
 }
 
 /// The option that bounds how many bytes of one deleted entry are read, kept
@@ -209,7 +213,9 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
             ));
             checks.push(ValidationCheck::new(
                 "runlist_bounds",
-                Some(!entry.notes.iter().any(|n| n == "runlist_out_of_bounds")),
+                Some(!entry.notes.iter().any(|n| {
+                    n == "runlist_out_of_bounds" || n == "runlist_not_contiguous_from_start"
+                })),
                 "runlist cluster bounds checked",
             ));
         }
@@ -393,9 +399,21 @@ fn push_named_warning(state: &mut MetadataPassState<'_>, warning: Warning) {
     }
 }
 
-fn metadata_deadline_reached(ctx: &MetadataPassCtx<'_>) -> bool {
-    ctx.deadline
+/// D-290: true once the pass must stop, and records why: a first Ctrl-C or
+/// the end of the time budget.
+fn metadata_stop_reached(ctx: &MetadataPassCtx<'_>, stats: &mut MetadataPassStats) -> bool {
+    if ctx.reads.stop.interrupt.is_some_and(Interrupt::requested) {
+        stats.interrupted = true;
+        return true;
+    }
+    if ctx
+        .deadline
         .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        stats.time_limited = true;
+        return true;
+    }
+    false
 }
 
 fn deleted_entries_for_volume(
@@ -1053,6 +1071,12 @@ fn process_metadata_entry(
 }
 
 fn append_metadata_pass_warnings(state: &mut MetadataPassState<'_>, max_candidates: u64) {
+    if state.stats.interrupted {
+        state.warnings.push(Warning::new(
+            "METADATA_INTERRUPTED",
+            "deleted-metadata pass stopped at a Ctrl-C",
+        ));
+    }
     if state.stats.time_limited {
         state.warnings.push(Warning::new(
             "METADATA_TIME_LIMIT",
@@ -1101,13 +1125,18 @@ pub fn run_metadata_pass(
         start_seq,
         known,
         initial_output_bytes,
-        reads,
+        mut reads,
+        interrupt,
     } = spec;
     let (limits, cap) = metadata_limits(opts, source.cache_bytes());
     let deadline = if limits.time_budget.is_zero() {
         None
     } else {
         Instant::now().checked_add(limits.time_budget)
+    };
+    reads.stop = MetadataStop {
+        deadline,
+        interrupt,
     };
     let mut stats = MetadataPassStats::default();
     let mut warnings = Vec::new();
@@ -1144,16 +1173,14 @@ pub fn run_metadata_pass(
         clipped_known: HashSet::new(),
     };
     for volume in volumes {
-        if metadata_deadline_reached(&ctx) {
-            state.stats.time_limited = true;
+        if metadata_stop_reached(&ctx, state.stats) {
             break;
         }
         let Some(entries) = deleted_entries_for_volume(&ctx, volume, &mut state) else {
             continue;
         };
         for (index, entry) in entries.iter().enumerate() {
-            if metadata_deadline_reached(&ctx) {
-                state.stats.time_limited = true;
+            if metadata_stop_reached(&ctx, state.stats) {
                 break;
             }
             if state.stats.candidates as u64 >= ctx.limits.max_candidates {

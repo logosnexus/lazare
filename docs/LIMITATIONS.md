@@ -34,6 +34,10 @@ behind it where one exists.
 - **E01 input hashes.** The E01 reader checks each chunk's Adler-32 but does
   not read or verify the MD5 or SHA-1 acquisition hash stored in the image.
   Verify those with `ewfverify` before you rely on the image.
+- **E01 checksums.** A segment either stores every section checksum or none;
+  one that mixes stored and empty checksums is refused.
+  libewf, EnCase 6 and Lazare's own writer store all of them; an image from a
+  writer that leaves some empty would not open.
 - **Imaging failing disks.** `lazare image` is a single pass with sector
   retries, not a data-recovery imager. Use a dedicated tool such as GNU
   ddrescue for a failing drive.
@@ -109,9 +113,11 @@ behind it where one exists.
 - **MP4.** Frames are not decoded and MP4 has no checksum, so an MP4
   is never `verified`; fragmented MP4 (`moof`) gets no sample check. A file
   whose last box has size 0 ("to end of file") is carved to the read limit
-  and reported truncated. MKV, AVI and other video containers are not
-  carved, and neither are HEIF/AVIF images, which share the MP4 box
-  structure.
+  and reported truncated. A file with more than 65,536 top-level boxes or 256
+  tracks is not called complete: the boxes past the limit are not walked and
+  the tracks past it are not checked. MKV, AVI and other video
+  containers are not carved, and neither are HEIF/AVIF images, which share
+  the MP4 box structure.
 - **Nested files.** JPEG and PNG pictures stored inside a complete carved
   ZIP, PPTX, RAR or MP4 (cover art, thumbnails) are not carved again on their
   own unless `--keep-nested` is given.
@@ -169,7 +175,9 @@ behind it where one exists.
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the
   report marks such a stop as `nondeterministic_stop: true`. All of them exit
-  with code 3 and a coded warning.
+  with code 3 and a coded warning. `--max-work-per-candidate` counts the bytes
+  each analyzer and validator reads; the pixels a JPEG or PNG check decodes
+  are bounded by `--max-validator-memory` instead.
 - **Panic containment.** A panic in one candidate's analysis is contained and
   reported (`CANDIDATE_PANIC`, exit 3). This is defence in depth, not a
   substitute for parser tests and fuzzing.

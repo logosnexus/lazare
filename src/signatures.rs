@@ -745,6 +745,14 @@ pub fn analyze(kind: FileType, data: &[u8], options: AnalyzeOptions) -> Need {
     )
 }
 
+/// Charge `passes` reads of `bytes` to an optional meter (D-302).
+fn charge_passes(work: Option<&WorkMeter>, bytes: usize, passes: u64) -> Result<(), WorkExhausted> {
+    match work {
+        Some(meter) => meter.charge((bytes as u64).saturating_mul(passes)),
+        None => Ok(()),
+    }
+}
+
 /// Dispatch to the validator for `kind` with an explicit decode budget (H-25).
 pub fn analyze_with_limits(
     kind: FileType,
@@ -767,13 +775,25 @@ pub(crate) fn analyze_with_limits_meter(
     work: Option<&WorkMeter>,
 ) -> Need {
     match kind {
-        FileType::Jpeg => jpeg::analyze(data, at_limit),
-        FileType::Png => png::analyze_with_limits(data, at_limit, limits),
+        // D-302: the JPEG walk reads every segment and entropy byte once; the
+        // PNG analysis walks the chunks and inflates the IDAT prefix; the
+        // SQLite analysis reads only its header. Each is charged up front.
+        FileType::Jpeg => match charge_passes(work, data.len(), 1) {
+            Ok(()) => jpeg::analyze(data, at_limit),
+            Err(WorkExhausted) => Need::WorkLimit,
+        },
+        FileType::Png => match charge_passes(work, data.len(), 2) {
+            Ok(()) => png::analyze_with_limits(data, at_limit, limits),
+            Err(WorkExhausted) => Need::WorkLimit,
+        },
         FileType::Pdf => pdf::analyze_with_meter(data, at_limit, pdf_mode, limits, work),
         FileType::Docx | FileType::Xlsx | FileType::Pptx | FileType::Zip => {
             zip::analyze(kind, data, at_limit, work)
         }
-        FileType::Sqlite => sqlite::analyze(data, at_limit),
+        FileType::Sqlite => match charge_passes(work, data.len().min(sqlite::HEADER_LEN + 1), 1) {
+            Ok(()) => sqlite::analyze(data, at_limit),
+            Err(WorkExhausted) => Need::WorkLimit,
+        },
         FileType::Mp4 => mp4::analyze(data, at_limit, work),
         FileType::Rar => rar::analyze(data, at_limit, work),
     }
@@ -974,8 +994,17 @@ pub(crate) fn validate_deep_detail_meter(
     work: Option<&WorkMeter>,
 ) -> Result<ValidationDetail, WorkExhausted> {
     match kind {
-        FileType::Jpeg => Ok(validate_jpeg_detail(data, analysis, limits)),
-        FileType::Png => Ok(validate_png_detail(data, analysis, limits)),
+        // D-302: a JPEG check reads the entropy data twice (the strict scan
+        // and the decoder) and a PNG check twice (the inflate and the CRC
+        // scan). Decoded pixels stay bounded by `--max-validator-memory`.
+        FileType::Jpeg => {
+            charge_passes(work, data.len(), 2)?;
+            Ok(validate_jpeg_detail(data, analysis, limits))
+        }
+        FileType::Png => {
+            charge_passes(work, data.len(), 2)?;
+            Ok(validate_png_detail(data, analysis, limits))
+        }
         FileType::Pdf => pdf_validate::validate_meter(data, analysis, limits, work),
         FileType::Docx | FileType::Xlsx | FileType::Pptx | FileType::Zip => {
             zip::validate_meter(kind, data, analysis, limits, work)
@@ -1791,6 +1820,61 @@ pub fn print_signatures() {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-302: the JPEG, PNG and SQLite analyzers and the JPEG and PNG decode
+    /// checks are charged to the work meter, so a spent budget stops them.
+    #[test]
+    fn d302_jpeg_png_and_sqlite_work_is_metered() {
+        let mut jpeg = b"\xFF\xD8\xFF\xE0".to_vec();
+        jpeg.resize(4096, 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(4096, 0);
+        let mut sqlite = b"SQLite format 3\0".to_vec();
+        sqlite.resize(4096, 0);
+        let limits = ValidationLimits::default();
+        let run = |kind, data: &[u8], meter: &WorkMeter| {
+            analyze_with_limits_meter(kind, data, true, PdfEofMode::Last, limits, Some(meter))
+        };
+        for (kind, data, charged) in [
+            (FileType::Jpeg, &jpeg, 4096),
+            (FileType::Png, &png, 8192),
+            (FileType::Sqlite, &sqlite, 101),
+        ] {
+            let tight = WorkMeter::new(16);
+            assert!(
+                matches!(run(kind, data, &tight), Need::WorkLimit),
+                "{kind:?}"
+            );
+            let ample = WorkMeter::new(1 << 20);
+            assert!(
+                !matches!(run(kind, data, &ample), Need::WorkLimit),
+                "{kind:?}"
+            );
+            assert_eq!(ample.used(), charged, "{kind:?}");
+        }
+        let analysis = Analysis {
+            end: 4096,
+            complete: true,
+            score: 100,
+            width: None,
+            height: None,
+            notes: Vec::new(),
+            repair_suffix: &[],
+            integrity_checks: Vec::new(),
+            validated_prefix: 0,
+        };
+        for (kind, data) in [(FileType::Jpeg, &jpeg), (FileType::Png, &png)] {
+            let tight = WorkMeter::new(4096);
+            assert!(
+                validate_deep_detail_meter(kind, data, &analysis, limits, Some(&tight)).is_err()
+            );
+            let ample = WorkMeter::new(1 << 20);
+            assert!(
+                validate_deep_detail_meter(kind, data, &analysis, limits, Some(&ample)).is_ok()
+            );
+            assert_eq!(ample.used(), 8192, "{kind:?}");
+        }
+    }
 
     /// D-184 (M11): a 1x1 interlaced gray8 PNG has one non-empty pass, so
     /// its raw size is one filter byte and one pixel, and its row walk has

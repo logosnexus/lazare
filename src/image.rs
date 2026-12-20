@@ -8,7 +8,7 @@
 // H-11: hostile container fields must be handled with checked access.
 #![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 
-mod e01;
+pub(crate) mod e01;
 mod free_stream;
 mod split;
 mod vhd;

@@ -520,6 +520,40 @@ fn h30_live_island_is_not_read_in_unallocated_mode() {
     );
 }
 
+/// D-258 (tested by D-304): a CRC join's tail must lie in free space up to
+/// its footer. With a cluster in the middle of the tail allocated, an
+/// unallocated scan does not join it, though the tail's start and its footer
+/// are both free.
+#[test]
+fn d258_png_crc_join_tail_must_be_free_up_to_its_footer() {
+    let data = corpus_png("png_03_grayscale_512x512.png");
+    let (split, gap) = (9usize, 5usize);
+    let mut image = fat32_png_bifragment(&data, split, gap, &vec![0xA5u8; gap * CLUSTER], false);
+    let (_dir, report) = run_bgc(image.clone(), &h30_opts());
+    let want = lazare::util::sha256_hex(&data);
+    assert!(
+        report.files.iter().any(|f| f.sha256 == want),
+        "control: the free tail is joined"
+    );
+    let first = fat32_first_free_offset_spc(8192, 8);
+    let tail_start = first + (split + gap) * CLUSTER;
+    let tail_end = tail_start + (data.len() - split * CLUSTER);
+    // The first free cluster is cluster 3, one cluster after the data start.
+    let data_start = first - CLUSTER;
+    let middle = ((tail_start + tail_end) / 2 - data_start) / CLUSTER + 2;
+    assert!(middle > (tail_start - data_start) / CLUSTER + 2);
+    assert!(middle < (tail_end - 1 - data_start) / CLUSTER + 2);
+    // FAT starts after the one reserved sector in this fixture builder.
+    let fat = 512;
+    image[fat + middle * 4..fat + middle * 4 + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    let (_dir, report) = run_bgc(image, &h30_opts());
+    assert!(
+        report.files.iter().all(|f| f.sha256 != want),
+        "a tail whose footer is allocated must not be joined: {:#?}",
+        report.files
+    );
+}
+
 #[test]
 fn h30_ambiguous_png_crc_joins_are_suspect() {
     // A chunk whose missing bytes appear more than once in the tail yields two

@@ -929,3 +929,73 @@ fn d143_reports_replace_a_symlink_and_an_old_report() {
         .collect();
     assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
 }
+
+/// D-293: a report named like the next segment of a split image is refused
+/// before anything is written, so the next open does not read it as evidence.
+#[test]
+fn d293_report_named_as_the_next_segment_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = mixed_raw_image();
+    let half = image.len() / 2;
+    fs::write(dir.path().join("t.001"), &image[..half]).unwrap();
+    fs::write(dir.path().join("t.002"), &image[half..]).unwrap();
+    let first = dir.path().join("t.001");
+    let report = dir.path().join("t.003");
+    let out = run(&[
+        "scan",
+        first.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--json-report",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("segment"), "{}", stderr(&out));
+    assert!(!report.exists());
+}
+
+/// D-296: two report paths that differ only by `..` through a directory that
+/// does not exist yet are the same file.
+#[test]
+fn d296_equivalent_paths_through_a_missing_directory_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let json = dir.path().join("sf").join("..").join("sf").join("r.json");
+    let csv = dir.path().join("sf").join("r.json");
+    let out = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--json-report",
+        json.to_str().unwrap(),
+        "--csv-report",
+        csv.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("same file"), "{}", stderr(&out));
+}
+
+/// D-298: `--no-fs` with a mode that needs a filesystem is a usage error,
+/// exit 2, found before the image is opened.
+#[test]
+fn d298_no_fs_with_unallocated_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&[
+        "scan",
+        dir.path().join("missing.img").to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--no-fs",
+        "--mode",
+        "unallocated",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--no-fs"), "{}", stderr(&out));
+}

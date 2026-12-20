@@ -25,7 +25,7 @@ did not finish.
 | JSON report | `--json-report FILE` | The primary record: options, coverage, warnings and per-file validation. |
 | CSV report | `--csv-report FILE` | One row per file for spreadsheets and case tools. |
 | HTML page | `--html-report FILE` | A self-contained visual review of the carved images. |
-| NDJSON stream | `--json` | One JSON object per finding on stdout, as it is found. |
+| NDJSON lines | `--json` | One JSON object per file and a summary on stdout, built from the final (or, on an abort, the partial) report and printed after the scan. |
 | Log file | `--log-file PATH` | A plain-text copy of the terminal output. |
 
 Every carved output is streamed from the read-only source, hashed, compared

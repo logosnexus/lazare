@@ -104,6 +104,99 @@ pub struct Loaded {
 /// `[offset, extent_end, extent_id, type, header prefix]`.
 type Entry = (u64, u64, usize, String, String);
 
+/// D-279: what a load keeps while it parses the candidate list, so a large
+/// session costs memory in proportion to what this run may carve, not to
+/// the file. Set only for the duration of one [`load_from_reader`] parse.
+struct LoadFilter {
+    types: Vec<String>,
+    max_candidates: u64,
+    listed: u64,
+    requested: u64,
+    over_limit: bool,
+    unknown: Option<String>,
+}
+
+thread_local! {
+    static LOAD_FILTER: std::cell::RefCell<Option<LoadFilter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The candidates of a session as a load reads them: entries of the
+/// requested types only, at most this run's candidate limit of them. With no
+/// filter set (only in tests), every entry is kept.
+struct KeptCandidates(Vec<Entry>);
+
+impl<'de> Deserialize<'de> for KeptCandidates {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = KeptCandidates;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of session candidates")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kept = Vec::new();
+                while let Some(entry) = seq.next_element::<Entry>()? {
+                    // The rest of the file is still read, so the checks run in
+                    // their usual order, but nothing more is kept once an entry
+                    // is refused.
+                    let keep = LOAD_FILTER.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        let Some(filter) = slot.as_mut() else {
+                            return true;
+                        };
+                        filter.listed = filter.listed.saturating_add(1);
+                        let Some(kind) = kind_from_name(&entry.3) else {
+                            if filter.unknown.is_none() {
+                                filter.unknown = Some(entry.3.clone());
+                            }
+                            return false;
+                        };
+                        if !filter.types.contains(&kind_name(kind)) {
+                            return false;
+                        }
+                        filter.requested = filter.requested.saturating_add(1);
+                        if filter.requested > filter.max_candidates {
+                            filter.over_limit = true;
+                        }
+                        !filter.over_limit && filter.unknown.is_none()
+                    });
+                    if keep {
+                        kept.push(entry);
+                    }
+                }
+                Ok(KeptCandidates(kept))
+            }
+        }
+        deserializer.deserialize_seq(Visit)
+    }
+}
+
+/// A session file as a load reads it (D-279).
+#[derive(Deserialize)]
+struct SessionIn {
+    format: String,
+    version: u32,
+    tool_version: String,
+    image_len: u64,
+    fingerprint: String,
+    discovery: Discovery,
+    candidate_limit_hit: bool,
+    candidates: KeptCandidates,
+}
+
+/// Clears [`LOAD_FILTER`] however the parse ends.
+struct FilterGuard;
+
+impl Drop for FilterGuard {
+    fn drop(&mut self) {
+        LOAD_FILTER.with(|cell| cell.borrow_mut().take());
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Session {
     format: String,
@@ -307,11 +400,30 @@ pub fn load_from_reader(
     image_len: u64,
     current: &Discovery,
 ) -> Result<Loaded> {
-    let session: Session = serde_json::from_reader(reader.take(MAX_SESSION_BYTES))
-        .with_context(|| format!("'{}' is not a Lazare session", path.display()))?;
     let refuse = |reason: String| -> anyhow::Error {
         anyhow::anyhow!("cannot resume from '{}': {reason}", path.display())
     };
+    // D-279: the candidate list is filtered and bounded while it is parsed.
+    let guard = FilterGuard;
+    LOAD_FILTER.with(|cell| {
+        *cell.borrow_mut() = Some(LoadFilter {
+            types: current.types.clone(),
+            max_candidates: current.max_candidates,
+            listed: 0,
+            requested: 0,
+            over_limit: false,
+            unknown: None,
+        });
+    });
+    let parsed: std::result::Result<SessionIn, _> =
+        serde_json::from_reader(reader.take(MAX_SESSION_BYTES));
+    let filter = LOAD_FILTER.with(|cell| cell.borrow_mut().take());
+    drop(guard);
+    let (listed, requested, unknown) =
+        filter.map_or((0, 0, None), |f| (f.listed, f.requested, f.unknown));
+    let session =
+        parsed.with_context(|| format!("'{}' is not a Lazare session", path.display()))?;
+    let kept = session.candidates.0;
     if session.format != SESSION_FORMAT || session.version != SESSION_VERSION {
         return Err(refuse(format!(
             "unsupported session format '{}' version {}",
@@ -336,7 +448,6 @@ pub fn load_from_reader(
             "the image content no longer matches its fingerprint".into(),
         ));
     }
-    let listed = u64::try_from(session.candidates.len()).unwrap_or(u64::MAX);
     // D-211 (Low 1): a session that lists exactly its own limit may have
     // stopped there, whatever its flag says, so it is held to the same rule.
     let limit_hit = session.candidate_limit_hit || listed >= session.discovery.max_candidates;
@@ -347,16 +458,16 @@ pub fn load_from_reader(
     }
     // D-212 (Low 9): check this run's limit before reading any candidate's
     // bytes, so an oversized session is refused without a read per entry.
-    let requested = session
-        .candidates
-        .iter()
-        .filter(|(_, _, _, kind, _)| {
-            kind_from_name(kind).is_some_and(|k| current.types.contains(&kind_name(k)))
-        })
-        .count();
-    refuse_over_limit(requested, current.max_candidates).map_err(refuse)?;
-    let mut candidates = Vec::with_capacity(session.candidates.len());
-    for (offset, extent_end, extent_id, kind, prefix) in &session.candidates {
+    refuse_over_limit(
+        usize::try_from(requested).unwrap_or(usize::MAX),
+        current.max_candidates,
+    )
+    .map_err(refuse)?;
+    if let Some(kind) = unknown {
+        return Err(refuse(format!("unknown file type '{kind}'")));
+    }
+    let mut candidates = Vec::with_capacity(kept.len());
+    for (offset, extent_end, extent_id, kind, prefix) in &kept {
         let kind =
             kind_from_name(kind).ok_or_else(|| refuse(format!("unknown file type '{kind}'")))?;
         if !current.types.contains(&kind_name(kind)) {
@@ -385,7 +496,7 @@ pub fn load_from_reader(
             kind,
         });
     }
-    if candidates.is_empty() && !session.candidates.is_empty() {
+    if candidates.is_empty() && listed > 0 {
         bail!(
             "cannot resume from '{}': none of its candidates is of a requested type",
             path.display()
@@ -659,5 +770,35 @@ mod tests {
         between.0[21 * 4096 + 100] ^= 0xFF;
         assert_eq!(base, fingerprint(&between, len()).unwrap());
         assert_ne!(base, fingerprint(&image(), len() - 1).unwrap());
+    }
+
+    /// D-279 (T2): the candidate list is filtered and bounded while it is
+    /// parsed: entries of other types are counted, not kept, and nothing past
+    /// this run's limit is kept.
+    #[test]
+    fn d279_candidates_are_bounded_while_parsed() {
+        let _guard = FilterGuard;
+        LOAD_FILTER.with(|cell| {
+            *cell.borrow_mut() = Some(LoadFilter {
+                types: vec!["jpeg".into()],
+                max_candidates: 2,
+                listed: 0,
+                requested: 0,
+                over_limit: false,
+                unknown: None,
+            });
+        });
+        let mut list = Vec::new();
+        for i in 0..5 {
+            list.push(format!("[{i},9,0,\"jpeg\",\"\"]"));
+            list.push(format!("[{i},9,0,\"png\",\"\"]"));
+        }
+        let json = format!("[{}]", list.join(","));
+        let kept: KeptCandidates = serde_json::from_str(&json).unwrap();
+        let filter = LOAD_FILTER.with(|cell| cell.borrow_mut().take()).unwrap();
+        assert!(kept.0.len() <= 2, "{}", kept.0.len());
+        assert!(kept.0.iter().all(|e| e.3 == "jpeg"));
+        assert_eq!((filter.listed, filter.requested), (10, 5));
+        assert!(filter.over_limit);
     }
 }

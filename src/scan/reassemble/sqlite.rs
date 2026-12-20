@@ -137,8 +137,13 @@ impl SqlitePlan {
         if hdr < n as u64 || hdr > payload {
             return false;
         }
-        let mut pos = at + n;
-        let end = at + usize::try_from(hdr).unwrap_or(usize::MAX);
+        // D-285: crafted serial types and header sizes cannot wrap the sums.
+        let Some(mut pos) = at.checked_add(n) else {
+            return false;
+        };
+        let Some(end) = usize::try_from(hdr).ok().and_then(|h| at.checked_add(h)) else {
+            return false;
+        };
         let mut body = 0u64;
         while pos < end {
             let Some((serial, m)) = varint(page, pos) else {
@@ -147,10 +152,13 @@ impl SqlitePlan {
             let Some(len) = serial_len(serial) else {
                 return false;
             };
-            body += len;
-            pos += m;
+            let (Some(sum), Some(next)) = (body.checked_add(len), pos.checked_add(m)) else {
+                return false;
+            };
+            body = sum;
+            pos = next;
         }
-        pos == end && hdr + body == payload
+        pos == end && hdr.checked_add(body) == Some(payload)
     }
 
     /// Whether `page` is a b-tree page of this database whose rowids, on a
@@ -1262,5 +1270,24 @@ mod tests {
             "200 as i8 is -56"
         );
         assert_eq!(compare_records(&[], &int), None);
+    }
+
+    /// D-285: a record header whose size or serial types would wrap the
+    /// sums is refused, not added up modulo 2^64.
+    #[test]
+    fn d285_record_sums_do_not_wrap() {
+        // Header size 2, one serial type: 13 (a 0-byte text) -> payload 2.
+        assert!(SqlitePlan::record_ok(&[2, 13], 0, 2));
+        // A 9-byte varint header size near 2^64 with a matching payload.
+        let mut page = vec![0xffu8; 9];
+        page.push(0);
+        assert!(!SqlitePlan::record_ok(&page, 0, u64::MAX));
+        // Serial types whose lengths sum past 2^64.
+        let mut page = vec![19u8];
+        for _ in 0..2 {
+            page.extend_from_slice(&[0xff; 8]);
+            page.push(0x7f);
+        }
+        assert!(!SqlitePlan::record_ok(&page, 0, 19));
     }
 }

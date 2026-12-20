@@ -11,17 +11,63 @@ const FOOTER_LOOKAHEAD: usize = 16;
 struct FooterLimits {
     /// Bytes of the chunk in which a footer may start.
     allowed: u64,
-    /// Image offset at which the chunk's scan range ends.
-    chunk_end: u64,
     /// Footers ending past this are of no use to any head.
     scan_end: u64,
 }
 
+/// Where a usable footer can lie, and when the search must stop (D-291).
+pub(in crate::scan) struct FooterBounds<'a> {
+    /// Sorted, non-overlapping `[start, end)` ranges: the union of the heads'
+    /// usable windows. A footer outside all of them can join no head.
+    pub(in crate::scan) windows: &'a [(u64, u64)],
+    /// The fragment stage's wall-clock limit, when it has one.
+    pub(in crate::scan) deadline: Option<Instant>,
+}
+
+impl<'a> FooterBounds<'a> {
+    /// One window from the start of the image to `end`, with no deadline.
+    #[cfg(test)]
+    pub(in crate::scan) fn up_to(window: &'a [(u64, u64); 1]) -> Self {
+        Self {
+            windows: window,
+            deadline: None,
+        }
+    }
+
+    fn scan_end(&self) -> u64 {
+        self.windows.last().map_or(0, |&(_, end)| end)
+    }
+
+    /// True when `[start, end)` meets one of the windows.
+    fn touches(&self, start: u64, end: u64) -> bool {
+        let first_after = self.windows.partition_point(|&(_, w_end)| w_end <= start);
+        self.windows
+            .get(first_after)
+            .is_some_and(|&(w_start, _)| w_start < end)
+    }
+}
+
+/// Merge `[start, end)` windows into sorted, non-overlapping ranges.
+pub(in crate::scan) fn merge_windows(mut windows: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    windows.retain(|&(start, end)| start < end);
+    windows.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
+    for (start, end) in windows {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 /// Collect the ends of the footers of `kind` that start in one chunk.
 ///
-/// JPEG, PNG and PDF footers are short and are taken only when they end inside
-/// the scan range. The other footers (D-152) may be longer — an `moov` box is
-/// as long as the movie index — so they are taken when they *start* inside it.
+/// D-291: every footer is searched for in the chunk plus the overlap the plan
+/// reads behind it, and is taken when it *starts* in the chunk, so a marker
+/// that straddles two chunks is found once. JPEG, PNG and PDF footers end a
+/// few bytes after they start; the others (D-152) may be longer, an `moov`
+/// box being as long as the movie index.
 fn collect_footers(
     chunk: &FooterScan<'_>,
     kind: FileType,
@@ -29,12 +75,7 @@ fn collect_footers(
     hits: &mut Vec<u64>,
     cap: usize,
 ) {
-    let legacy = join_profile(kind).legacy;
-    let reach = if legacy {
-        limits.allowed
-    } else {
-        limits.allowed.saturating_add(FOOTER_LOOKAHEAD as u64)
-    };
+    let reach = limits.allowed.saturating_add(FOOTER_LOOKAHEAD as u64);
     let searchable = usize::try_from(reach)
         .ok()
         .and_then(|reach| chunk.buf.get(..reach))
@@ -71,8 +112,7 @@ fn collect_footers(
         let Some(end) = footer_end(chunk, kind, needle, chunk.start + rel as u64) else {
             continue;
         };
-        let in_chunk = !legacy || end <= limits.chunk_end;
-        if in_chunk && end <= limits.scan_end && hits.last() != Some(&end) {
+        if end <= limits.scan_end && hits.last() != Some(&end) {
             hits.push(end);
         }
     }
@@ -84,9 +124,10 @@ pub(in crate::scan) fn find_footers(
     kinds: &[FileType],
     opts: &ScanOptions,
     budget: &MemoryBudget,
-    scan_end: u64,
+    bounds: &FooterBounds<'_>,
     stop: Option<&Stop>,
 ) -> Result<HashMap<FileType, Vec<u64>>> {
+    let scan_end = bounds.scan_end();
     // D-152: the ZIP family share one end record, found the same way, so it
     // is searched for once and its footers are given to every member.
     let mut families: Vec<FileType> = kinds
@@ -113,7 +154,11 @@ pub(in crate::scan) fn find_footers(
     'chunks: for task in TaskPlan::new(extents, 1024 * 1024).iter() {
         // D-204: Ctrl-C and --time-budget end the footer scan at a chunk
         // boundary; the joins that follow see the same stop.
-        if stop.is_some_and(Stop::check) {
+        if stop.is_some_and(Stop::check)
+            || bounds
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             break 'chunks;
         }
         // H-39: a footer can only follow a head inside that head's
@@ -121,6 +166,11 @@ pub(in crate::scan) fn find_footers(
         // produce a usable footer. This keeps sparse multi-GiB volumes flat.
         if task.start >= scan_end {
             break 'chunks;
+        }
+        // D-291: a footer starts after its head, so a chunk whose own range
+        // meets no head's window holds no usable footer and is not read.
+        if !bounds.touches(task.start, task.start.saturating_add(task.scan_len)) {
+            continue 'chunks;
         }
         buf.clear();
         buf.resize(task.read_len as usize, 0);
@@ -133,7 +183,6 @@ pub(in crate::scan) fn find_footers(
         };
         let limits = FooterLimits {
             allowed: (scan_end - task.start).min(task.scan_len),
-            chunk_end: task.start + task.scan_len,
             scan_end,
         };
         for &kind in &families {

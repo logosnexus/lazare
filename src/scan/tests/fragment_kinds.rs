@@ -427,7 +427,7 @@ fn d152_a_footer_that_starts_in_a_chunk_is_found_once() {
         &[FileType::Zip],
         &opts,
         &budget,
-        len,
+        &FooterBounds::up_to(&[(0, len)]),
         None,
     )
     .unwrap();
@@ -444,7 +444,7 @@ fn d152_a_footer_that_starts_in_a_chunk_is_found_once() {
         &[FileType::Zip],
         &opts,
         &budget,
-        window,
+        &FooterBounds::up_to(&[(0, window)]),
         None,
     )
     .unwrap();

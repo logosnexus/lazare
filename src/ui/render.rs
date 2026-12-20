@@ -71,6 +71,8 @@ enum LogState {
         file: Option<File>,
         path: PathBuf,
         text: String,
+        /// D-299: bytes past [`MAX_HELD_LOG`] that were not kept.
+        dropped: usize,
     },
 }
 
@@ -122,6 +124,7 @@ impl Renderer {
                     file,
                     path,
                     text: String::new(),
+                    dropped: 0,
                 },
             },
             buf: String::new(),
@@ -461,7 +464,7 @@ impl Renderer {
                         self.log = LogState::None;
                     }
                 }
-                LogState::Held { text, .. } => {
+                LogState::Held { text, dropped, .. } => {
                     // D-253: kept for release; a run that never releases
                     // has little to say, so the hold is bounded.
                     let room = MAX_HELD_LOG.saturating_sub(text.len());
@@ -471,6 +474,9 @@ impl Renderer {
                         .find(|&i| self.log_buf.is_char_boundary(i))
                         .unwrap_or(0);
                     text.push_str(self.log_buf.get(..cut).unwrap_or_default());
+                    // D-299: what did not fit is counted, and the released
+                    // log says so instead of losing it silently.
+                    *dropped = dropped.saturating_add(self.log_buf.len() - cut);
                 }
                 LogState::None => {}
             }
@@ -479,12 +485,28 @@ impl Renderer {
     }
 
     /// D-253: start writing the held log, beginning with what was held.
+    ///
+    /// D-299: only a held log is released; a second release, or one of a log
+    /// that is already open, changes nothing.
     fn release_log(&mut self, created: Option<File>) {
-        let LogState::Held { file, text, .. } = std::mem::replace(&mut self.log, LogState::None)
+        if !matches!(self.log, LogState::Held { .. }) {
+            return;
+        }
+        let LogState::Held {
+            file,
+            mut text,
+            dropped,
+            ..
+        } = std::mem::replace(&mut self.log, LogState::None)
         else {
             return;
         };
         if let Some(file) = created.or(file) {
+            if dropped > 0 {
+                text.push_str(&format!(
+                    "[log] {dropped} byte(s) written before the image was checked were not kept\n"
+                ));
+            }
             self.log = LogState::Open(StripStream::new(file));
             self.log_buf.insert_str(0, &text);
             self.flush();
@@ -532,4 +554,49 @@ pub(super) fn write_urgent(color: bool, status_cols: usize, level: Level, unix: 
     };
     let _ = stream.write_all(line.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn renderer(file: File, path: PathBuf) -> Renderer {
+        let settings = Settings {
+            color: false,
+            tty: false,
+            interactive: false,
+            banner: false,
+            charset: super::super::term::Charset::Ascii,
+            rich: false,
+        };
+        Renderer::new(
+            settings,
+            Arc::new(Shared::default()),
+            LogTarget::Held {
+                file: Some(file),
+                path,
+            },
+        )
+    }
+
+    #[test]
+    fn d299_release_is_idempotent_and_marks_what_was_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.log");
+        let file = File::create(&path).unwrap();
+        let mut r = renderer(file, path.clone());
+        r.log_buf.push_str(&"x".repeat(MAX_HELD_LOG + 10));
+        r.flush();
+        r.release_log(None);
+        r.release_log(None);
+        r.log_buf.push_str("after the second release\n");
+        r.flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(" byte(s) written before the image was checked were not kept"));
+        assert!(
+            text.ends_with("after the second release\n"),
+            "a second release turned the log off"
+        );
+    }
 }

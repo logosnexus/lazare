@@ -28,6 +28,8 @@ use std::sync::{Arc, Condvar, Mutex};
 const EWF_MAGIC: &[u8] = b"EVF\x09\x0d\x0a\xff\x00";
 const LVF_MAGIC: &[u8] = b"LVF\x09\x0d\x0a\xff\x00";
 const CACHE_CHUNKS: usize = 8;
+/// D-280: unreadable chunk starts remembered to log each range once.
+const MAX_REPORTED_CHUNKS: usize = 1 << 16;
 /// H-49: compressed chunks are inflated through a fixed read window; a chunk
 /// larger than this stays bounded instead of allocating its stored size.
 const INFLATE_WINDOW: usize = 64 * 1024;
@@ -101,7 +103,8 @@ struct Cache {
     /// D-241: chunks one reader is loading now; the others wait for it
     /// instead of decoding the same chunk into a buffer of their own.
     loading: HashSet<usize>,
-    /// D-241: chunk starts already in the unreadable-region log.
+    /// D-241: chunk starts already in the unreadable-region log, at most
+    /// [`MAX_REPORTED_CHUNKS`] of them (D-280).
     reported: HashSet<u64>,
 }
 
@@ -122,6 +125,20 @@ impl Cache {
             loading: HashSet::new(),
             reported: HashSet::new(),
         }
+    }
+
+    /// D-241/D-280: whether an unreadable chunk at `offset` is not yet in the
+    /// region log, whose last range is `last`. The set of reported chunk
+    /// starts is bounded; past the bound, a chunk is a repeat only when the
+    /// last range covers it, so the log may at worst name a range twice.
+    fn first_report(&mut self, offset: u64, len: u64, last: Option<(u64, u64)>) -> bool {
+        if self.reported.contains(&offset) {
+            return false;
+        }
+        if self.reported.len() < MAX_REPORTED_CHUNKS {
+            return self.reported.insert(offset);
+        }
+        !last.is_some_and(|(start, end)| start <= offset && offset.saturating_add(len) <= end)
     }
 
     /// P12/H-44: evict while the cache would exceed either the chunk count or
@@ -589,10 +606,18 @@ impl E01Image {
         detail: String,
     ) -> Result<Vec<u8>> {
         // D-241: a chunk zero-filled, evicted and loaded again is one range.
+        // D-280: the set is bounded; past the bound, a chunk is a repeat only
+        // when the last logged range already covers it, so memory stays
+        // bounded and the log may at worst name a range twice.
+        let last = self.unreadable.lock().ok().and_then(|regions| {
+            regions
+                .last()
+                .map(|r| (r.offset, r.offset.saturating_add(r.len)))
+        });
         let first = self
             .cache
             .lock()
-            .map_or(true, |mut cache| cache.reported.insert(offset));
+            .map_or(true, |mut cache| cache.first_report(offset, len, last));
         if first {
             record_unreadable_detail(&self.unreadable, offset, len, key, Some(&detail));
         }
@@ -635,9 +660,13 @@ impl ImageSource for E01Image {
     }
 
     fn cache_bytes(&self) -> u64 {
-        self.cache
+        // D-280: the cache always keeps the chunk it just loaded, so it holds
+        // at least one chunk however low the cap is set.
+        let cap = self
+            .cache
             .lock()
-            .map_or(CACHE_BYTES as u64, |cache| cache.bytes_cap as u64)
+            .map_or(CACHE_BYTES, |cache| cache.bytes_cap);
+        cap.max(self.chunk_size) as u64
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -1505,6 +1534,17 @@ pub(crate) fn existing_second_segment(first: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// D-293: the extension the reader would try after the segment `last`, the
+/// last one of an opened set, or `None` when `last` has no segment name.
+pub(crate) fn next_segment_extension(last: &Path) -> Option<String> {
+    let ext = last
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|ext| ext.len() == 3 && ext.is_ascii())?;
+    let (base, number, _) = segment_number(last, ext)?;
+    segment_extension(base, number.checked_add(1)?)
+}
+
 /// D-139: the set's first letter and the segment number of extension `ext`.
 ///
 /// `E01`..`E99` are segments 1 to 99. A three-letter extension counts on from
@@ -1745,5 +1785,21 @@ mod tests {
                 assert_eq!(binary, linear, "case {case} offset {offset}");
             }
         }
+    }
+
+    /// D-280: the set of reported unreadable chunks is bounded.
+    #[test]
+    fn d280_reported_chunks_are_bounded() {
+        let mut cache = Cache::default();
+        let n = MAX_REPORTED_CHUNKS as u64;
+        for i in 0..n {
+            assert!(cache.first_report(i * 2, 1, None));
+        }
+        assert!(!cache.first_report(0, 1, None), "a known chunk is a repeat");
+        // Past the bound, nothing more is remembered.
+        assert!(cache.first_report(n * 4, 1, Some((0, 8))));
+        assert!(cache.first_report(n * 4, 1, None));
+        assert!(!cache.first_report(n * 4, 1, Some((n * 4, n * 4 + 1))));
+        assert_eq!(cache.reported.len(), MAX_REPORTED_CHUNKS);
     }
 }

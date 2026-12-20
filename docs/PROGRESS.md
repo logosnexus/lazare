@@ -5111,3 +5111,48 @@ open race, other device spellings in the guard, install.sh, scaling and
 architecture items, METADATA_UNSUPPORTED (decided earlier) and
 METADATA_VERIFIED_ONLY (kept informational, D-263), and the feature gaps.
 ```
+
+### Review of 2026-12-20: fixes — D-269 to D-305 (2026-12-20, branch `fix/review-2026-12-20`)
+
+```text
+Source: the review.md of 9587fd6 (new findings, the third pass, the
+fourth-pass addendum and the fix-first list). One third-pass item (the
+gate.sh trap) was retracted by the reviewer and needs no change.
+PDF: D-269 bounded and charged startxref targets (3000 EOFs over 256 KiB of
+whitespace: 5.7 s to 0.03 s), D-270 xref window scans charged, D-271
+predictor row bounded by --max-validator-memory. MP4: D-272 box cap and
+unknown boxes, D-273 tracks past the limit. PNG: D-274 palette, D-275 chunk
+length, D-276 CRC checks bounded, D-277 one IDAT run and one IHDR. JPEG:
+D-278 one frame unless hierarchical. D-279 session candidates filtered
+while loading. D-280 E01 reported-chunk set bounded. Reassembly: D-281 ZIP
+entries shared and deadline, D-282 fallible MP4 and splice reads, D-285
+SQLite record sums checked. File systems: D-283 NTFS runlist coverage
+before allocation, D-284 contiguous runs, D-286 $LogFile by record, D-287
+GPT CRCs and backup, D-288 VMDK NOACCESS refused, D-289 128 probed
+partitions. Stops: D-290 metadata pass deadline and Ctrl-C, D-291 footer
+scan windows. CLI and output: D-292 non-UTF-8 argv, D-293 next segment
+name refused, D-294 info escapes, D-295 info parse failures, D-296 paths
+through missing directories, D-297 NDJSON on abort, D-298 --no-fs usage
+error, D-299 held log released once. D-300 tooling fails closed, D-301
+schema counter count. D-302 work meter for JPEG, PNG, SQLite and the index
+judge. D-303 image head read within its extent. D-304 tests for D-254,
+D-258 and D-261. D-305 E01 all-or-nothing checksums kept as an accepted
+risk.
+Tests: d269_* (pdf), d270_*, d271_* (pdf_validate), d272_*, d273_* (mp4),
+d274_* to d277_* (png, prob_images png), d278_* (jpeg), d279_* (session),
+d280_* (e01), d283_* (ntfs), d285_* (reassemble sqlite), d287_*, d289_*
+(fs), d288_* (vmdk), d290_* (fat32), d291_* (fragments), d292_*, d293_*,
+d254_* (cli), d293_*, d296_*, d298_* (cli_contract), d294_*, d295_*
+(volume_parse_errors), d297_* (regress_e01_safety), d299_* (render),
+d302_* (signatures, reassemble), d179_* (D-303), d258_* (fragment_recovery),
+d261_* (prob_images).
+No dedicated test: D-281, D-282, D-284, D-286, D-300 (checked by hand: a
+missing binary or thresholds file exits 2), D-301, D-305.
+Not changed: memory held outside --max-memory (decoder snapshots, FAT
+tables, discovery scratch, repair replacements, VMDK caches, imaging
+buffers, the ZIP splice buffer), stop handling in session save and load and
+in MemoryBudget::reserve, bounded UI sends, the fragment head re-read,
+allocation failures that are a silent miss in head.rs, joins.rs and gap.rs,
+the VMDK open race and extent cap, other device spellings in the guard,
+install.sh, scaling and architecture items, and the feature gaps.
+```

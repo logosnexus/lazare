@@ -75,6 +75,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   output's temporary file is removed on every early exit.
 - A configuration safety switch set to `false` is no longer reported as
   turned on.
+- PDF `startxref` targets and xref window scans are bounded and charged to
+  `--max-work-per-candidate`, and a predictor row is bounded by
+  `--max-validator-memory`.
+- MP4: a walk that hits its box limit is not complete, unknown boxes are
+  stepped over, and tracks past the track limit are reported.
+- PNG: the palette is checked, chunks up to the specification's limit are
+  read, CRC failures kept as checks are bounded, and image data must be one
+  run of IDAT chunks; a second IHDR is refused. JPEG: a second frame is
+  refused unless the file is hierarchical.
+- The JPEG, PNG and SQLite analyzers and checks, and index-guided
+  reassembly, are charged to `--max-work-per-candidate`.
+- `--resume` filters the session's candidates while it reads them; the E01
+  reader's record of unreadable chunks is bounded; ZIP, MP4 and SQLite
+  reassembly hold less memory, check their deadline and cannot overflow.
+- NTFS reads are checked against their runlist before memory is taken and
+  data runs must be contiguous; `$LogFile` history is linear; a damaged
+  primary GPT falls back to the backup; a VMDK NOACCESS extent is refused;
+  at most 128 partitions are probed.
+- The metadata pass stops at Ctrl-C and its deadline; the fragment footer
+  scan reads only the heads' windows, finds footers across chunk edges and
+  checks the deadline; an image head is read only within its extent.
+- A command-line argument that is not UTF-8 no longer panics; a report named
+  as the image's next segment is refused; output paths are compared through
+  missing directories; `--no-fs` with a filesystem mode is a usage error.
+- `info` escapes control characters and reports volumes that failed to
+  parse; `--json` prints the partial report's lines on an abort; a log held
+  before the image was checked is released once and says what it dropped.
+- `perf_gate.py`, `check-msrv.sh` and `fetch_cfreds.sh` fail when something
+  they need is missing.
 
 ### Security
 

@@ -603,7 +603,7 @@ fn parse_section(
         if number == 0 {
             return Err(Issue::fail("startxref_target", "startxref points at object 0").into());
         }
-        Ok(parse_xref_stream(data, body, limits, room)?)
+        parse_xref_stream(data, body, limits, work, room)
     }
 }
 
@@ -673,7 +673,7 @@ fn parse_classic(
                         format!("xref entry {object_number} has generation {generation}"),
                     )
                 })?;
-                let body = object_body(
+                let (_, scanned) = object_body_scan(
                     data,
                     usize::try_from(offset).map_err(|_| {
                         Issue::fail(
@@ -691,9 +691,10 @@ fn parse_classic(
                     ),
                     other => other,
                 })?;
-                // D-219 (Low 18): the search for each object's end is work;
-                // charge it so a huge classic table meets the work budget.
-                charge(work, 16u64.saturating_add(body.len() as u64))?;
+                // D-219 (Low 18), D-270: every window scan that finds the
+                // object's end is work, not only the body it finds; charge it
+                // so a huge classic table meets the work budget.
+                charge(work, 16u64.saturating_add(scanned))?;
                 entries.push((object_number, ObjEntry::Uncompressed { offset, generation }));
             } else if kind != b'f' {
                 return Err(Issue::fail(
@@ -801,7 +802,8 @@ fn decode_xref_entries(
     index: &[u64],
     widths: (u64, u64, u64),
     room: usize,
-) -> Result<Vec<(u64, ObjEntry)>, Issue> {
+    work: Option<&WorkMeter>,
+) -> Result<Vec<(u64, ObjEntry)>, ValidatorAbort> {
     let (w1, w2, w3) = widths;
     let mut entries = Vec::new();
     let mut budget = room;
@@ -823,10 +825,10 @@ fn decode_xref_entries(
             )
         })?;
         if count > budget {
-            return Err(Issue::unsupported(
+            return Err(ValidatorAbort::from(Issue::unsupported(
                 "xref_entries",
                 format!("xref stream has {count} entries, budget allows {budget}"),
-            ));
+            )));
         }
         budget -= count;
         // H-43: every entry has a fixed stride; reading past the payload used
@@ -841,14 +843,14 @@ fn decode_xref_entries(
             .and_then(|bytes| u64::try_from(cursor).ok()?.checked_add(bytes))
             .ok_or_else(|| Issue::fail("xref_entries", "xref stream payload size overflow"))?;
         if required > payload.len() as u64 {
-            return Err(Issue::fail(
+            return Err(ValidatorAbort::from(Issue::fail(
                 "xref_entries",
                 format!(
                     "xref stream payload is {} byte(s), but {count} entries of {stride} byte(s) require {}",
                     payload.len(),
                     required
                 ),
-            ));
+            )));
         }
         for item in 0..count {
             let number = first.checked_add(u64::try_from(item).unwrap_or(u64::MAX));
@@ -878,13 +880,19 @@ fn decode_xref_entries(
                             format!("object {number} generation is out of range"),
                         )
                     })?;
-                    object_body(data, offset, number, generation).map_err(|issue| match issue {
-                        Issue::Fail(_, reason) => Issue::fail(
-                            "xref_entries",
-                            format!("object {number} xref entry: {reason}"),
-                        ),
-                        other => other,
-                    })?;
+                    let (_, scanned) =
+                        object_body_scan(data, offset, number, generation).map_err(|issue| {
+                            match issue {
+                                Issue::Fail(_, reason) => Issue::fail(
+                                    "xref_entries",
+                                    format!("object {number} xref entry: {reason}"),
+                                ),
+                                other => other,
+                            }
+                        })?;
+                    // D-270: the window scans that find the object's end are
+                    // work, as they are for a classic table.
+                    charge(work, 16u64.saturating_add(scanned))?;
                     entries.push((
                         number,
                         ObjEntry::Uncompressed {
@@ -901,10 +909,10 @@ fn decode_xref_entries(
                     },
                 )),
                 other => {
-                    return Err(Issue::fail(
+                    return Err(ValidatorAbort::from(Issue::fail(
                         "xref_entries",
                         format!("object {number} has unsupported xref type {other}"),
-                    ))
+                    )))
                 }
             }
         }
@@ -916,8 +924,9 @@ fn parse_xref_stream(
     data: &[u8],
     body: usize,
     limits: ValidationLimits,
+    work: Option<&WorkMeter>,
     room: usize,
-) -> Result<Section, Issue> {
+) -> Result<Section, ValidatorAbort> {
     let header = xref_stream_header(data, body)?;
     let payload = decode_stream(
         data,
@@ -930,8 +939,8 @@ fn parse_xref_stream(
     let size = direct_int(data, header.dict.clone(), b"/Size")
         .ok_or_else(|| Issue::fail("xref_size", "xref stream has no direct /Size"))?;
     let index = xref_index(data, &header.dict, size)?;
-    let entries = decode_xref_entries(data, &payload, &index, widths, room)?;
-    common_fields(data, header.dict, entries, StreamKind::Xref)
+    let entries = decode_xref_entries(data, &payload, &index, widths, room, work)?;
+    Ok(common_fields(data, header.dict, entries, StreamKind::Xref)?)
 }
 
 fn common_fields(
@@ -991,6 +1000,18 @@ fn object_body(
     expected_number: u64,
     expected_generation: u16,
 ) -> Result<std::ops::Range<usize>, Issue> {
+    object_body_scan(data, offset, expected_number, expected_generation).map(|(range, _)| range)
+}
+
+/// [`object_body`] and the bytes its searches read (D-270): the `stream`
+/// search reads up to the keyword or the whole window, and the `endobj` and
+/// next-header searches read up to the body's end.
+fn object_body_scan(
+    data: &[u8],
+    offset: usize,
+    expected_number: u64,
+    expected_generation: u16,
+) -> Result<(std::ops::Range<usize>, u64), Issue> {
     let (number, generation, body) = object_header(data, offset)?;
     if number != expected_number || generation != expected_generation {
         return Err(Issue::fail(
@@ -1013,7 +1034,10 @@ fn object_body(
     // D-173 (H2): an object without its own `endobj` must not borrow the next
     // object's dictionary, so the body also ends at the next `N G obj` header.
     let end = next_object_header(data, body, end).unwrap_or(end);
-    Ok(body..end)
+    let stream_scan = stream.map_or(window, |at| at + b"stream".len());
+    let scanned = (stream_scan.saturating_sub(body) as u64)
+        .saturating_add((limit.saturating_sub(body) as u64).saturating_mul(2));
+    Ok((body..end, scanned))
 }
 
 /// Start of the first `N G obj` header in `data[start..end]`, if any.
@@ -1405,6 +1429,7 @@ struct PngPredictor {
 fn decode_parms(
     data: &[u8],
     dict: std::ops::Range<usize>,
+    max: usize,
     check: &'static str,
 ) -> Result<Option<PngPredictor>, Issue> {
     let Some(at) = find_key(data, dict.start, dict.end, b"/DecodeParms") else {
@@ -1445,7 +1470,9 @@ fn decode_parms(
         .checked_mul(bits_per_pixel)
         .map(|b| b.div_ceil(8))
         .and_then(|b| usize::try_from(b).ok())
-        .filter(|&b| b <= MAX_XREF_STREAM_BYTES)
+        // D-271: the row (and the prior row `unpredict` keeps) is held in
+        // memory, so it is bounded by the validator limit, not a constant.
+        .filter(|&b| b <= max.min(MAX_XREF_STREAM_BYTES))
         .ok_or_else(|| unsupported("has a row length out of range"))?;
     let bpp = usize::try_from(bits_per_pixel.div_ceil(8))
         .unwrap_or(1)
@@ -1530,7 +1557,7 @@ fn decode_stream(
     check: &'static str,
 ) -> Result<Vec<u8>, Issue> {
     let filter = stream_filter(data, dict.clone())?;
-    let predictor = decode_parms(data, dict, check)?;
+    let predictor = decode_parms(data, dict, max, check)?;
     let decoded = inflate_bounded(input, filter, max, check)?;
     match predictor {
         Some(png) => unpredict(&decoded, png, check),
@@ -1937,5 +1964,37 @@ mod tests {
         let data = b"1 0 obj << /Pages 3 0 R /X (12 0 objective) >> endobj";
         let range = object_body(data, 0, 1, 0).unwrap();
         assert!(data[range].windows(6).any(|w| w == b"/Pages"));
+    }
+
+    /// D-271 (N2): a PNG predictor row is held in memory, so its length is
+    /// bounded by the validator memory limit.
+    #[test]
+    fn d271_predictor_row_is_bounded_by_the_memory_limit() {
+        let data = b"<< /DecodeParms << /Predictor 12 /Columns 100000 >> >>";
+        let dict = 0..data.len();
+        assert!(matches!(
+            decode_parms(data, dict.clone(), 4096, "xref_stream"),
+            Err(Issue::Unsupported(..))
+        ));
+        let png = decode_parms(data, dict, 1 << 20, "xref_stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(png.row, 100_000);
+    }
+
+    /// D-270 (F2): each type-1 entry of an xref stream charges the window
+    /// scans that find its object's end.
+    #[test]
+    fn d270_xref_stream_entries_are_metered() {
+        let data = b"%PDF-1.7\n1 0 obj << >> endobj\n";
+        let payload = [1u8, 0, 9, 0];
+        let ample = WorkMeter::new(1 << 20);
+        let entries = decode_xref_entries(data, &payload, &[1, 1], (1, 2, 1), 10, Some(&ample));
+        assert!(matches!(entries, Ok(ref e) if e.len() == 1));
+        let tight = WorkMeter::new(8);
+        assert!(matches!(
+            decode_xref_entries(data, &payload, &[1, 1], (1, 2, 1), 10, Some(&tight)),
+            Err(ValidatorAbort::Work(_))
+        ));
     }
 }
