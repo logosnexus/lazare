@@ -9,6 +9,7 @@
 /// found through its copy.
 mod backup;
 pub mod exfat;
+pub mod ext4;
 /// FAT12/16/32 volume parsing and free-space extent enumeration.
 pub mod fat32;
 /// NTFS volume parsing and free-space cluster run enumeration.
@@ -349,20 +350,28 @@ pub struct DeletedEntries {
 /// use [`deleted_entries_for`] so both passes read the very same sector.
 pub fn deleted_entries(ctx: &VolumeCtx<'_>, limits: &MetadataLimits) -> Result<DeletedEntries> {
     let image_len = ctx.offset.saturating_add(ctx.max_len).min(ctx.source.len());
-    let primary = matches!(
-        probe(ctx.source, ctx.offset, image_len, None, None),
-        Ok(Some(_))
-    );
-    let boot_at = if primary {
+    let primary = probe(ctx.source, ctx.offset, image_len, None, None)
+        .ok()
+        .flatten();
+    if let Some(found) = primary.as_ref().filter(|fs| fs.kind.is_ext()) {
+        return ext4::deleted_entries(ctx, found.boot_at, limits);
+    }
+    let boot_at = if primary.is_some() {
         None
     } else {
-        backup::find_backup_boot(
+        let fat_backup = backup::find_backup_boot(
             ctx.source,
             ctx.offset,
             ctx.max_len,
             backup::VolumeEnd::Declared,
         )
-        .map(|found| found.at)
+        .map(|found| found.at);
+        if fat_backup.is_none() {
+            if let Some(found) = ext4::find_backup(ctx) {
+                return ext4::deleted_entries(ctx, Some(found.at), limits);
+            }
+        }
+        fat_backup
     };
     deleted_entries_at(ctx, boot_at, limits)
 }
@@ -374,6 +383,9 @@ pub fn deleted_entries_for(
     volume: &FsInfo,
     limits: &MetadataLimits,
 ) -> Result<DeletedEntries> {
+    if volume.kind.is_ext() {
+        return ext4::deleted_entries(ctx, volume.boot_at, limits);
+    }
     deleted_entries_at(ctx, volume.boot_at, limits)
 }
 
@@ -421,6 +433,30 @@ pub enum FsKind {
     /// `exFAT`.
     #[serde(rename = "exfat")]
     ExFat,
+    /// ext2 (no journal, D-370).
+    Ext2,
+    /// ext3 (journal, block maps, D-370).
+    Ext3,
+    /// ext4 (D-370).
+    Ext4,
+}
+
+impl FsKind {
+    /// The number the volume gives its first data cluster: 2 on FAT and
+    /// exFAT, 0 on NTFS and ext, which count clusters from the volume start.
+    #[must_use]
+    pub fn first_cluster_number(self) -> u64 {
+        match self {
+            FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => 0,
+            FsKind::Fat32 | FsKind::Fat12 | FsKind::Fat16 | FsKind::ExFat => 2,
+        }
+    }
+
+    /// True for ext2, ext3 and ext4.
+    #[must_use]
+    pub fn is_ext(self) -> bool {
+        matches!(self, FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4)
+    }
 }
 
 impl std::fmt::Display for FsKind {
@@ -431,6 +467,9 @@ impl std::fmt::Display for FsKind {
             FsKind::Fat12 => write!(f, "FAT12"),
             FsKind::Fat16 => write!(f, "FAT16"),
             FsKind::ExFat => write!(f, "exFAT"),
+            FsKind::Ext2 => write!(f, "ext2"),
+            FsKind::Ext3 => write!(f, "ext3"),
+            FsKind::Ext4 => write!(f, "ext4"),
         }
     }
 }
@@ -1474,13 +1513,13 @@ fn push_free_capped(extents: &mut Vec<Extent>, extent: Extent, cap: usize) -> Re
     Ok(())
 }
 
-const SUPPORTED: &str = "FAT12/16/32, exFAT or NTFS";
+const SUPPORTED: &str = "FAT12/16/32, exFAT, NTFS or ext2/3/4";
 
 /// The error for an image with no filesystem at offset 0 and no partition table.
 /// The first words are the wording earlier releases used; the parenthesis says
 /// what else was tried.
 const NOT_FOUND_AT_ZERO: &str =
-    "no FAT32/NTFS filesystem found at offset 0 (FAT12/16 and exFAT were tried too) \
+    "no FAT32/NTFS filesystem found at offset 0 (FAT12/16, exFAT and ext2/3/4 were tried too) \
 and no usable MBR/GPT partition table";
 
 /// Signatures of filesystems and encrypted volumes Lazare does not parse, as
@@ -1494,7 +1533,7 @@ const FOREIGN_SIGNATURES: &[(u64, &[u8], &str)] = &[
     (32, b"NXSB", "an APFS container"),
     (1024, b"H+", "an HFS+ volume"),
     (1024, b"HX", "an HFSX volume"),
-    (1080, b"\x53\xef", "an ext2/3/4 volume"),
+    (1080, b"\x53\xef", "an ext2/3/4 volume Lazare cannot read"),
     (32769, b"CD001", "an ISO 9660 file system"),
     (65600, b"_BHRfS_M", "a Btrfs volume"),
 ];
@@ -1530,7 +1569,7 @@ impl std::error::Error for NoFilesystem {}
 
 /// The error for a partition table none of whose entries holds a volume.
 const NOT_FOUND_IN_TABLE: &str =
-    "no FAT32/NTFS filesystem found in the partition table (FAT12/16 and exFAT were tried too)";
+    "no FAT32/NTFS filesystem found in the partition table (FAT12/16, exFAT and ext2/3/4 were tried too)";
 
 /// Probe one absolute offset. Returns `Ok(None)` if the sector is not FAT12/16/32,
 /// `exFAT` or NTFS.
@@ -1582,6 +1621,19 @@ pub fn probe(
         })?;
         return Ok(Some(fs));
     }
+    // D-372: an ext superblock sits at byte 1024 and leaves the first sector
+    // to a boot loader, so it is tried after every boot-sector format. A
+    // superblock that fails validation is no volume; one that validates but
+    // whose group table cannot be read is an error, as for the others.
+    if ext4::looks_like(source, offset, image_len) && ext4::superblock_valid(&ctx) {
+        let fs = ext4::parse(&ctx).with_context(|| {
+            format!(
+                "ext superblock at byte {} but metadata unreadable",
+                offset + 1024
+            )
+        })?;
+        return Ok(Some(fs));
+    }
 
     Ok(None)
 }
@@ -1620,7 +1672,19 @@ pub fn probe_backup(
     let Some(found) =
         backup::find_backup_boot(source, offset, volume_len, backup::VolumeEnd::Bound)
     else {
-        return Ok(None);
+        let (partition_index, partition_type) = identity;
+        let ctx = VolumeCtx {
+            source,
+            offset,
+            max_len: image_len.saturating_sub(offset),
+            partition_index,
+            partition_type,
+            reads: MetadataReads::default(),
+            fat: None,
+        };
+        return ext4::parse_backup(&ctx).with_context(|| {
+            format!("backup ext superblock found but the volume at byte {offset} is unreadable")
+        });
     };
     let (partition_index, partition_type) = identity;
     let ctx = VolumeCtx {
@@ -1979,19 +2043,27 @@ mod tests {
     /// D-168: a blank image is a plain raw image; one that holds an
     /// unsupported filesystem stays a detection failure that names it.
     #[test]
-    fn d168_blank_image_is_no_filesystem_but_ext4_is_named() {
+    fn d168_blank_image_is_no_filesystem_but_btrfs_is_named() {
         use crate::io::tests::MemSource;
         let blank = MemSource::new(vec![0u8; 128 * 1024]);
         let err = detect_all(&blank, 128 * 1024).unwrap_err();
         assert!(err.downcast_ref::<NoFilesystem>().is_some(), "{err:#}");
         assert_eq!(err.to_string(), NOT_FOUND_AT_ZERO);
 
+        // D-372: ext is read now; a bare ext magic with no valid superblock
+        // around it is still named, and so is Btrfs.
         let mut ext = vec![0u8; 128 * 1024];
         ext[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
         let ext = MemSource::new(ext);
         let err = detect_all(&ext, 128 * 1024).unwrap_err();
         assert!(err.downcast_ref::<NoFilesystem>().is_none());
         assert!(err.to_string().contains("ext2/3/4"), "{err:#}");
+
+        let mut btrfs = vec![0u8; 128 * 1024];
+        btrfs[65600..65608].copy_from_slice(b"_BHRfS_M");
+        let btrfs = MemSource::new(btrfs);
+        let err = detect_all(&btrfs, 128 * 1024).unwrap_err();
+        assert!(err.to_string().contains("Btrfs"), "{err:#}");
     }
 
     /// The pre-H-37 implementation, kept only as the differential oracle.
