@@ -497,3 +497,164 @@ fn a_scan_of_the_e01_finds_what_the_raw_scan_finds() {
     assert_eq!(found[0].len(), 3);
     assert_eq!(found[0], found[1]);
 }
+
+/// Section payload offsets of a single-segment E01, by name.
+fn section_offsets(file: &[u8], wanted: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut pos = 13usize;
+    loop {
+        let d = &file[pos..pos + 76];
+        let name = String::from_utf8_lossy(&d[..16])
+            .trim_end_matches('\0')
+            .to_string();
+        if name == wanted {
+            found.push(pos + 76);
+        }
+        let next = usize::try_from(u64_at(d, 16)).unwrap();
+        if name == "done" || next <= pos {
+            return found;
+        }
+        pos = next;
+    }
+}
+
+/// Overwrite the MD5 (and SHA-1) an E01 stores, keeping every checksum valid.
+fn forge_stored_hashes(file: &mut [u8]) {
+    for at in section_offsets(file, "hash") {
+        file[at] ^= 0x01;
+        let adler = adler32(&file[at..at + 32]);
+        file[at + 32..at + 36].copy_from_slice(&adler.to_le_bytes());
+    }
+    for at in section_offsets(file, "digest") {
+        file[at] ^= 0x01;
+        file[at + 16] ^= 0x01;
+        let adler = adler32(&file[at..at + 76]);
+        file[at + 76..at + 80].copy_from_slice(&adler.to_le_bytes());
+    }
+}
+
+fn json_of(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", text(&o.stdout)))
+}
+
+#[test]
+fn d447_the_stored_md5_and_sha1_of_an_e01_source_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.raw");
+    let data = pattern(200_704, 7);
+    fs::write(&source, &data).unwrap();
+    let e01 = dir.path().join("evidence.E01");
+    let o = run(&["image", path(&source), "-o", path(&e01)]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+
+    // --hash-only: all three hashes, and both stored ones match.
+    let o = run(&["image", path(&e01), "--hash-only", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["md5"], md5_hex(&data));
+    assert_eq!(doc["sha1"], lazare::util::hex(&sha1::Sha1::digest(&data)));
+    assert_eq!(doc["sha256"], sha256_hex(&data));
+    assert_eq!(doc["source_stored_hashes"]["md5_matches"], true);
+    assert_eq!(doc["source_stored_hashes"]["sha1_matches"], true);
+    assert!(
+        text(&o.stderr).contains("matches the data"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(names_in(dir.path()), ["evidence.E01", "source.raw"]);
+
+    // A copy to raw checks them too, and the map records the result.
+    let back = dir.path().join("back.raw");
+    let map = dir.path().join("back.map.json");
+    let o = run(&["image", path(&e01), "-o", path(&back), "--map", path(&map)]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let doc = map_of(&map);
+    assert_eq!(doc["md5"], md5_hex(&data));
+    assert_eq!(doc["source_stored_hashes"]["md5_matches"], true);
+
+    // Forged stored values (valid checksums): exit 5 and a warning.
+    let mut bytes = fs::read(&e01).unwrap();
+    forge_stored_hashes(&mut bytes);
+    let forged = dir.path().join("forged.E01");
+    fs::write(&forged, &bytes).unwrap();
+    let o = run(&["image", path(&forged), "--hash-only", "--json"]);
+    assert_eq!(o.status.code(), Some(5), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("E01_STORED_HASH_DIFFERS"));
+    let doc = json_of(&o);
+    assert_eq!(doc["source_stored_hashes"]["md5_matches"], false);
+    assert_eq!(doc["source_stored_hashes"]["sha1_matches"], false);
+    assert_eq!(doc["md5"], md5_hex(&data), "the computed MD5 is the data's");
+    let out = dir.path().join("forged.raw");
+    let o = run(&["image", path(&forged), "-o", path(&out)]);
+    assert_eq!(o.status.code(), Some(5), "{}", text(&o.stderr));
+    assert_eq!(fs::read(&out).unwrap(), data, "the copy is still written");
+
+    // A damaged digest section: its values are not used, the hash
+    // section's MD5 still is.
+    let mut bytes = fs::read(&e01).unwrap();
+    let at = section_offsets(&bytes, "digest")[0];
+    bytes[at + 40] ^= 0xFF;
+    let damaged = dir.path().join("damaged.E01");
+    fs::write(&damaged, &bytes).unwrap();
+    let o = run(&["image", path(&damaged), "--hash-only", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("E01_STORED_HASH_UNUSABLE"));
+    let doc = json_of(&o);
+    assert_eq!(doc["source_stored_hashes"]["md5_matches"], true);
+    assert!(doc["source_stored_hashes"]["sha1"].is_null());
+}
+
+#[test]
+fn d448_hash_only_hashes_any_source_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.raw");
+    let data = pattern(70_001, 3);
+    fs::write(&source, &data).unwrap();
+    let o = run(&["image", path(&source), "--hash-only", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["sha256"], sha256_hex(&data));
+    assert_eq!(doc["md5"], md5_hex(&data));
+    assert!(doc["source_stored_hashes"].is_null());
+    assert_eq!(names_in(dir.path()), ["source.raw"]);
+
+    let out = dir.path().join("x.raw");
+    let o = run(&["image", path(&source), "--hash-only", "-o", path(&out)]);
+    assert_eq!(o.status.code(), Some(2), "-o and --hash-only conflict");
+    let o = run(&["image", path(&source)]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "-o is required without --hash-only"
+    );
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn d447_an_ewfacquire_e01_has_its_stored_hashes_checked() {
+    // tests/fixtures/make_d447.sh; ewfverify reports SUCCESS for it.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/d447_ewfacquire.E01");
+    let o = run(&["image", path(&fixture), "--hash-only", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["size"], 131_072);
+    assert_eq!(doc["md5"], "a8bafa3b7339b9ab321c16014eff6203");
+    assert_eq!(doc["sha1"], "10ee56f794f142f12fa4badb632d0e0d5b4e3f1f");
+    assert_eq!(
+        doc["sha256"],
+        "91bb92e35e9e7585adbcd74a55b517dc500b6f2eb7b8b858f54416b069a6cedf"
+    );
+    let stored = &doc["source_stored_hashes"];
+    assert_eq!(stored["md5"], "a8bafa3b7339b9ab321c16014eff6203");
+    assert_eq!(stored["md5_matches"], true);
+    assert_eq!(stored["sha1"], "10ee56f794f142f12fa4badb632d0e0d5b4e3f1f");
+    assert_eq!(stored["sha1_matches"], true);
+}

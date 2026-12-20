@@ -27,7 +27,7 @@ use crate::image::{RegionLog, SourceFile, UnreadableRegion};
 use crate::io::{read_exact_at, ImageSource};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -78,6 +78,9 @@ pub struct ResumeSpec<'a> {
     pub source_format: &'a str,
     /// The files backing the source, as observed when it was opened.
     pub source_files: &'a [SourceFile],
+    /// Save checkpoints and keep an interrupted copy; false for a source
+    /// that cannot be read again, such as stdin.
+    pub keep: bool,
 }
 
 impl ResumeSpec<'static> {
@@ -89,6 +92,7 @@ impl ResumeSpec<'static> {
             source_name: "",
             source_format: "raw",
             source_files: &[],
+            keep: true,
         }
     }
 }
@@ -132,9 +136,9 @@ pub struct FileStamp {
 /// What `<output>.lazare-resume.json` holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeState {
-    /// Always [`STATE_FORMAT`].
+    /// Always `lazare-image-resume`.
     pub format: String,
-    /// Always [`STATE_VERSION`].
+    /// Always 1 (this version of the format).
     pub version: u32,
     /// Tool and version that wrote it.
     pub tool: String,
@@ -218,8 +222,8 @@ pub(super) struct Start {
     pub file: File,
     /// Media bytes already in it.
     pub offset: u64,
-    /// SHA-256 of those bytes.
-    pub hasher: Sha256,
+    /// The hashes of those bytes.
+    pub hasher: super::Digests,
     /// Time spent by earlier runs.
     pub elapsed: Duration,
     /// Earlier resumes, this one included.
@@ -381,7 +385,7 @@ fn start_fresh(spec: &ImageSpec<'_>, paths: &ResumePaths) -> Result<Start> {
     Ok(Start {
         file,
         offset: 0,
-        hasher: Sha256::new(),
+        hasher: super::Digests::new(spec.md5_sha1),
         elapsed: Duration::ZERO,
         resumes: 0,
         e01: None,
@@ -463,7 +467,7 @@ fn continue_partial(
         paths.partial.display()
     );
     let mut checker = SourceCheck::new(spec, state, check);
-    let mut hasher = Sha256::new();
+    let mut hasher = super::Digests::new(spec.md5_sha1);
     let e01 = {
         let mut feed = |data: &[u8]| -> Result<()> {
             hasher.update(data);
@@ -489,7 +493,7 @@ fn continue_partial(
     };
     checker.finish()?;
     ensure!(
-        crate::util::hex(&hasher.clone().finalize()) == state.sha256,
+        crate::util::hex(&hasher.sha256.clone().finalize()) == state.sha256,
         "the partial copy '{}' does not read back to the hash its state records; start again \
          with --force",
         paths.partial.display()

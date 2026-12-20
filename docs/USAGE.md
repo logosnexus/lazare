@@ -420,6 +420,8 @@ lazare image SOURCE -o FILE [--map FILE] [--retries N] [--sparse] [--force]
 lazare image SOURCE -o FILE.E01 [--compression none|fast|best]
              [--case-number T] [--evidence-number T] [--description T]
              [--examiner T] [--notes T]
+lazare image SOURCE -o FILE --resume [--resume-check sample|full]
+lazare image SOURCE --hash-only [--json]
 ```
 
 `lazare image` makes a single-pass copy of anything `scan` can open (a raw,
@@ -431,23 +433,40 @@ EWF-E01 segment.
   sector more attempts; `--on-read-error abort` stops at the first sector that
   still fails. `--sparse` leaves holes for zero blocks in a raw output.
 - An output named `*.E01`, or `--output-format e01`, writes 32 KiB zlib chunks
-  (`--compression`), an MD5 `hash` section, an `error2` section for unreadable
-  sectors and the case fields in `header2` and `header`. The summary and map
-  add the MD5. `--output-format raw` keeps a raw copy under any name.
-- The copy is written to a temporary file and published only when complete.
-  Nothing is overwritten without `--force`, and the source can never be the
-  destination.
+  (`--compression`), an MD5 `hash` and an MD5 + SHA-1 `digest` section, an
+  `error2` section for unreadable sectors and the case fields in `header2` and
+  `header`. The summary and map add the MD5 and SHA-1. `--output-format raw`
+  keeps a raw copy under any name.
+- The copy is written to `FILE.lazare-partial` and published only when
+  complete. Nothing is overwritten without `--force`, and the source can never
+  be the destination.
+- **Resume.** Every `--checkpoint-every` bytes (default `1G`), at least every
+  two minutes, and when the copy is interrupted, Lazare saves how far it got in
+  `FILE.lazare-resume.json`. Run the same command with `--resume` to continue:
+  the copied part is read back and must match its saved SHA-256, then it is
+  compared with the source (16 sampled 1 MiB windows, or every byte with
+  `--resume-check full`), and a source of another size, format or modification
+  time is refused. The finished image, its hashes and an E01's sections are
+  the same as those of an uninterrupted copy. A run without `--resume` refuses
+  to start over an interrupted copy unless `--force` is given, which discards
+  it. A lock file keeps two runs from writing the same output.
+- **Stored hashes.** When the source is an E01 that stores an MD5 or SHA-1,
+  the data read from it is checked against them; the summary and the map
+  (`source_stored_hashes`) say whether each matches. `--hash-only` reads any
+  source, prints its SHA-256, MD5 and SHA-1, and checks an E01's stored hashes,
+  without writing an image (like `ewfverify`).
 
 `lazare image` writes one E01 segment file (so a FAT32 destination limits the
-image to 4 GiB) and does not write the SHA-1 `digest` section, EWF2 (`.Ex01`)
-or passwords. Its E01 files are checked against the libyal EWF specification
-and read back by Lazare's own reader; they have not yet been opened in EnCase,
-FTK Imager or libewf. It is a single pass with sector retries, not a
+image to 4 GiB) and does not write EWF2 (`.Ex01`) or passwords. Its E01 files
+are checked against the libyal EWF specification, read back by Lazare's own
+reader and verified by libewf's `ewfverify`; they have not yet been opened in
+EnCase or FTK Imager. It is a single pass with sector retries, not a
 data-recovery imager: for a failing disk, use a dedicated tool such as GNU
 ddrescue first.
 
-Exit status: `0` complete, `3` complete with unreadable ranges, `4`
-interrupted (`130` after a second Ctrl-C), `1` error.
+Exit status: `0` complete, `3` complete with unreadable ranges, `5` complete
+but the data differs from the hash the E01 source stores, `4` interrupted (the
+copy so far is kept for `--resume`; `130` after a second Ctrl-C), `1` error.
 
 ## `lazare signatures`: list signatures
 

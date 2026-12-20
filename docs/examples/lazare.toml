@@ -143,6 +143,7 @@
 [image.output]
 # output = "evidence.E01"             # same as -o; never replaced unless force
 # output-format = "auto"              # auto | raw | e01 (auto: e01 for a name ending in .E01)
+# hash-only = false                   # write no image: print the hashes, check an E01's stored ones
 # force = false                       # replace an existing image or map
 # allow-same-device = false           # allow output on the device being imaged
 # sparse = false                      # leave holes for all-zero blocks

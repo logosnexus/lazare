@@ -24,9 +24,9 @@
 //! Not written: multiple segment files, EWF2 (`.Ex01`), encryption and
 //! passwords.
 //!
-//! D-441: a copy that stops can be continued. [`EwfWriter::checkpoint`]
-//! records where the file stands after a whole chunk, [`replay`] reads the
-//! partial file back (and checks it) and [`EwfWriter::resume`] carries on
+//! D-441: a copy that stops can be continued. [`EwfWriter::checkpoint`](crate::ewf_write::EwfWriter::checkpoint)
+//! records where the file stands after a whole chunk, [`replay`](crate::ewf_write::replay) reads the
+//! partial file back (and checks it) and [`EwfWriter::resume`](crate::ewf_write::EwfWriter::resume) carries on
 //! from that point.
 
 use crate::image::{adler32, UnreadableRegion};

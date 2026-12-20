@@ -754,6 +754,7 @@ fn an_output_that_appears_during_the_copy_is_never_replaced_without_force() {
             interrupt: None,
             progress: Some(&intrude),
             resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         });
         if force {
             result.expect("--force replaces whatever is there");
@@ -817,6 +818,7 @@ proptest! {
             interrupt: None,
             progress: None,
             resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         })
         .unwrap();
         prop_assert_eq!(fs::read(&out).unwrap(), data.clone());

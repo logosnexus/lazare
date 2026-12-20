@@ -10,7 +10,7 @@
 //! What it is not: a multi-pass recovery tool. There is no reverse or trimming
 //! pass. The only retry is the reader's own per-sector retry (`--retries`).
 //! A copy that stops can be continued with `--resume` (D-440, see
-//! [`resume`]).
+//! `imaging::resume`).
 
 mod resume;
 
@@ -73,6 +73,9 @@ pub struct ImageSpec<'a> {
     pub progress: Option<&'a dyn Fn(u64, u64)>,
     /// D-440: new copy or continuation, and what the resume state records.
     pub resume: ResumeSpec<'a>,
+    /// D-447: also compute the MD5 and SHA-1 of the image (to check the
+    /// hashes an E01 source stores, or for `--hash-only`).
+    pub md5_sha1: bool,
 }
 
 /// The container written by [`image_to_file_as`] (D-138).
@@ -121,6 +124,47 @@ pub struct ImageOutcome {
     pub resumed_at: u64,
     /// D-440: how many times the copy was continued.
     pub resumes: u32,
+    /// D-447: MD5 of the image, when [`ImageSpec::md5_sha1`] asked for it.
+    pub md5: Option<[u8; 16]>,
+    /// D-447: SHA-1 of the image, when [`ImageSpec::md5_sha1`] asked for it.
+    pub sha1: Option<[u8; 20]>,
+}
+
+/// D-447: the hashes the copy loop keeps: SHA-256 always, MD5 and SHA-1
+/// when asked for.
+#[derive(Clone)]
+pub(crate) struct Digests {
+    pub sha256: Sha256,
+    pub md5_sha1: Option<(md5::Md5, sha1::Sha1)>,
+}
+
+impl Digests {
+    pub(crate) fn new(md5_sha1: bool) -> Self {
+        Self {
+            sha256: Sha256::new(),
+            md5_sha1: md5_sha1.then(|| (md5::Md5::new(), sha1::Sha1::new())),
+        }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.sha256.update(data);
+        if let Some((md5, sha1)) = &mut self.md5_sha1 {
+            md5.update(data);
+            sha1.update(data);
+        }
+    }
+
+    fn finish(self) -> (String, Option<[u8; 16]>, Option<[u8; 20]>) {
+        let sha256 = hex(&self.sha256.finalize());
+        match self.md5_sha1 {
+            Some((md5, sha1)) => (
+                sha256,
+                Some(md5.finalize().into()),
+                Some(sha1.finalize().into()),
+            ),
+            None => (sha256, None, None),
+        }
+    }
 }
 
 impl ImageOutcome {
@@ -174,9 +218,60 @@ pub struct ImageMap<'a> {
     /// D-440: how many times the copy was continued with `--resume`.
     #[serde(skip_serializing_if = "is_zero")]
     pub resumes: u32,
-    /// SHA-1 of the media, as stored in an E01's `digest` section (D-446).
+    /// SHA-1 of the image: the one an E01 output stores in its `digest`
+    /// section (D-446), or the one computed to check an E01 source (D-447).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha1: Option<&'a str>,
+    /// D-447: the hashes an E01 source stores, checked against its data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_stored_hashes: Option<&'a StoredCheck>,
+}
+
+/// D-447: an E01 source's stored hashes against the data read from it.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct StoredCheck {
+    /// The stored MD5, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// Whether the data read has that MD5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md5_matches: Option<bool>,
+    /// The stored SHA-1, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    /// Whether the data read has that SHA-1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha1_matches: Option<bool>,
+    /// Why a stored hash could not be checked (a damaged hash section).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl StoredCheck {
+    /// Compare what `stored` holds with the hashes of `outcome`; `None` when
+    /// the source stores nothing to check.
+    pub fn of(stored: &crate::image::StoredHashes, outcome: &ImageOutcome) -> Option<Self> {
+        if !stored.any() && stored.problem.is_none() {
+            return None;
+        }
+        Some(Self {
+            md5: stored.md5.map(|v| hex(&v)),
+            md5_matches: stored.md5.zip(outcome.md5).map(|(a, b)| a == b),
+            sha1: stored.sha1.map(|v| hex(&v)),
+            sha1_matches: stored.sha1.zip(outcome.sha1).map(|(a, b)| a == b),
+            problem: stored.problem.clone(),
+        })
+    }
+
+    /// True when a stored hash was compared and differs.
+    pub fn differs(&self) -> bool {
+        self.md5_matches == Some(false) || self.sha1_matches == Some(false)
+    }
+
+    /// True when every stored hash was compared and matches.
+    pub fn verified(&self) -> bool {
+        !self.differs() && (self.md5_matches.is_some() || self.sha1_matches.is_some())
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -300,6 +395,39 @@ pub fn image_to_file(spec: &ImageSpec<'_>) -> Result<ImageOutcome> {
     image_to_file_as(spec, &OutputFormat::Raw)
 }
 
+/// D-448: read the whole source and hash it (SHA-256, MD5 and SHA-1),
+/// writing nothing: `lazare image --hash-only`. `spec.output`, `force`,
+/// `sparse` and `resume` are not used. A stop request ends it with
+/// [`ImageOutcome::interrupted`] set.
+pub fn hash_source(spec: &ImageSpec<'_>) -> Result<ImageOutcome> {
+    ensure!(
+        (MIN_CHUNK..=MAX_CHUNK).contains(&spec.chunk_size),
+        "the read size must be between {MIN_CHUNK} and {MAX_CHUNK} bytes"
+    );
+    let plan = CopyPlan {
+        offset: 0,
+        hasher: Digests::new(true),
+        elapsed: Duration::ZERO,
+        pad_to: spec.len,
+        align: 1,
+        every: u64::MAX,
+    };
+    let done = copy_chunks(spec, plan, &mut |_| Ok(()), &mut |_, _| Ok(()))?;
+    Ok(ImageOutcome {
+        bytes: done.as_ref().map_or(0, |d| d.bytes),
+        sha256: done.as_ref().map(|d| d.sha256.clone()).unwrap_or_default(),
+        unreadable: snapshot(spec.regions),
+        interrupted: done.is_none(),
+        elapsed: done.as_ref().map_or(Duration::ZERO, |d| d.elapsed),
+        e01: None,
+        kept: None,
+        resumed_at: 0,
+        resumes: 0,
+        md5: done.as_ref().and_then(|d| d.md5),
+        sha1: done.as_ref().and_then(|d| d.sha1),
+    })
+}
+
 /// Copy the source into `spec.output` in `format`, with the same partial
 /// file and publish rules as [`image_to_file`].
 pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<ImageOutcome> {
@@ -337,6 +465,8 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
         kept,
         resumed_at,
         resumes,
+        md5: done.and_then(|d| d.md5),
+        sha1: done.and_then(|d| d.sha1),
     };
     match written {
         Ok(Copy::Done(done, e01)) => {
@@ -371,6 +501,7 @@ struct StateSaver<'a> {
     paths: &'a ResumePaths,
     base: ResumeState,
     every: u64,
+    keep: bool,
     started: Instant,
     earlier: Duration,
     /// Media bytes of the last saved state, if any (this run or earlier).
@@ -410,6 +541,7 @@ impl<'a> StateSaver<'a> {
             paths,
             base,
             every,
+            keep: spec.resume.keep,
             started: Instant::now(),
             earlier: start.elapsed,
             saved: std::cell::Cell::new((start.offset > 0).then_some(start.offset)),
@@ -424,6 +556,9 @@ impl<'a> StateSaver<'a> {
         regions: &RegionLog,
         e01: Option<ewf_write::EwfCheckpoint>,
     ) -> Result<()> {
+        if !self.keep {
+            return Ok(());
+        }
         let mut state = self.base.clone();
         state.done = done;
         state.sha256 = hex(&hasher.clone().finalize());
@@ -566,6 +701,8 @@ fn check_destination(output: &Path, force: bool) -> Result<()> {
 struct Copied {
     bytes: u64,
     sha256: String,
+    md5: Option<[u8; 16]>,
+    sha1: Option<[u8; 20]>,
     elapsed: Duration,
 }
 
@@ -573,8 +710,8 @@ struct Copied {
 struct CopyPlan {
     /// Media bytes already done (a resumed copy).
     offset: u64,
-    /// SHA-256 of those bytes.
-    hasher: Sha256,
+    /// The hashes of those bytes.
+    hasher: Digests,
     /// Time spent by earlier runs.
     elapsed: Duration,
     /// Zero padding up to here at the end (an E01 holds whole sectors).
@@ -609,7 +746,7 @@ fn copy_chunks(
         let due = offset - last.0 >= plan.every || last.1.elapsed() >= CHECKPOINT_INTERVAL;
         let aligned = offset % plan.align == 0;
         if aligned && (stop || due) && offset > last.0 {
-            checkpoint(offset, &hasher)?;
+            checkpoint(offset, &hasher.sha256)?;
             last = (offset, Instant::now());
         }
         if stop && aligned {
@@ -635,7 +772,7 @@ fn copy_chunks(
              a single pass, use a dedicated imager such as ddrescue first",
             spec.max_regions
         );
-        hasher.update(&*chunk);
+        hasher.update(chunk);
         sink(chunk).with_context(|| format!("cannot write the image at byte {offset}"))?;
         offset += want as u64;
         if let Some(progress) = spec.progress {
@@ -648,9 +785,12 @@ fn copy_chunks(
         sink(&padding).context("cannot pad the image")?;
         offset = plan.pad_to;
     }
+    let (sha256, md5, sha1) = hasher.finish();
     Ok(Some(Copied {
         bytes: offset,
-        sha256: hex(&hasher.finalize()),
+        sha256,
+        md5,
+        sha1,
         elapsed: plan.elapsed + started.elapsed(),
     }))
 }
@@ -813,6 +953,7 @@ mod tests {
             interrupt: None,
             progress: None,
             resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         }
     }
 
