@@ -47,6 +47,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is stalled; an unpublished temporary file is removed.
 - Session limits are checked before any bytes are read, and a full session
   counts as limited.
+- PDF keywords and keys inside strings, comments and hex strings no longer
+  count, so `/Root` inside a string cannot make a file look verified; xref
+  and object streams with a PNG predictor or a one-element filter array are
+  read correctly.
+- RAR4 comment and auxiliary headers are checked against their CRC.
+- E01: a segment that mixes stored and empty checksums is refused, damaged
+  `volume`, `disk` and `error2` sections are refused, and one chunk is
+  decoded once when several threads ask for it.
+- Format detection follows `--on-read-error`; a VMDK with only ZERO extents
+  opens; a split set with two segments of one number picks the one that
+  matches the set's name.
+- FAT32 directory walks are bounded; NTFS `$LogFile`, shadow-copy and
+  attribute-list parsing is bounded, and resident history pieces are told
+  apart by their bytes.
+- Each `--recover` post-pass gets only what is left of `--time-budget`, and
+  a post-pass that has no volume to work on is refused before anything is
+  written.
+- SQLite reassembly is safe against an oversized schema record and its page
+  cache is bounded; ZIP central directories count against `--max-memory`.
+- A PNG join is only made from bytes inside the searched region; JPEG repair
+  no longer needs eight bytes of memory per input byte.
+- Skipped fragment or index recovery now exits 3, an image reassembly
+  time-out marks the run as not reproducible, and failed joins and
+  reassemblies are reported.
+- The second Ctrl-C's notice can no longer block the signal handler, and an
+  output's temporary file is removed on every early exit.
+- A configuration safety switch set to `false` is no longer reported as
+  turned on.
 
 ### Security
 
@@ -59,6 +87,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A warning names each output the same-device check could not verify, and
   each safety switch a `--config` file turns on.
 - A VMDK descriptor with more than 4096 extents is refused.
+- `--log-file` is opened only after the image's own files are known, so it
+  can no longer truncate a later segment of the image; a missing log file is
+  created only then.
+- The free-stream scratch directory is owner-only whatever the umask.
+- A partition of a stacked device (for example LVM or dm-crypt) is matched to
+  the disk below it by the same-device check.
 
 ### Documentation
 
@@ -66,6 +100,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   match the code on optional reports, output locations, the `--recover`
   stages, memory held outside `--max-memory`, and E01 acquisition hashes,
   which are not verified.
+- UI, report, benchmark, architecture, dependency and install documents
+  match the code again; the report schema lists `options.metadata_history`.
 
 ## [0.1.0] — 2026-12-18
 

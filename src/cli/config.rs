@@ -228,10 +228,17 @@ const SAFETY_SWITCHES: [&str; 3] = ["force", "allow_same_device", "allow_externa
 /// check off, but not silently: each one it set is named with its key and
 /// line, so a file from someone else cannot quietly let a run write onto the
 /// source disk, into a non-empty directory or outside the VMDK's folder.
-pub(super) fn safety_overrides(origins: &BTreeMap<String, Origin>, path: &OsString) -> Vec<String> {
+/// D-233: only a switch that ends up on is named; `force = false` keeps the
+/// check and needs no warning. `enabled` tells whether a switch is on.
+pub(super) fn safety_overrides(
+    origins: &BTreeMap<String, Origin>,
+    path: &OsString,
+    enabled: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let path = std::path::Path::new(path);
     SAFETY_SWITCHES
         .iter()
+        .filter(|id| enabled(id))
         .filter_map(|id| origins.get(*id).map(|origin| (id, origin)))
         .map(|(id, origin)| {
             let at = origin
@@ -748,6 +755,17 @@ mod tests {
         assert!(notes.iter().any(|n| n.starts_with("--allow-same-device ")));
         let typed = parse(&["scan", "disk.img", "-o", "out", "--force"]).unwrap();
         assert!(typed.general.config_overrides.is_empty());
+    }
+
+    /// D-233: a safety switch set to `false` in a config file is not named.
+    #[test]
+    fn d233_a_safety_switch_set_to_false_is_not_named() {
+        let f = file("[scan]\nforce = false\nallow-same-device = true\n");
+        let path = f.path().to_str().unwrap().to_string();
+        let cli = parse(&["--config", &path, "scan", "disk.img", "-o", "out"]).unwrap();
+        let notes = &cli.general.config_overrides;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("--allow-same-device "), "{notes:?}");
     }
 
     #[test]

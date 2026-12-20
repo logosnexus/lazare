@@ -1264,6 +1264,19 @@ struct MftScan<'a, 'b> {
     source_name: &'static str,
     /// Also build entries for records in use (a snapshot's `$MFT`, D-153).
     include_in_use: bool,
+    /// D-252: bytes `$ATTRIBUTE_LIST` resolution may still read. It shares
+    /// `max_mft_scan_bytes`, so extension records cannot multiply the I/O
+    /// of one scan.
+    extra_reads: std::cell::Cell<u64>,
+}
+
+impl MftScan<'_, '_> {
+    /// D-252: take `bytes` from the extension-read budget.
+    fn charge_extra(&self, bytes: u64) -> Option<()> {
+        let left = self.extra_reads.get().checked_sub(bytes)?;
+        self.extra_reads.set(left);
+        Some(())
+    }
 }
 
 impl MftScan<'_, '_> {
@@ -1346,6 +1359,7 @@ fn resolve_attribute_list(
         let bytes = match &list.resident {
             Some(bytes) => bytes.clone(),
             None if list.data_size <= 1024 * 1024 => {
+                scan.charge_extra(list.data_size)?;
                 scan.ntfs.read_logical(&list.runs, 0, list.data_size).ok()?
             }
             None => return None,
@@ -1367,6 +1381,7 @@ fn resolve_attribute_list(
             if record >= scan.total_records {
                 return None;
             }
+            scan.charge_extra(scan.geom.record_size)?;
             let rec = scan
                 .ntfs
                 .read_record(&scan.mft_runs, record, scan.geom.record_size)
@@ -1685,6 +1700,7 @@ fn open_mft_scan<'a, 'b>(
             parents: std::cell::RefCell::default(),
             source_name,
             include_in_use: false,
+            extra_reads: std::cell::Cell::new(limits.max_mft_scan_bytes),
         },
         scan_records,
     ))

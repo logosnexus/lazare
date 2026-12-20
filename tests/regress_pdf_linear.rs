@@ -322,11 +322,13 @@ fn pdf_corpus_need_notes_and_validity_match_the_pre_fix_baseline() {
 fn pdf_corpus_and_10000_mutations_match_the_pre_fix_baseline() {
     // Refreshed (D-228) after D-127 made a PDF end at the first footer when
     // the bytes after it hold no object header. Mutations 7827 and 9397 are
-    // that shape (stray page text, then a copied footer); every other line is
-    // unchanged from the H-44 baseline.
+    // that shape (stray page text, then a copied footer). Refreshed again
+    // (D-268) after D-229 stopped reading keys inside strings: mutations 6262
+    // and 9042 put the trailer's `/Root` inside an unterminated hex or literal
+    // string. Every other line is unchanged from the H-44 baseline.
     assert_eq!(
         sha256_hex(analysis_text(true).as_bytes()),
-        "f67a02c8b98b77dc17cd6aad31b226905cc2b90f586d74c61b9fb7bd0583a3ab"
+        "6d3976c629dc373b0f8c0f168f7b34044a5d6b8c8d9ffea749c6107585006577"
     );
 }
 

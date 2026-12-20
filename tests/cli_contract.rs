@@ -469,7 +469,9 @@ fn fragment_recovery_is_opt_in_and_reported_only_when_enabled() {
         "--json-report",
         report_path.to_str().unwrap(),
     ]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    // D-263: `--no-fs` leaves no volume, so the requested recovery did not
+    // run and the run is incomplete.
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
     assert_eq!(report["options"]["fragment_recovery"], true);

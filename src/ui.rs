@@ -125,6 +125,9 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     /// `--debug`: full error chains and backtraces.
     pub debug: bool,
+    /// D-253: hold the log until [`release_log`], because the run has not yet
+    /// checked the log path against the files behind the image it opens.
+    pub hold_log: bool,
 }
 
 impl Default for Config {
@@ -137,6 +140,7 @@ impl Default for Config {
             json: false,
             log_file: None,
             debug: false,
+            hold_log: false,
         }
     }
 }
@@ -298,6 +302,9 @@ enum Event {
     Data(String),
     PhaseStart(Phase),
     PhaseEnd(u64),
+    /// D-253: the held log may be written, to this newly created file or to
+    /// the one opened at start.
+    LogRelease(Option<std::fs::File>),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -332,6 +339,9 @@ struct Sink {
     debug: bool,
     muted: AtomicUsize,
     announced: Mutex<HashSet<String>>,
+    /// D-253: a held log file that did not exist at start, created only when
+    /// the log is released.
+    held_log: Mutex<Option<PathBuf>>,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -357,6 +367,28 @@ fn open_log_file(path: &std::path::Path) -> Result<std::fs::File> {
         .with_context(|| format!("cannot open log file '{}'", path.display()))
 }
 
+fn open_existing_log_file(path: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .with_context(|| format!("cannot open log file '{}'", path.display()))
+}
+
+/// D-253: write the held log from now on. Call once the log path has been
+/// checked against every file behind the opened image. A missing log file is
+/// created here, so an unwritable path is still an error.
+pub fn release_log() -> Result<()> {
+    let Some(sink) = SINK.get() else {
+        return Ok(());
+    };
+    let created = match sink.held_log.lock().ok().and_then(|mut held| held.take()) {
+        Some(path) => Some(open_log_file(&path)?),
+        None => None,
+    };
+    let _ = sink.tx.send(Event::LogRelease(created));
+    Ok(())
+}
+
 /// Install the UI for this process: decide colour and interactivity, open
 /// the log file and start the renderer thread. Later calls do nothing.
 pub fn init(config: Config) -> Result<()> {
@@ -371,7 +403,26 @@ pub fn init(config: Config) -> Result<()> {
     let forced_color = color && config.color == ColorMode::Always;
     let banner = !config.no_banner && !quiet && ((tty && !policy.term_dumb) || forced_color);
     let charset = term::CharsetPolicy::from_env(tty).charset();
-    let log = config.log_file.as_deref().map(open_log_file).transpose()?;
+    // D-253: a held log is not written before release. An existing file is
+    // opened now (so an unwritable one is still an error up front) but not
+    // written; a missing one is not created, because a new file next to a
+    // split image could become one of its segments.
+    let mut held_path = None;
+    let log = match config.log_file.as_deref() {
+        None => render::LogTarget::None,
+        Some(path) if !config.hold_log => render::LogTarget::Open(open_log_file(path)?),
+        Some(path) if path.exists() => render::LogTarget::Held {
+            file: Some(open_existing_log_file(path)?),
+            path: path.to_path_buf(),
+        },
+        Some(path) => {
+            held_path = Some(path.to_path_buf());
+            render::LogTarget::Held {
+                file: None,
+                path: path.to_path_buf(),
+            }
+        }
+    };
     let shared = Arc::new(Shared::default());
     let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
     let settings = Settings {
@@ -397,6 +448,7 @@ pub fn init(config: Config) -> Result<()> {
         debug: config.debug,
         muted: AtomicUsize::new(0),
         announced: Mutex::new(HashSet::new()),
+        held_log: Mutex::new(held_path),
     };
     if SINK.set(sink).is_ok() {
         install_panic_hook(config.debug);

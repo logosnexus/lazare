@@ -190,6 +190,9 @@ Common warning codes:
 | `IMAGE_MODIFIED` | The source changed while it was being scanned. |
 | `FRAGMENT_CANDIDATE_LIMIT`, `FRAGMENT_TIME_LIMIT` | Fragment recovery stopped at its budget. |
 | `IMAGE_REASSEMBLY_LIMIT` | `--recover images` stopped some JPEG or PNG heads at a stop, its time limit or a per-head limit before they were finished. |
+| `FRAGMENT_RECOVERY_SKIPPED`, `INDEX_REASSEMBLY_SKIPPED` | `--recover fragments`, `images` or `index` was asked for, but no volume with cluster boundaries was found (for example with `--no-fs`), so that method did not run. |
+| `FRAGMENT_JOIN_FAILED`, `IMAGE_REASSEMBLY_FAILED` | Some fragment joins or image reassembly attempts failed with an error, such as a read error, and were skipped. Informational: they do not change the exit code. |
+| `FORMAT_DETECTION_UNREADABLE` | With `--on-read-error skip` or `zero-fill`, part of the first bytes of the image could not be read while its format was detected; those bytes were read as zeros. Pass `--input-format` if the detected format is wrong. |
 | `FRAGMENT_FOOTER_SCAN_FAILED` | The footer scan for fragment recovery failed, so no footer-based join was tried. Heads that declare their own length are still joined. |
 | `TRUNCATED_TOO_LARGE` | A truncated file was longer than `--max-truncated-size` and was not written. With `--recover metadata` the message names the deleted file. A deleted file that `--max-size`, `--max-memory` or `--max-output` shortened never gets it: it is kept as a partial row. |
 | `METADATA_TRUNCATED_BY_LIMITS`, `METADATA_MEMORY_LIMIT` | `--recover metadata` kept only the first bytes of a deleted file because `--max-size` (or `--max-output`) or `--max-memory` was lower than its declared size. One warning per file, up to 32 per code, naming the file and the flag to raise; the row is `partial` with `validity_reason: truncated_by_limits`. |

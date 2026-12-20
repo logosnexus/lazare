@@ -257,6 +257,7 @@ pub(super) fn reassemble_by_index(
 
 /// Build the plan for one head offset.
 fn plan_for(
+    ctx: &ReassembleCtx<'_>,
     state: &mut VolumeState<'_>,
     cands: &[&Candidate],
     deadline: Instant,
@@ -278,8 +279,8 @@ fn plan_for(
             let space = &state.space;
             let index = state
                 .zips
-                .get_or_insert_with(|| zip::ZipIndex::new(space, deadline));
-            index.plan(space, head).map(AnyPlan::Zip)
+                .get_or_insert_with(|| zip::ZipIndex::new(space, deadline, ctx.budget));
+            index.plan(space, head, ctx.opts.max_size).map(AnyPlan::Zip)
         }
     }
 }
@@ -291,7 +292,7 @@ fn follow_head(
     deadline: Instant,
     tally: &mut Tally,
 ) -> Result<Option<CarvedData>> {
-    let Some(plan) = plan_for(state, cands, deadline) else {
+    let Some(plan) = plan_for(ctx, state, cands, deadline) else {
         tally.miss("with no usable index");
         return Ok(None);
     };
@@ -533,6 +534,17 @@ fn reassemble_in_memory(
     cluster_size: u64,
     heads: &[(u64, FileType)],
 ) -> (Vec<CarvedData>, Vec<InternalError>) {
+    reassemble_in_memory_with(data, cluster_size, heads, 64 * 1024 * 1024)
+}
+
+/// [`reassemble_in_memory`] under a `--max-memory` of `max_memory`.
+#[cfg(any(test, feature = "fuzzing"))]
+fn reassemble_in_memory_with(
+    data: &[u8],
+    cluster_size: u64,
+    heads: &[(u64, FileType)],
+    max_memory: u64,
+) -> (Vec<CarvedData>, Vec<InternalError>) {
     use crate::image::fuzz_support::MemSource;
 
     let len = data.len() as u64 / cluster_size * cluster_size;
@@ -573,7 +585,7 @@ fn reassemble_in_memory(
         index_reassembly: true,
         max_size: len,
         max_work_per_candidate: 64 * 1024 * 1024,
-        max_memory: 64 * 1024 * 1024,
+        max_memory,
         ..ScanOptions::default()
     };
     let budget = Arc::new(MemoryBudget::new(opts.max_memory));

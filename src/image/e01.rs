@@ -18,12 +18,12 @@ use crate::util::human_size;
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 const EWF_MAGIC: &[u8] = b"EVF\x09\x0d\x0a\xff\x00";
 const LVF_MAGIC: &[u8] = b"LVF\x09\x0d\x0a\xff\x00";
@@ -98,6 +98,11 @@ struct Cache {
     bytes: usize,
     bytes_cap: usize,
     max_chunks: usize,
+    /// D-241: chunks one reader is loading now; the others wait for it
+    /// instead of decoding the same chunk into a buffer of their own.
+    loading: HashSet<usize>,
+    /// D-241: chunk starts already in the unreadable-region log.
+    reported: HashSet<u64>,
 }
 
 impl Default for Cache {
@@ -114,6 +119,8 @@ impl Cache {
             bytes: 0,
             bytes_cap,
             max_chunks: max_chunks.max(1),
+            loading: HashSet::new(),
+            reported: HashSet::new(),
         }
     }
 
@@ -183,6 +190,8 @@ pub struct E01Image {
     chunk_size: usize,
     len: u64,
     cache: Mutex<Cache>,
+    /// D-241: signalled when a chunk load ends.
+    loaded: Condvar,
     /// H-49: bytes the reader asked the container files for, before any
     /// decompression. Exposed for the exact-read counting test.
     container_read_bytes: AtomicU64,
@@ -332,6 +341,7 @@ impl E01Image {
             chunk_size,
             len,
             cache: Mutex::new(Cache::default()),
+            loaded: Condvar::new(),
             container_read_bytes: AtomicU64::new(0),
             on_read_error,
             unreadable,
@@ -377,15 +387,22 @@ impl E01Image {
     }
 
     fn chunk(&self, index: usize) -> Result<Arc<Vec<u8>>> {
-        {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("EWF chunk cache is poisoned"))?;
+        let poisoned = || anyhow::anyhow!("EWF chunk cache is poisoned");
+        let mut cache = self.cache.lock().map_err(|_| poisoned())?;
+        loop {
             if let Some(data) = cache.data.get(&index) {
                 return Ok(Arc::clone(data));
             }
+            // D-241: one reader loads a chunk; the others wait for its
+            // result, so racing readers neither decode it twice nor each
+            // allocate a chunk outside the cache's byte cap.
+            if cache.loading.insert(index) {
+                break;
+            }
+            cache = self.loaded.wait(cache).map_err(|_| poisoned())?;
         }
+        drop(cache);
+        let _loading = LoadingChunk { image: self, index };
 
         let reference = self
             .chunks
@@ -394,10 +411,7 @@ impl E01Image {
         let bytes = self.load_chunk(reference)?;
         let data = Arc::new(bytes);
 
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("EWF chunk cache is poisoned"))?;
+        let mut cache = self.cache.lock().map_err(|_| poisoned())?;
         cache.insert(index, Arc::clone(&data));
         Ok(data)
     }
@@ -574,7 +588,14 @@ impl E01Image {
         key: &str,
         detail: String,
     ) -> Result<Vec<u8>> {
-        record_unreadable_detail(&self.unreadable, offset, len, key, Some(&detail));
+        // D-241: a chunk zero-filled, evicted and loaded again is one range.
+        let first = self
+            .cache
+            .lock()
+            .map_or(true, |mut cache| cache.reported.insert(offset));
+        if first {
+            record_unreadable_detail(&self.unreadable, offset, len, key, Some(&detail));
+        }
         match self.on_read_error {
             OnReadError::Abort => bail!(detail),
             OnReadError::ZeroFill | OnReadError::Skip => {
@@ -585,6 +606,22 @@ impl E01Image {
                 Ok(out)
             }
         }
+    }
+}
+
+/// D-241: ends a chunk load, loaded or failed, and wakes the readers that
+/// wait for it; a failed or panicking load leaves the chunk to the next one.
+struct LoadingChunk<'a> {
+    image: &'a E01Image,
+    index: usize,
+}
+
+impl Drop for LoadingChunk<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.image.cache.lock() {
+            cache.loading.remove(&self.index);
+        }
+        self.image.loaded.notify_all();
     }
 }
 
@@ -783,9 +820,22 @@ struct Geometry {
 impl Geometry {
     /// Merge one `volume`/`data`/`disk` section whose payload starts at
     /// `data_offset`; `size` is the descriptor's section size.
-    fn absorb(&mut self, file: &RawFile, data_offset: u64, size: u64) -> Result<()> {
+    fn absorb(
+        &mut self,
+        file: &RawFile,
+        data_offset: u64,
+        size: u64,
+        seen: &mut Checksums,
+    ) -> Result<()> {
         let want = (size.min(1052) as usize).max(24);
         let data = read_vec_at(file, data_offset, want)?;
+        // D-240: the 1052-byte EnCase payload ends in the Adler-32 of its
+        // first 1048 bytes. The section size counts the 76-byte descriptor.
+        if size >= 76 + 1052 && data.len() >= 1052 {
+            check_adler(&data, 1048, seen, || {
+                format!("EWF volume payload at byte {data_offset}")
+            })?;
+        }
         let sectors_per_chunk = le_u32(&data, 8, "EWF sectors per chunk")?;
         let bytes_per_sector = le_u32(&data, 12, "EWF bytes per sector")?;
         if bytes_per_sector != 0
@@ -835,15 +885,55 @@ impl Geometry {
     }
 }
 
+/// D-239: which checksums of one segment were stored and which were left
+/// empty. A writer that leaves the fields empty leaves all of them empty; a
+/// zero next to stored values is a cleared checksum, not a writer's habit.
+#[derive(Default)]
+struct Checksums {
+    /// The first field found empty.
+    empty: Option<String>,
+    /// The first field found with a value.
+    stored: Option<String>,
+}
+
+impl Checksums {
+    fn note(&mut self, stored: u32, what: impl Fn() -> String) {
+        let slot = if stored == 0 {
+            &mut self.empty
+        } else {
+            &mut self.stored
+        };
+        if slot.is_none() {
+            *slot = Some(what());
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if let (Some(empty), Some(stored)) = (self.empty, self.stored) {
+            bail!(
+                "{empty}: the Adler-32 is empty although {stored} stores one; a segment either stores its checksums or leaves all of them empty"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// D-182 (M9): the Adler-32 that `bytes[at..at + 4]` stores for
 /// `bytes[..at]`.  A stored zero is no checksum (Adler-32 is never zero), so
-/// writers that leave the field empty still open; a mismatch is refused,
-/// because a damaged descriptor or table header points every later read at
-/// the wrong bytes.
-fn check_adler(bytes: &[u8], at: usize, what: impl Fn() -> String) -> Result<()> {
+/// writers that leave the field empty still open, as long as the whole
+/// segment leaves its fields empty (D-239); a mismatch is refused, because a
+/// damaged descriptor or table header points every later read at the wrong
+/// bytes.
+fn check_adler(
+    bytes: &[u8],
+    at: usize,
+    seen: &mut Checksums,
+    what: impl Fn() -> String,
+) -> Result<()> {
     let stored = le_u32(bytes, at, "EWF checksum")?;
     let covered = bytes.get(..at).context("EWF checksum range")?;
     let actual = adler32(covered);
+    seen.note(stored, &what);
     if stored != 0 && stored != actual {
         bail!(
             "{}: Adler-32 is {actual:#010x}, the stored value is {stored:#010x}",
@@ -860,23 +950,56 @@ fn check_entries_adler(
     file: &RawFile,
     entries: &[u8],
     entries_offset: u64,
-    data_offset: u64,
-    section_size: u64,
+    section_end: u64,
+    seen: &mut Checksums,
 ) -> Result<()> {
     let footer = entries_offset.saturating_add(entries.len() as u64);
-    let section_end = data_offset.saturating_sub(76).saturating_add(section_size);
     if footer.saturating_add(4) > section_end || footer.saturating_add(4) > file.len() {
         return Ok(());
     }
     let stored = read_vec_at(file, footer, 4)?;
     let stored = le_u32(&stored, 0, "EWF table entries checksum")?;
     let actual = adler32(entries);
+    seen.note(stored, || {
+        format!("EWF table entries at byte {entries_offset}")
+    });
     if stored != 0 && stored != actual {
         bail!(
             "EWF table entries at byte {entries_offset}: Adler-32 is {actual:#010x}, the stored value is {stored:#010x}"
         );
     }
     Ok(())
+}
+
+/// D-240: the `error2` section's header and run array carry their own
+/// Adler-32 checksums, like the table's.
+fn check_error2(
+    file: &RawFile,
+    data_offset: u64,
+    section_end: u64,
+    seen: &mut Checksums,
+) -> Result<()> {
+    if data_offset.saturating_add(520) > section_end.min(file.len()) {
+        return Ok(());
+    }
+    let header = read_vec_at(file, data_offset, 520)?;
+    check_adler(&header, 516, seen, || {
+        format!("EWF error2 header at byte {data_offset}")
+    })?;
+    let count = u64::from(le_u32(&header, 0, "EWF error2 entry count")?);
+    let runs = data_offset + 520;
+    let Some(len) = count.checked_mul(8) else {
+        bail!("EWF error2 section at byte {data_offset} declares too many entries");
+    };
+    if runs.saturating_add(len).saturating_add(4) > section_end.min(file.len()) {
+        if count == 0 {
+            return Ok(());
+        }
+        bail!("EWF error2 section at byte {data_offset} is shorter than its entries");
+    }
+    let len = usize::try_from(len).context("EWF error2 size exceeds address space")?;
+    let array = read_vec_at(file, runs, len)?;
+    check_entries_adler(file, &array, runs, section_end, seen)
 }
 
 fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> Result<SegmentInfo> {
@@ -886,6 +1009,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
     let mut geometry = Geometry::default();
     let mut boundaries = Vec::new();
     let mut end = SegmentEnd::Unknown;
+    let mut seen = Checksums::default();
 
     while let Some(descriptor_end) = pos.checked_add(76) {
         if descriptor_end > file_len {
@@ -899,7 +1023,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
         }
         boundaries.push(pos);
         let descriptor = read_vec_at(file, pos, 76)?;
-        check_adler(&descriptor, 72, || {
+        check_adler(&descriptor, 72, &mut seen, || {
             format!("EWF section descriptor at byte {pos}")
         })?;
         let name = descriptor
@@ -909,14 +1033,18 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
         let next = le_u64(&descriptor, 16, "EWF section link")?;
         let size = le_u64(&descriptor, 24, "EWF section size")?;
         let data_offset = descriptor_end;
+        let section_end = pos.saturating_add(size);
 
         if matches!(kind.as_str(), "volume" | "data" | "disk") {
-            geometry.absorb(file, data_offset, size)?;
+            geometry.absorb(file, data_offset, size, &mut seen)?;
+        }
+        if kind == "error2" {
+            check_error2(file, data_offset, section_end, &mut seen)?;
         }
 
         if kind == "table" {
             let header = read_vec_at(file, data_offset, 24)?;
-            check_adler(&header, 20, || {
+            check_adler(&header, 20, &mut seen, || {
                 format!("EWF table header at byte {data_offset}")
             })?;
             let count = le_u32(&header, 0, "EWF table entry count")? as usize;
@@ -938,7 +1066,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
                     .try_reserve_exact(count)
                     .map_err(|_| anyhow!("cannot reserve E01 chunk table"))?;
                 let entries = read_vec_at(file, entries_offset, entries_len)?;
-                check_entries_adler(file, &entries, entries_offset, data_offset, size)?;
+                check_entries_adler(file, &entries, entries_offset, section_end, &mut seen)?;
                 for i in 0..count {
                     if i % 4096 == 0 && open_stopped(limits) {
                         return Err(OpenStopped.into());
@@ -983,6 +1111,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
     if chunks.is_empty() {
         bail!("EWF segment contains no data table");
     }
+    seen.finish()?;
     assign_stored_lengths(&mut chunks, &mut boundaries, file_len);
     Ok(SegmentInfo {
         chunks,

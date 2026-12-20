@@ -263,7 +263,8 @@ allocator.
 
 ### Development and test prerequisites
 
-- Python 3 for `bench/` and `scripts/`.
+- Python 3.11 or newer for `bench/` and `scripts/` (the performance gates read
+  their thresholds with `tomllib`).
 - `ntfs-3g` on Linux for NTFS fixtures.
 - Pillow is optional; the Part O performance check and some benchmark helpers
   use it when installed.

@@ -217,7 +217,8 @@
         "max_fragments": { "type": "integer", "minimum": 3, "maximum": 8, "description": "Most fragments of one PNG chain (omitted unless above 2)" },
         "image_reassembly": { "type": "boolean", "description": "Experimental JPEG/PNG reassembly by boundary continuity was enabled (omitted otherwise)" },
         "free_stream": { "type": "boolean", "description": "Free-space stream pass was enabled (omitted otherwise)" },
-        "metadata": { "type": "boolean", "description": "Deleted-metadata pass was enabled (omitted otherwise)" }
+        "metadata": { "type": "boolean", "description": "Deleted-metadata pass was enabled (omitted otherwise)" },
+        "metadata_history": { "type": "array", "items": { "enum": ["logfile", "usn", "vss"] }, "description": "NTFS history sources the deleted-metadata pass also read (omitted unless that pass read any)" }
       }
     },
     "volume": {

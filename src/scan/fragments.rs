@@ -324,6 +324,12 @@ pub(super) struct FragmentScanState {
     pub(super) work_units: usize,
     candidate_limit: bool,
     time_limit: bool,
+    /// D-261: image reassembly stopped at its wall-clock deadline, so what it
+    /// joined depends on the machine's speed.
+    pub(super) image_time_limit: bool,
+    /// D-267: joins that failed with a non-fatal error (a read error, a
+    /// budget wait that stopped) and were skipped.
+    join_errors: u64,
     pub(super) work_limits: Vec<WorkLimit>,
     validated_heads: HashMap<(FileType, String), bool>,
 }
@@ -355,6 +361,8 @@ impl FragmentScanState {
             work_units: 0,
             candidate_limit: false,
             time_limit: false,
+            image_time_limit: false,
+            join_errors: 0,
             work_limits: Vec::new(),
             validated_heads: HashMap::new(),
         }
@@ -744,6 +752,7 @@ fn run_join_attempt(
             if super::budget::is_fatal(&e) {
                 return Err(e);
             }
+            state.join_errors = state.join_errors.saturating_add(1);
             return Ok(());
         }
         Err(payload) => {
@@ -1050,6 +1059,16 @@ fn append_fragment_warnings(state: &FragmentScanState, warnings: &mut Vec<Warnin
             "fragment recovery stopped after reaching the --fragment-time-limit time limit",
         ));
     }
+    if state.join_errors > 0 {
+        warnings.push(Warning::new(
+            "FRAGMENT_JOIN_FAILED",
+            format!(
+                "{} fragment join(s) failed with an error and were skipped; \
+                 --verbose names each one",
+                state.join_errors
+            ),
+        ));
+    }
 }
 
 fn finalize_fragment_files(
@@ -1070,7 +1089,7 @@ fn finalize_fragment_files(
     kept.sort_by_key(|f| (f.candidate.offset, f.candidate.kind as u8));
     FragmentResult {
         files: kept,
-        nondeterministic_stop: state.time_limit,
+        nondeterministic_stop: state.time_limit || state.image_time_limit,
     }
 }
 

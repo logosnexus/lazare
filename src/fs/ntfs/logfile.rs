@@ -527,6 +527,11 @@ fn replace_mapping(
     old_len: usize,
 ) -> Option<()> {
     let used = le32(buf, 0x18)? as usize;
+    // D-248: an earlier redo can rewrite the used size; `copy_within` below
+    // needs it inside the buffer.
+    if used > buf.len() {
+        return None;
+    }
     let attr_len = le32(buf, record_offset.checked_add(4)?)? as usize;
     if buf.get(record_offset.checked_add(8)?).copied()? == 0 {
         return None;

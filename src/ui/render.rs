@@ -14,6 +14,7 @@ use anstream::{AutoStream, StripStream};
 use anstyle::{AnsiColor, Style};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -48,13 +49,38 @@ enum Flow {
     Stop,
 }
 
+/// D-253: the most log text held before release.
+const MAX_HELD_LOG: usize = 1 << 20;
+
+/// Where the log file stands when the renderer starts.
+pub(super) enum LogTarget {
+    None,
+    /// Written from the start.
+    Open(File),
+    /// Held until released; `file` is the existing file opened at start.
+    Held {
+        file: Option<File>,
+        path: PathBuf,
+    },
+}
+
+enum LogState {
+    None,
+    Open(StripStream<File>),
+    Held {
+        file: Option<File>,
+        path: PathBuf,
+        text: String,
+    },
+}
+
 pub(super) struct Renderer {
     settings: Settings,
     shared: Arc<Shared>,
     err: AutoStream<io::Stderr>,
     err_dead: bool,
     out_dead: bool,
-    log: Option<StripStream<File>>,
+    log: LogState,
     buf: String,
     log_buf: String,
     phase: Option<ActivePhase>,
@@ -77,7 +103,7 @@ fn status_style() -> Style {
 }
 
 impl Renderer {
-    pub(super) fn new(settings: Settings, shared: Arc<Shared>, log: Option<File>) -> Self {
+    pub(super) fn new(settings: Settings, shared: Arc<Shared>, log: LogTarget) -> Self {
         let err = if settings.color {
             AutoStream::always(io::stderr())
         } else {
@@ -89,7 +115,15 @@ impl Renderer {
             err,
             err_dead: false,
             out_dead: false,
-            log: log.map(StripStream::new),
+            log: match log {
+                LogTarget::None => LogState::None,
+                LogTarget::Open(file) => LogState::Open(StripStream::new(file)),
+                LogTarget::Held { file, path } => LogState::Held {
+                    file,
+                    path,
+                    text: String::new(),
+                },
+            },
             buf: String::new(),
             log_buf: String::new(),
             phase: None,
@@ -105,7 +139,7 @@ impl Renderer {
 
     /// A marker so several runs appended to one log file stay readable.
     fn log_header(&mut self) {
-        if self.log.is_some() {
+        if !matches!(self.log, LogState::None) {
             let now = crate::util::unix_timestamp();
             self.log_buf.push_str(&format!(
                 "# Lazare v{} log started {}\n",
@@ -156,6 +190,7 @@ impl Renderer {
             Event::Data(text) => self.data(&text),
             Event::PhaseStart(phase) => self.start_phase(phase),
             Event::PhaseEnd(id) => self.end_phase(id),
+            Event::LogRelease(created) => self.release_log(created),
             Event::Shutdown(ack) => {
                 self.finish();
                 let _ = ack.send(());
@@ -417,15 +452,42 @@ impl Renderer {
             self.buf.clear();
         }
         if !self.log_buf.is_empty() {
-            if let Some(log) = self.log.as_mut() {
-                let result = log
-                    .write_all(self.log_buf.as_bytes())
-                    .and_then(|()| log.flush());
-                if result.is_err() {
-                    self.log = None;
+            match &mut self.log {
+                LogState::Open(log) => {
+                    let result = log
+                        .write_all(self.log_buf.as_bytes())
+                        .and_then(|()| log.flush());
+                    if result.is_err() {
+                        self.log = LogState::None;
+                    }
                 }
+                LogState::Held { text, .. } => {
+                    // D-253: kept for release; a run that never releases
+                    // has little to say, so the hold is bounded.
+                    let room = MAX_HELD_LOG.saturating_sub(text.len());
+                    let take = self.log_buf.len().min(room);
+                    let cut = (0..=take)
+                        .rev()
+                        .find(|&i| self.log_buf.is_char_boundary(i))
+                        .unwrap_or(0);
+                    text.push_str(self.log_buf.get(..cut).unwrap_or_default());
+                }
+                LogState::None => {}
             }
             self.log_buf.clear();
+        }
+    }
+
+    /// D-253: start writing the held log, beginning with what was held.
+    fn release_log(&mut self, created: Option<File>) {
+        let LogState::Held { file, text, .. } = std::mem::replace(&mut self.log, LogState::None)
+        else {
+            return;
+        };
+        if let Some(file) = created.or(file) {
+            self.log = LogState::Open(StripStream::new(file));
+            self.log_buf.insert_str(0, &text);
+            self.flush();
         }
     }
 
@@ -433,6 +495,23 @@ impl Renderer {
         self.phase = None;
         self.clear_status();
         self.flush();
+        // D-253: a log never released belongs to a run that stopped before
+        // its image was checked. A file that did not exist cannot back the
+        // image, so it is created and written; an existing one is left as it
+        // was, since it may be one of the image's files.
+        if let LogState::Held {
+            file: None, path, ..
+        } = &self.log
+        {
+            let created = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok();
+            if created.is_some() {
+                self.release_log(created);
+            }
+        }
     }
 }
 

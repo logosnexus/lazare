@@ -3,7 +3,8 @@
 ## Development environment
 
 - Rust **1.88+** (MSRV, see `Cargo.toml` `rust-version`); edition 2021.
-- Python 3 for the `bench/` and `scripts/` scripts.
+- Python 3.11 or newer for the `bench/` and `scripts/` scripts (the
+  performance gates read their thresholds with `tomllib`).
 - (Optional) `foremost`, `scalpel`, `photorec` for competitor benchmarks.
 
 ```bash
@@ -66,7 +67,7 @@ Release and distributed builds never enable it (D-143).
 ## Testing
 
 <!-- BEGIN GENERATED TEST COUNT -->
-The current suite has 911 tests (428 unit + 9 `archives_media` + 2 `backup_boot` + 20 `cli_contract` + 4 `e01_exact_reads` + 6 `e01_hostile` + 14 `e01_segments` + 15 `evidence_formats` + 16 `exfat` + 15 `fat_legacy` + 20 `fragment_kinds` + 11 `fragment_recovery` + 8 `free_stream` + 13 `fs_detect` + 8 `html_report` + 6 `image_reassembly` + 16 `imaging` + 6 `imaging_e01` + 2 `jpeg_frame_budget` + 1 `jpeg_unsupported_validation` + 1 `limit_defaults` + 5 `memory_budget` + 61 `metadata` + 10 `metadata_history` + 6 `no_internal_codes` + 9 `office_sqlite` + 4 `panic_containment` + 2 `pdf_interleaved_footers` + 13 `pdf_structure_validation` + 3 `pdf_window_independence` + 8 `png_chain` + 3 `png_crc_validity` + 4 `png_decode_budget` + 2 `png_validator_budget` + 7 `properties` + 2 `read_amplification` + 1 `read_amplification_small` + 3 `region_coverage` + 5 `regress_container_limits` + 9 `regress_e01_safety` + 6 `regress_pdf_linear` + 13 `regress_repair_images` + 1 `regress_report_regions` + 5 `regress_tail_padding` + 1 `regress_task_plan` + 7 `regress_verdict_window` + 8 `regress_vmdk_safety` + 1 `repair_budget` + 7 `repair_validation` + 7 `scan_integration` + 10 `session` + 1 `sigint_escape` + 2 `time_budget_cli` + 36 `ui_output` + 1 `validity_model` + 3 `volume_parse_errors` + 7 `work_budgets` + 17 `write_durability`).
+The current suite has 926 tests (433 unit + 10 `archives_media` + 2 `backup_boot` + 20 `cli_contract` + 4 `e01_exact_reads` + 6 `e01_hostile` + 14 `e01_segments` + 18 `evidence_formats` + 16 `exfat` + 15 `fat_legacy` + 20 `fragment_kinds` + 11 `fragment_recovery` + 9 `free_stream` + 13 `fs_detect` + 8 `html_report` + 6 `image_reassembly` + 16 `imaging` + 6 `imaging_e01` + 2 `jpeg_frame_budget` + 1 `jpeg_unsupported_validation` + 1 `limit_defaults` + 5 `memory_budget` + 61 `metadata` + 10 `metadata_history` + 6 `no_internal_codes` + 9 `office_sqlite` + 4 `panic_containment` + 2 `pdf_interleaved_footers` + 16 `pdf_structure_validation` + 3 `pdf_window_independence` + 8 `png_chain` + 3 `png_crc_validity` + 4 `png_decode_budget` + 2 `png_validator_budget` + 7 `properties` + 2 `read_amplification` + 1 `read_amplification_small` + 3 `region_coverage` + 5 `regress_container_limits` + 11 `regress_e01_safety` + 6 `regress_pdf_linear` + 13 `regress_repair_images` + 1 `regress_report_regions` + 5 `regress_tail_padding` + 1 `regress_task_plan` + 7 `regress_verdict_window` + 8 `regress_vmdk_safety` + 1 `repair_budget` + 7 `repair_validation` + 7 `scan_integration` + 10 `session` + 1 `sigint_escape` + 2 `time_budget_cli` + 36 `ui_output` + 1 `validity_model` + 3 `volume_parse_errors` + 7 `work_budgets` + 17 `write_durability`).
 <!-- END GENERATED TEST COUNT -->
 
 - Unit (`#[cfg(test)]` inside modules), integration (`tests/*.rs`), CLI

@@ -5068,3 +5068,46 @@ verify/completions/man, more benchmark sets), the NTFS history 2-3x peak
 (documented), items 14, 45, 46 and 54, Low 13's decoder estimate read, Low
 24 on file systems without hard links, VSS below() folding.
 ```
+
+### Review of 2026-12-19 (second): fixes — D-229 to D-268 (2026-12-19, branch `fix/review-2026-12-19b`)
+
+```text
+Source: the second review.md of 64807f4 (new findings, the independent
+re-verification, the second independent pass, remaining issues and the
+fix-first list). Every item in scope was confirmed or partly confirmed.
+PDF: D-229 lexer for keywords and keys, D-230 PNG predictors, D-231
+one-element filter arrays. RAR4: D-232 comment and auxiliary header CRCs.
+Config: D-233 safety switch set to false. Docs and tooling: D-234 doc drift,
+D-235 test-hooks gating, D-236 perf gates fail closed. D-237 free-stream
+scratch 0700, D-238 fuzz targets with limits. E01: D-239 mixed checksums,
+D-240 volume/disk/error2 Adler-32, D-241 one decode per chunk. Images: D-242
+detection follows --on-read-error, D-243 no distinct-table cap, D-244
+ZERO-only VMDK, D-245 duplicate split segment. D-246 stacked device guard.
+File systems: D-247 FAT32 walk budget, D-248 $LogFile mapping, D-249 and
+D-250 VSS bounds and overlay bitmap, D-251 resident piece keys, D-252
+attribute-list charge. CLI: D-253 --log-file held until the image's files
+are known, D-254 post-pass time budget, D-255 impossible post-pass refused.
+Reassembly: D-256 SQLite schema record, D-257 schema metadata_history, D-258
+PNG join inside the searched region, D-259 SQLite cache bytes, D-260 ZIP
+directories charged, D-261 image time-out nondeterministic, D-262 JPEG
+repair memory, D-263 skipped recovery exits 3, D-264 TooLarge documented as
+fatal, D-265 SIGINT notice thread, D-266 TmpGuard from creation, D-267
+failed joins reported. D-268 refreshed the ignored PDF digest (only mutations
+6262 and 9042 differ: their trailer /Root is inside a string).
+Tests: d229_* (pdf_structure_validation), d230_d231_*, d232_*
+(archives_media), d233_* (config), d239_*, d240_* (regress_e01_safety),
+d244_*, d245_*, d253_* (evidence_formats), d246_* (device_guard), d255_*
+(free_stream), d256_*, d259_* (sqlite), d260_* (reassemble), the
+metadata_history schema check (D-257) and the cli_contract fragment exit
+code (D-263).
+No dedicated test: D-234 to D-238, D-241 to D-243, D-247 to D-252, D-254,
+D-258, D-261, D-262, D-264 to D-267.
+Not changed: memory held outside --max-memory (decoder snapshots, FAT
+tables, discovery scratch, repair replacements, VMDK caches, imaging
+buffers), stop handling in session save and load and in
+MemoryBudget::reserve, bounded UI sends, the work meter, the decoder_bytes
+clamp and head re-read, the ZIP splice window, PNG IDAT laxity, the VMDK
+open race, other device spellings in the guard, install.sh, scaling and
+architecture items, METADATA_UNSUPPORTED (decided earlier) and
+METADATA_VERIFIED_ONLY (kept informational, D-263), and the feature gaps.
+```

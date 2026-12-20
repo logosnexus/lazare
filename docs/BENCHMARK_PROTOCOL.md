@@ -34,7 +34,7 @@
 | H1 | Validator reduces the main FPs (junk+spliced) with negligible recall loss on intact files | Per-file McNemar + bootstrap |
 | H2 | On mixed images, unallocated increases precision vs. raw; on all-deleted images, the two modes are equivalent | Paired comparison by file |
 | H3 | Time increases nearly linearly with image size at the same data density; throughput does not drop >20% from 64 MiB → 8 GiB | Regression + CI |
-| H4 | Fragmentation/overwrite monotonically decreases recall; `--salvage` increases byte_recall but does not increase junk-FP beyond CI | Dose–response curve |
+| H4 | Fragmentation/overwrite monotonically decreases recall | Dose–response curve |
 | H5 | Metadata recovery increases recall for fragmented files and provides exact names/timestamps; junk-FPs do not increase | Compared with truth per record |
 
 ## 3. Metrics

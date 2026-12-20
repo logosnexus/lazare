@@ -587,9 +587,9 @@ def main() -> int:
             failures,
             notes,
         )
-        if cand2.get("rss_peak_mib", 0) > th["raw"]["max_vmhwm_mib_t2"]:
+        if cand2.get("rss_peak_mib", 0) > th["e01"]["max_vmhwm_mib_t2"]:
             failures.append(
-                f"O-E01-T2: VmHWM {cand2.get('rss_peak_mib')} MiB > {th['raw']['max_vmhwm_mib_t2']} MiB"
+                f"O-E01-T2: VmHWM {cand2.get('rss_peak_mib')} MiB > {th['e01']['max_vmhwm_mib_t2']} MiB"
             )
 
         # Advisory / strict wall ratios against the interleaved baseline.

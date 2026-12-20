@@ -190,6 +190,26 @@ fn d153_all_sources_recover_each_reused_record_once() {
         report["options"]["metadata_history"],
         serde_json::json!(["logfile", "usn", "vss"])
     );
+    // D-257: every option key, the history sources included, is in the
+    // published schema.
+    let schema: Value = serde_json::from_slice(
+        &fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/report.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let props = schema
+        .pointer("/$defs/options/properties")
+        .and_then(Value::as_object)
+        .unwrap();
+    for key in report["options"].as_object().unwrap().keys() {
+        assert!(
+            props.contains_key(key),
+            "options.{key} is not in the schema"
+        );
+    }
+    let allowed = &props["metadata_history"]["items"]["enum"];
+    for source in report["options"]["metadata_history"].as_array().unwrap() {
+        assert!(allowed.as_array().unwrap().contains(source), "{source}");
+    }
     let warning = history_warning(&report);
     assert!(
         warning.contains("3 entr(y/ies) added; shadow copies: 1 store(s), 0 entr"),

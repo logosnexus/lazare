@@ -140,8 +140,12 @@ fn on_sigint() {
         return;
     };
     if !escape_requested(signals) {
-        // Direct write: it must not wait for the renderer thread.
-        crate::ui::urgent(crate::ui::Level::Warn, notice);
+        // Direct write: it must not wait for the renderer thread. D-265: nor
+        // may a stalled stderr hold this handler, or the third Ctrl-C would
+        // never be seen; the notice goes out from a helper thread.
+        let _notice = std::thread::Builder::new()
+            .name("lazare-sigint-notice".into())
+            .spawn(move || crate::ui::urgent(crate::ui::Level::Warn, notice));
         return;
     }
     // D-202: the escape must not hang on a stalled stderr (a paused pager, a

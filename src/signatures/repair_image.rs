@@ -321,8 +321,10 @@ impl<'a> BitReader<'a> {
         Self { bytes, bit: 0 }
     }
 
+    /// D-262: `bytes` holds the bits packed, most significant first.
     fn read_bit(&mut self) -> Option<u8> {
-        let bit = *self.bytes.get(self.bit)?;
+        let byte = *self.bytes.get(self.bit / 8)?;
+        let bit = (byte >> (7 - (self.bit % 8) as u32)) & 1;
         self.bit = self.bit.checked_add(1)?;
         Some(bit)
     }
@@ -338,7 +340,6 @@ impl<'a> BitReader<'a> {
 }
 
 type HuffmanTable = HashMap<(u8, u16), u8>;
-type JpegEntropyBits = (Vec<u8>, Vec<usize>, Vec<usize>);
 
 fn decode_symbol(bits: &mut BitReader<'_>, table: &HuffmanTable) -> Option<u8> {
     let mut code = 0u16;
@@ -664,49 +665,39 @@ fn parse_jpeg_frame(markers: &JpegMarkerScan) -> Result<JpegFrameLayout, String>
     })
 }
 
-fn unstuff_jpeg_entropy(data: &[u8], pos: usize) -> Result<JpegEntropyBits, String> {
-    // Un-stuff the entropy stream while retaining, for every emitted bit, the
-    // offset of the original byte that owns it.  The reference algorithm uses
-    // that map to trim at an MCU boundary even when `FF 00` stuffing is present.
+/// The next entropy byte at `at`: the byte and where the one after it starts
+/// (`FF 00` is one stuffed `FF`), or `None` at a marker or the end.
+fn next_entropy_byte(data: &[u8], at: usize) -> Option<(u8, usize)> {
+    let byte = *data.get(at)?;
+    if byte == 0xFF {
+        (data.get(at.checked_add(1)?) == Some(&0)).then_some((byte, at.checked_add(2)?))
+    } else {
+        Some((byte, at.checked_add(1)?))
+    }
+}
+
+/// D-262: un-stuff the entropy stream into packed bytes, one byte per input
+/// byte at most, charged against `max_bytes`. The byte that owns bit `i` is
+/// byte `i / 8`, so no per-bit map is kept; [`trim_jpeg_entropy`] walks the
+/// input again to find where that byte ended.
+fn unstuff_jpeg_entropy(data: &[u8], pos: usize, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let room = data.len().saturating_sub(pos);
+    if room as u64 > max_bytes {
+        return Err("JPEG entropy data exceeds the validator memory limit".into());
+    }
     let mut entropy = Vec::new();
-    let mut owners = Vec::new();
-    let mut raw_ends = Vec::new();
     entropy
-        .try_reserve_exact(data.len().saturating_sub(pos))
+        .try_reserve_exact(room)
         .map_err(|_| "cannot reserve JPEG repair memory".to_string())?;
     let mut at = pos;
-    while at < data.len() {
-        let byte = *data
-            .get(at)
-            .ok_or_else(|| "invalid repair structure".to_string())?;
-        if byte == 0xFF {
-            if data.get(
-                at.checked_add(1)
-                    .ok_or_else(|| "invalid repair structure".to_string())?,
-            ) == Some(&0)
-            {
-                at = at
-                    .checked_add(2)
-                    .ok_or_else(|| "invalid repair structure".to_string())?;
-            } else {
-                break;
-            }
-        } else {
-            at = at
-                .checked_add(1)
-                .ok_or_else(|| "invalid repair structure".to_string())?;
-        }
-        let owner = raw_ends.len();
-        for shift in (0..8u32).rev() {
-            owners.push(owner);
-            entropy.push((byte >> shift) & 1);
-        }
-        raw_ends.push(at);
+    while let Some((byte, next)) = next_entropy_byte(data, at) {
+        entropy.push(byte);
+        at = next;
     }
     if entropy.is_empty() {
         return Err("no JPEG entropy data in the carved prefix".into());
     }
-    Ok((entropy, owners, raw_ends))
+    Ok(entropy)
 }
 
 fn decode_jpeg_mcu_rows(
@@ -785,29 +776,23 @@ fn decode_jpeg_mcu_rows(
     Ok((rows, end_bit))
 }
 
-fn trim_jpeg_entropy(
-    data: &[u8],
-    pos: usize,
-    owners: &[usize],
-    raw_ends: &[usize],
-    end_bit: usize,
-) -> Result<Vec<u8>, String> {
-    let owner = *owners
-        .get(
-            end_bit
-                .checked_sub(1)
-                .ok_or_else(|| "invalid repair structure".to_string())?,
-        )
-        .ok_or_else(|| "JPEG decoded bit map is short".to_string())?;
+fn trim_jpeg_entropy(data: &[u8], pos: usize, end_bit: usize) -> Result<Vec<u8>, String> {
+    let owner = end_bit
+        .checked_sub(1)
+        .ok_or_else(|| "invalid repair structure".to_string())?
+        / 8;
     let block_start = owner
         .checked_mul(8)
         .ok_or_else(|| "invalid repair structure".to_string())?;
     let used = end_bit
         .checked_sub(block_start)
         .ok_or_else(|| "JPEG decoded bit map is inconsistent".to_string())?;
-    let ent_end = *raw_ends
-        .get(owner)
-        .ok_or_else(|| "JPEG byte map is short".to_string())?;
+    let mut ent_end = pos;
+    for _ in 0..=owner {
+        let (_, next) =
+            next_entropy_byte(data, ent_end).ok_or_else(|| "JPEG byte map is short".to_string())?;
+        ent_end = next;
+    }
     let mut trimmed = range(data, pos, ent_end)
         .ok_or_else(|| "JPEG entropy span is invalid".to_string())?
         .to_vec();
@@ -884,9 +869,10 @@ fn finish_jpeg_repair(spec: &JpegFinishSpec<'_>) -> Result<CroppedRepair, String
 pub(crate) fn crop_jpeg(data: &[u8], limits: ValidationLimits) -> Result<CroppedRepair, String> {
     let markers = scan_jpeg_repair_markers(data)?;
     let layout = parse_jpeg_frame(&markers)?;
-    let (entropy, owners, raw_ends) = unstuff_jpeg_entropy(data, markers.pos)?;
+    let entropy = unstuff_jpeg_entropy(data, markers.pos, limits.max_validator_memory)?;
     let (rows, end_bit) = decode_jpeg_mcu_rows(&entropy, &layout, &markers.tables)?;
-    let trimmed = trim_jpeg_entropy(data, markers.pos, &owners, &raw_ends, end_bit)?;
+    drop(entropy);
+    let trimmed = trim_jpeg_entropy(data, markers.pos, end_bit)?;
     finish_jpeg_repair(&JpegFinishSpec {
         data,
         pos: markers.pos,

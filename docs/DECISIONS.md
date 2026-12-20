@@ -6750,3 +6750,275 @@ was dumped at the H-44 commit, before and after D-127, and on this branch. Only
 mutations 7827 and 9397 differ, both stray page text followed by a copied
 footer with no object between, which D-127 correctly cuts at the first footer.
 The digest was refreshed; the code did not change.
+
+## D-229. Find PDF keywords only outside strings, comments and hex strings (2026-12-19)
+
+Review of 64807f4 (new finding, re-verification, second pass; fix-first 1 and 12): `obj`, `endobj`, `stream`, `startxref`,
+`/Root` and the other keys were found by a byte search, so a keyword inside a
+literal string `( … )`, a comment or a hex string `< … >` counted, and
+`/Root` inside a string could make a file look verified. One small lexer,
+`find_code`, skips literal strings (nesting and `\` escapes), comments and hex
+strings and tracks dictionary and array depth. Tokens need a delimiter on both
+sides; a key is matched only at the top level of its dictionary. An object's
+body ends at `endobj` searched only before its `stream` keyword, so an
+`endobj` inside stream data no longer cuts it.
+
+## D-230. Undo PNG predictors in PDF streams (2026-12-19)
+
+Review (second pass), fix-first 12: xref and object streams written with `/DecodeParms << /Predictor 12 … >>`
+were inflated but not un-predicted, so their entries were read wrong. A
+direct `/DecodeParms` dictionary is read: predictor 1 means none, 10 to 15
+the PNG filters (None, Sub, Up, Average, Paeth) with `/Colors` 1 to 4,
+`/BitsPerComponent` 1, 2, 4, 8 or 16 and `/Columns`. TIFF predictor 2, other
+values and an indirect dictionary are `Unsupported`, as before, and data that
+is not a whole number of rows fails.
+
+## D-231. Accept a one-element filter array (2026-12-19)
+
+Review (second pass), fix-first 12: `/Filter [/FlateDecode]` is the same filter as `/Filter /FlateDecode`
+but was unsupported. A one-element array is read as its name; a longer chain
+is still unsupported.
+
+## D-232. Check a RAR4 comment's CRC over the part it covers (2026-12-19)
+
+Review (new finding, re-verification), fix-first 2: a file header with the comment flag, and an old comment
+block (0x75), were accepted with any CRC. RAR 2.x computes a comment header's
+CRC over the header up to the file name (plus the salt when present), and an
+old comment block's over its first 13 bytes. Those are accepted as well as the
+full-header CRC; any other value fails, as for every other block.
+
+## D-233. Warn about a config safety switch only when it is on (2026-12-19)
+
+Review (new finding), fix-first 8: `force = false` in a `--config` file printed `CONFIG_SAFETY_OVERRIDE`.
+The warning is given only for a switch whose effective value is `true`.
+
+## D-234. Documentation matches the code (2026-12-19)
+
+Review (new finding, second pass): the technical report said output directories were
+0755 (they are 0700); UI.md left out the `scan` and `image` help groups and
+the display options of `image`; BENCHMARK_PROTOCOL.md passed `--salvage`,
+which does not exist; ARCHITECTURE.md named `--max-decode-bytes` as current;
+DEPENDENCIES.md gave stale package counts (66 runtime, 81 with dev
+dependencies, counted with cargo 1.100.1 on x86_64-unknown-linux-gnu);
+INSTALL.md and CONTRIBUTING.md asked for Python 3.8, but the scripts use
+`tomllib` (3.11).
+
+## D-235. Gate the metadata panic test on `test-hooks` (2026-12-19)
+
+Review (new finding), fix-first 3: `d189_metadata_analysis_panic_is_contained` needs the panic hook from
+the `test-hooks` feature but ran in a plain `cargo test`, where it could not
+pass. It is now compiled only with that feature.
+
+## D-236. Benchmark gate scripts fail closed (2026-12-19)
+
+Review (second pass): `perf_gate.py` caught every exception around `import tomllib` and
+then skipped its thresholds; it now catches only `ImportError` and exits 2
+when a thresholds file exists but cannot be read. `perf_gate_o.py` checked
+E01 two-thread memory against the one-thread limit; `max_vmhwm_mib_t2 = 96`
+is its own limit. `fetch_cfreds.sh` used `find | head`, which can fail
+under `pipefail`; it uses `-print -quit`.
+
+## D-237. The free-stream scratch directory is owner-only whatever the umask (2026-12-19)
+
+Review (second pass): `tempfile` asks for 0777 and lets the umask narrow it, so under
+umask 002 the directory was group-writable. It is created with 0700, like
+every directory a run makes (D-196).
+
+## D-238. Fuzz the JPEG, PNG and PDF validators with their limits (2026-12-19)
+
+Review (re-verification), fix-first 9: the fuzz targets called the unbounded entry points, which production
+never uses. They call `analyze_with_limits` and `validate_deep_detail` with a
+1 MiB validator limit, and the PDF target runs the first, last and smart
+xref strategies.
+
+## D-239. An E01 segment cannot mix stored and empty checksums (2026-12-19)
+
+Review (re-verification), fix-first 11: a zero Adler-32 was taken as "not stored" per section, so a forged
+segment could zero the checksums it wanted to skip. A segment either stores
+checksums or does not; one that mixes both is refused.
+
+## D-240. Check the E01 `volume`, `disk` and `error2` checksums (2026-12-19)
+
+Review (remaining issues), fix-first 7: `volume`/`disk` (at byte 1048 of its data) and `error2` (its 520-byte
+header and its run array) were read without their Adler-32. Both are
+checked like the other sections.
+
+## D-241. Load one E01 chunk once (2026-12-19)
+
+Review (second pass): two readers that missed the cache for the same chunk both read and
+inflated it, and both reported it unreadable. A chunk being loaded is marked;
+other readers wait for it, and an unreadable chunk is reported once.
+
+## D-242. Format detection follows `--on-read-error` (2026-12-19)
+
+Review (second pass): detection read the first bytes directly, so an unreadable sector there
+failed the open even with `skip` or `zero-fill`. Detection reads through the
+same policy, and the warning `FORMAT_DETECTION_UNREADABLE` says how many
+ranges were read as zeros and which format was chosen.
+
+## D-243. No separate cap on distinct VMDK grain tables (2026-12-19)
+
+Review (second pass): a cap on the total of distinct grain tables refused real
+sparse disks whose tables were all different, although each table is already
+bounded and read on demand. The cap is removed.
+
+## D-244. A VMDK of only ZERO extents opens (2026-12-19)
+
+Review (second pass): a descriptor with only `ZERO` extents had no backing file,
+so its identity was empty and the open failed. The descriptor itself is the
+backing file.
+
+## D-245. Pick one split segment when two share a number (2026-12-19)
+
+Review (second pass): `disk.002` and `disk.0002` were both taken as segment 2.
+The one that matches the given file's name, then its extension width, wins;
+the other is ignored.
+
+## D-246. A partition of a stacked device maps to the disk below (2026-12-19)
+
+Review (second pass): a partition of a device-mapper or MD device was
+not followed to the disks under it, so the same-device check missed them.
+When the parent has `slaves`, the partition maps to those.
+
+## D-247. Bound FAT32 directory walks by work and stop on any revisit (2026-12-19)
+
+Review (second pass), fix-first 15: a looping cluster chain was stopped only when it returned
+to its start, and reads were not counted. Each read is charged to
+`max_work_bytes` and any cluster seen before ends the chain.
+
+## D-248. Reject a `$LogFile` mapping longer than its buffer (2026-12-19)
+
+Review (second pass), fix-first 14: a mapping-pairs update whose used length exceeded the
+record buffer was applied past its end. It is rejected.
+
+## D-249. A VSS forwarder must point inside the volume (2026-12-19)
+
+Review (second pass): a forwarder target was followed without checks. It must
+be block-aligned and inside the volume.
+
+## D-250. A VSS overlay block is used only for its marked sectors (2026-12-19)
+
+Review (remaining issues), fix-first 7: an overlay block replaced the whole block. Its sector
+bitmap is checked; unmarked sectors come from the next layer.
+
+## D-251. Resident NTFS pieces are told apart by their bytes (2026-12-19)
+
+Review (second pass): two resident pieces had the same key, so the
+second was dropped as a duplicate. The key includes the resident bytes.
+
+## D-252. Charge `$ATTRIBUTE_LIST` reads to the MFT scan limit (2026-12-19)
+
+Review (second pass): the attribute list and its extension records were read
+outside `max_mft_scan_bytes`. Their sizes are charged to a budget of the same
+size, and a list past it is not followed.
+
+## D-253. Hold `--log-file` until the image's files are known (2026-12-19)
+
+Review (second pass), fix-first 15: the log file was created and written before the image was opened, so
+`--log-file disk.002` on a split image appended to a segment and only then
+was refused. `scan`, `info` and `image` hold the log: an existing file is
+opened but not written, a missing one is not created. Once every backing file
+is known and none is the log, the held lines are written. A run that stops
+before that writes a new log file but leaves an existing one unchanged.
+
+## D-254. Each post-pass gets what is left of `--time-budget` (2026-12-19)
+
+Review (second pass), fix-first 15: `--recover free-stream` and `--recover metadata` were given the budget
+that was left when the main scan started, so a run could last nearly three
+times `--time-budget`. Before each pass the budget left since opening began is
+computed again; an expired budget is 1 ns, not 0.
+
+## D-255. Refuse an impossible post-pass before scanning (2026-12-19)
+
+Review (second pass): `--recover free-stream` with more than one volume, and `--recover
+metadata` with none, failed after the main scan had written its files. Both
+are checked before the scan.
+
+## D-256. No overflow in the SQLite schema record (2026-12-19)
+
+Review (second pass), fix-first 14: a header length or column size near `usize::MAX` overflowed while the
+schema root was read, which aborts a release build. The additions are
+checked and a root page column longer than 8 bytes is a miss.
+
+## D-257. `options.metadata_history` is in the report schema (2026-12-19)
+
+Review (second pass): the field was emitted but missing from `docs/report.schema.json`, so a
+strict validator refused the report. It is an array of `logfile`, `usn` and
+`vss`.
+
+## D-258. A PNG CRC join's tail must lie in the searched region (2026-12-19)
+
+Review (second pass): the CRC oracle and the chunk-boundary join checked only the first bytes
+of the tail, so a join could run into clusters outside the free space. The
+whole tail, up to its footer, must be inside one searched extent, as for the
+other joins.
+
+## D-259. The SQLite placer's cache is bounded in bytes (2026-12-19)
+
+Review (second pass): 16,384 cached pages are 1 GiB at 64 KiB a page. The cache holds at most
+64 MiB.
+
+## D-260. ZIP central directories count against `--max-memory` (2026-12-19)
+
+Review (second pass): up to 4096 directories of up to 16 MiB each were kept outside the budget,
+and each head's entries were read for a package longer than `--max-size`.
+Each kept directory is charged (twice its bytes, for the parsed entries) and
+the search stops when the budget is full; a package longer than `--max-size`
+is skipped; each entry read is charged while it is checked.
+
+## D-261. An image reassembly time-out makes the run nondeterministic (2026-12-19)
+
+Review (second pass): `--recover images` stops at a wall-clock limit, so what it joins depends
+on the machine, but `nondeterministic_stop` stayed false. It is set when the
+stage stops at its deadline.
+
+## D-262. JPEG repair keeps one byte per input byte (2026-12-19)
+
+Review (second pass), fix-first 13: un-stuffing kept one byte and one `usize` per bit and a `usize` per
+input byte, about 80 bytes per input byte, beyond the validator limit. The
+entropy bytes are kept packed and checked against the validator limit; the
+byte that owns a bit is found from its index, and the input is walked again
+to find where that byte ends.
+
+## D-263. Skipped fragment or index recovery is incomplete (2026-12-19)
+
+Review (re-verification), fix-first 10: `FRAGMENT_RECOVERY_SKIPPED` and `INDEX_REASSEMBLY_SKIPPED`
+mean a recovery method the examiner asked for did not run, but the run exited
+0. Both are in the exit-3 set. `METADATA_VERIFIED_ONLY` stays out of it: it
+is the documented result of `--verified-only --recover metadata`, which the
+examiner chose, not something left undone.
+
+## D-264. Document that a too-large reservation is fatal (2026-12-19)
+
+Review (new finding), fix-first 8: the budget docs called a request larger than `--max-memory` a
+per-candidate skip, but `is_fatal` ends the scan on it. The docs say so.
+
+## D-265. The second Ctrl-C's notice cannot hold the signal handler (2026-12-19)
+
+Review (remaining issues), fix-first 5: the notice for the second Ctrl-C was written on the handler
+thread, so a stalled stderr kept the third Ctrl-C from being seen. It is
+written from a helper thread, as the third one's is (D-202).
+
+## D-266. Guard an output's temporary file from its creation (2026-12-19)
+
+Review (remaining issues): the guard that removes an unpublished temporary file was made
+after the bytes were streamed, so a panic while streaming left the file. It is
+made as soon as the file exists.
+
+## D-267. Count fragment joins that failed with an error (2026-12-19)
+
+Review (remaining issues), fix-first 6: a non-fatal error in one join (a read error, a stopped
+budget wait) was shown only with `--verbose`, and image reassembly counted it as
+a miss. `FRAGMENT_JOIN_FAILED` and `IMAGE_REASSEMBLY_FAILED` give the counts;
+they do not change the exit code, since a read error is already reported as
+an unreadable region.
+
+## D-268. Refresh the ignored 10,000-mutation PDF digest after D-229 (2026-12-19)
+
+The ignored differential test failed after D-229. The analysis text was dumped
+at 64807f4 and on this branch: only mutations 6262 and 9042 differ, both on the
+second (at-limit) analysis. In 6262 the trailer opens with `<` and a garbled
+byte, so `/Size` and `/Root` sit inside a hex string; in 9042 an unmatched `(`
+in the trailer opens a literal string that holds `/Root`. Neither trailer has a
+direct key, so the new "no direct /Root" verdict is right. The digest was
+refreshed; the code did not change.

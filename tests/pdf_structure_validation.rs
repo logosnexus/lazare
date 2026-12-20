@@ -266,3 +266,197 @@ fn d173_well_formed_twin_is_verified() {
     let (file, _) = scan_bytes("d173_twin.pdf", &pdf, dir.path(), &[]);
     assert_eq!(file["validity"], "verified", "{file:#}");
 }
+
+/// A classic PDF whose trailer dictionary is `trailer`.
+fn pdf_with_trailer(objects: &[(u64, &str)], trailer: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (number, body) in objects {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{number} 0 obj{body}").as_bytes());
+    }
+    let size = objects.len() + 1;
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for at in offsets {
+        out.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n{trailer}\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
+const PAGES: &str = "\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// A PDF 1.5 file whose catalog and page tree are in an object stream with
+/// `inner` bytes of other data before them, indexed by an xref stream. With
+/// `predictor`, the xref stream is written with the PNG Up predictor;
+/// `filter` is the xref stream's `/Filter` value.
+fn object_stream_pdf(inner: usize, predictor: bool, filter: &str) -> Vec<u8> {
+    let catalog = b"<< /Type /Catalog /Pages 2 0 R >>";
+    let pages = b"<< /Type /Pages /Kids [] /Count 0 >>";
+    let junk: Vec<u8> = (0..inner).map(|i| ((i * 7919 + 13) % 251) as u8).collect();
+    let header = format!("1 {} 2 {} ", junk.len(), junk.len() + catalog.len() + 1);
+    let mut payload = header.clone().into_bytes();
+    payload.extend_from_slice(&junk);
+    payload.extend_from_slice(catalog);
+    payload.push(b' ');
+    payload.extend_from_slice(pages);
+    let stream = deflate(&payload);
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let at3 = out.len();
+    out.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /N 2 /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+            header.len(),
+            stream.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&stream);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    let at4 = out.len();
+    let rows: [(u8, u32, u8); 5] = [
+        (0, 0, 255),
+        (2, 3, 0),
+        (2, 3, 1),
+        (1, at3 as u32, 0),
+        (1, at4 as u32, 0),
+    ];
+    let mut raw = Vec::new();
+    for (kind, field, index) in rows {
+        raw.push(kind);
+        raw.extend_from_slice(&field.to_be_bytes());
+        raw.push(index);
+    }
+    let (data, parms) = if predictor {
+        let mut data = Vec::new();
+        let mut previous = [0u8; 6];
+        for row in raw.chunks(6) {
+            data.push(2);
+            for (byte, above) in row.iter().zip(previous) {
+                data.push(byte.wrapping_sub(above));
+            }
+            previous.copy_from_slice(row);
+        }
+        (data, " /DecodeParms << /Columns 6 /Predictor 12 >>")
+    } else {
+        (raw, "")
+    };
+    let xref = deflate(&data);
+    out.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 1] /Root 1 0 R /Filter {filter}{parms} /Length {} >>\nstream\n",
+            xref.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&xref);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{at4}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// D-229: an object header, `endobj` or `startxref` inside a string or a
+/// comment does not end an object, and keys need no space before them.
+#[test]
+fn d229_keywords_inside_strings_and_comments_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, Vec<u8>); 6] = [
+        (
+            "header_in_string",
+            pdf_from_objects(&[
+                (
+                    1,
+                    "\n<< /Title (1 0 obj) /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                ),
+                (2, PAGES),
+            ]),
+        ),
+        (
+            "endobj_in_string",
+            pdf_from_objects(&[
+                (
+                    1,
+                    "\n<< /Title (endobj) /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                ),
+                (2, PAGES),
+            ]),
+        ),
+        (
+            "endobj_in_comment",
+            pdf_from_objects(&[
+                (1, "\n% endobj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+                (2, PAGES),
+            ]),
+        ),
+        (
+            "startxref_in_string",
+            pdf_with_trailer(
+                &[
+                    (1, "\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+                    (2, PAGES),
+                ],
+                "<< /Title (startxref) /Size 3 /Root 1 0 R >>",
+            ),
+        ),
+        (
+            "no_space_before_keys",
+            pdf_with_trailer(
+                &[
+                    (1, "<</Type/Catalog/Pages 2 0 R>>\nendobj\n"),
+                    (2, "<</Type/Pages/Kids[]/Count 0>>\nendobj\n"),
+                ],
+                "<</Size 3/Root 1 0 R>>",
+            ),
+        ),
+        (
+            "object_stream_past_64_kib",
+            object_stream_pdf(70 * 1024, false, "/FlateDecode"),
+        ),
+    ];
+    for (name, pdf) in cases {
+        let (file, _) = scan_bytes(name, &pdf, dir.path(), &[]);
+        assert_eq!(file["validity"], "verified", "{name}: {file:#}");
+    }
+}
+
+/// D-229: `/Root` written inside a string is not a catalog reference.
+#[test]
+fn d229_root_inside_a_string_is_not_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = pdf_with_trailer(
+        &[
+            (1, "\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+            (2, PAGES),
+        ],
+        "<< /Size 3 /X (/Root 1 0 R) >>",
+    );
+    let (file, _) = scan_bytes("root_in_string", &pdf, dir.path(), &[]);
+    assert_ne!(file["validity"], "verified", "{file:#}");
+}
+
+/// D-230 and D-231: a PNG-predicted xref stream, and one whose filter is a
+/// one-element array, are read.
+#[test]
+fn d230_d231_predicted_and_array_filtered_xref_streams_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, pdf) in [
+        (
+            "png_up_predictor",
+            object_stream_pdf(0, true, "/FlateDecode"),
+        ),
+        (
+            "filter_array",
+            object_stream_pdf(0, false, "[/FlateDecode]"),
+        ),
+    ] {
+        let (file, _) = scan_bytes(name, &pdf, dir.path(), &[]);
+        assert_eq!(file["validity"], "verified", "{name}: {file:#}");
+    }
+}

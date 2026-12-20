@@ -85,7 +85,7 @@ according to the degree of completeness of the evidence.
    and scan buffers. All offset/length operations use checked/saturating
    arithmetic. Decode validation reserves a best-effort temporary budget. PNG
    decode validation additionally checks the expected raw size at IHDR against
-   `--max-validator-memory` (alias `--max-validator-memory`, 256 MiB default) before inflation, then streams IDAT
+   `--max-validator-memory` (legacy name `--max-decode-bytes`, 256 MiB default) before inflation, then streams IDAT
    through a fixed 64 KiB buffer with lazy row/filter checks; it does not retain
    a full IDAT copy, decoded image or row-offset vector. JPEG/PDF decoder
    internals are not fully instrumented.

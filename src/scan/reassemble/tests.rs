@@ -85,6 +85,18 @@ fn d156_docx_in_five_shuffled_pieces_is_verified() {
     );
 }
 
+/// D-260: the central directories kept for the ZIP heads count against
+/// `--max-memory`; with no room for them the package is not placed, and the
+/// stage still ends cleanly.
+#[test]
+fn d260_zip_directories_are_charged_to_the_memory_budget() {
+    let file = fixture("d137_pydocx.docx");
+    let (image, head) = scatter(&file, 512, &[0, 14, 29, 45, 61], &[3, 0, 4, 1, 2], 3);
+    let (rows, errors) = reassemble_in_memory_with(&image, 512, &[(head, FileType::Docx)], 1024);
+    assert!(errors.is_empty());
+    assert!(row_at(&rows, head).is_none());
+}
+
 #[test]
 fn d156_docx_with_zeroed_gaps_is_verified() {
     // A zeroed gap inflates as one literal repeated: the stream has to stop

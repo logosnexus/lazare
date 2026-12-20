@@ -78,6 +78,9 @@ expected_digest = "6b40d71666f165cc20e02d37d4d84671470243c985890cf1d245be6ec6316
 # still binds the H-49 result and is not weakened.
 max_container_read_ratio = 1.35
 max_vmhwm_mib_t1 = 32
+# D-236: the two-thread E01 bound, read from [raw] until now. The value is the
+# one the gate already applied; it is not re-measured here.
+max_vmhwm_mib_t2 = 96
 
 [wall]
 # Ratios only, compared inside one interleaved session (rule 2/rule 11).

@@ -234,7 +234,11 @@ fn png_broken_joins(
                     continue;
                 };
                 let suffix = tail.get(..suffix_len).unwrap_or(&[]);
-                if png_split_crc(&spec.ctype, prefix, suffix) == stored {
+                // D-258: the whole tail, up to the footer, must lie in the
+                // region being searched, as for the other joins.
+                if png_split_crc(&spec.ctype, prefix, suffix) == stored
+                    && range_covered(ctx.extents, tail_start, footer_end)
+                {
                     push_png_join(ctx, out, seen, cut_rel, tail_start, footer_end, gap);
                 }
             }
@@ -302,7 +306,9 @@ fn png_boundary_joins(
                     .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
                     .unwrap_or([0; 4]),
             ));
-            if footer_end.saturating_sub(tail_start) < len.saturating_add(12) {
+            if footer_end.saturating_sub(tail_start) < len.saturating_add(12)
+                || !range_covered(ctx.extents, tail_start, footer_end)
+            {
                 continue;
             }
             push_png_join(ctx, out, seen, cut_rel, tail_start, footer_end, gap);

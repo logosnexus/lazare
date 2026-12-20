@@ -552,3 +552,43 @@ fn d182_damaged_table_header_is_refused() {
     let err = open_image(&path, InputFormat::E01).err().expect("refused");
     assert!(format!("{err:#}").contains("table header"), "{err:#}");
 }
+
+/// D-239: a zero Adler-32 means "no checksum" only when the segment stores
+/// none; zeroing one while the others are stored is refused.
+#[test]
+fn d239_one_zeroed_checksum_among_stored_ones_is_refused() {
+    let path = damaged_e01("d239_mixed", |bytes, table| {
+        // The table section descriptor's own Adler-32 is its last 4 bytes.
+        bytes[table + 72..table + 76].fill(0);
+    });
+    let err = open_image(&path, InputFormat::E01).err().expect("refused");
+    assert!(
+        format!("{err:#}").contains("either stores its checksums"),
+        "{err:#}"
+    );
+}
+
+/// D-240: the `volume` section's data is checked against its Adler-32.
+#[test]
+fn d240_damaged_volume_section_is_refused() {
+    let dir = tmp_dir("d240_volume");
+    let raw = dir.join("disk.raw");
+    fs::write(&raw, vec![7u8; 64 * 1024]).unwrap();
+    let e01 = dir.join("disk.E01");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .args(["image", raw.to_str().unwrap(), "-o", e01.to_str().unwrap()])
+        .args(["--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut bytes = fs::read(&e01).unwrap();
+    let volume = bytes
+        .windows(16)
+        .position(|w| w == name16(b"volume"))
+        .expect("the E01 has a volume section");
+    // A reserved byte inside the volume data, after the geometry fields.
+    bytes[volume + 76 + 100] ^= 0x55;
+    fs::write(&e01, &bytes).unwrap();
+    let err = open_image(&e01, InputFormat::E01).err().expect("refused");
+    assert!(format!("{err:#}").contains("Adler-32"), "{err:#}");
+}

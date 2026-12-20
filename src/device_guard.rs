@@ -207,7 +207,17 @@ pub(crate) mod sysfs {
         }
         let name = read_trimmed(&dir.join("dev"))?;
         if dir.join("partition").exists() {
-            let disk = read_trimmed(&dir.parent()?.join("dev"))?;
+            // D-246: a partition of a stacked device (md, loop, nbd, dm) lies
+            // on that device's own lower disks. Its exact place there is not
+            // worked out; the whole stacked device stands for it, which can
+            // only refuse more.
+            let parent = dir.parent()?;
+            let stacked = std::fs::read_dir(parent.join("slaves"))
+                .is_ok_and(|mut entries| entries.next().is_some());
+            if stacked {
+                return spans_of_dir(parent, depth + 1);
+            }
+            let disk = read_trimmed(&parent.join("dev"))?;
             let start = read_number(&dir.join("start"))?.checked_mul(SYSFS_SECTOR)?;
             let size = read_number(&dir.join("size"))?.checked_mul(SYSFS_SECTOR)?;
             return Some(vec![Span {
@@ -499,6 +509,29 @@ mod tests {
         assert!(spans_overlap(&at(253, 0), &at(8, 2)));
         assert!(!spans_overlap(&at(253, 0), &at(8, 1)));
         assert!(!spans_overlap(&at(8, 0), &at(8, 16)));
+    }
+
+    /// D-246: md0 (9:0) is stacked on sdb, and md0p1 (259:0) is one of its
+    /// partitions; the partition stands on sdb, not on a disk named md0.
+    #[cfg(unix)]
+    #[test]
+    fn d246_partition_of_a_stacked_device_maps_to_the_lower_disk() {
+        let root = fake_sysfs();
+        let block = root.path().join("devices/block");
+        let md = block.join("md0");
+        write(&md.join("dev"), "9:0\n");
+        std::fs::create_dir_all(md.join("slaves")).unwrap();
+        std::os::unix::fs::symlink(block.join("sdb"), md.join("slaves/sdb")).unwrap();
+        write(&md.join("md0p1/dev"), "259:0\n");
+        write(&md.join("md0p1/partition"), "1\n");
+        write(&md.join("md0p1/start"), "2048\n");
+        write(&md.join("md0p1/size"), "4096\n");
+        link(root.path(), "9:0", &md);
+        link(root.path(), "259:0", &md.join("md0p1"));
+        let at = |major, minor| sysfs::spans(root.path(), major, minor).unwrap();
+        assert_eq!(at(259, 0), vec![Span::whole("8:16".to_string())]);
+        assert!(spans_overlap(&at(259, 0), &at(8, 16)));
+        assert!(!spans_overlap(&at(259, 0), &at(8, 0)));
     }
 
     #[test]

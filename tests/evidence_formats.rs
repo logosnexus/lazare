@@ -627,3 +627,95 @@ fn d191_fixed_vhd_read_stops_before_the_footer() {
     assert!(buf[..512].iter().all(|b| *b == 0xAB));
     assert!(!buf.windows(8).any(|w| w == b"conectix"));
 }
+
+/// D-253: `--log-file` naming a later segment of a split image is refused
+/// before anything is written to it, for `scan`, `info` and `image`.
+#[test]
+fn d253_log_file_on_a_later_segment_is_refused_unwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = pad_to_sector(&mixed_raw_image());
+    let mid = data.len() / 2;
+    let first = dir.path().join("disk.001");
+    let second = dir.path().join("disk.002");
+    fs::write(&first, &data[..mid]).unwrap();
+    fs::write(&second, &data[mid..]).unwrap();
+    let out = dir.path().join("out");
+    let copy = dir.path().join("copy.raw");
+    let runs: [Vec<&std::ffi::OsStr>; 3] = [
+        vec![
+            "scan".as_ref(),
+            first.as_os_str(),
+            "--output".as_ref(),
+            out.as_os_str(),
+            "--mode".as_ref(),
+            "raw".as_ref(),
+            "--no-fs".as_ref(),
+        ],
+        vec!["info".as_ref(), first.as_os_str()],
+        vec![
+            "image".as_ref(),
+            first.as_os_str(),
+            "--output".as_ref(),
+            copy.as_os_str(),
+        ],
+    ];
+    for args in runs {
+        let result = Command::new(bin())
+            .args(&args)
+            .arg("--log-file")
+            .arg(&second)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("--log-file"), "{args:?}: {stderr}");
+        assert_eq!(
+            fs::read(&second).unwrap(),
+            &data[mid..],
+            "{args:?} wrote to the segment"
+        );
+    }
+    // A new log file is still written, even when the run then fails.
+    let log = dir.path().join("run.log");
+    Command::new(bin())
+        .arg("info")
+        .arg(&first)
+        .arg("--log-file")
+        .arg(&log)
+        .output()
+        .unwrap();
+    assert!(!fs::read_to_string(&log).unwrap().is_empty());
+}
+
+/// D-244: a VMDK descriptor made only of ZERO extents opens and reads zeros.
+#[test]
+fn d244_zero_only_vmdk_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero.vmdk");
+    fs::write(
+        &path,
+        "# Disk DescriptorFile\nversion=1\n# Extent description\nRW 16 ZERO\n",
+    )
+    .unwrap();
+    let opened = open_image(&path, InputFormat::Vmdk).expect("a ZERO-only VMDK opens");
+    assert_eq!(opened.len, 16 * 512);
+    assert_eq!(
+        read_all(opened.source.as_ref()).unwrap(),
+        vec![0u8; 16 * 512]
+    );
+}
+
+/// D-245: when two files claim one segment number, the one named like the
+/// given first segment wins, whatever order the directory lists them in.
+#[test]
+fn d245_duplicate_split_segment_prefers_the_matching_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = pad_to_sector(&mixed_raw_image());
+    let mid = data.len() / 2;
+    fs::write(dir.path().join("disk.001"), &data[..mid]).unwrap();
+    fs::write(dir.path().join("disk.002"), &data[mid..]).unwrap();
+    // Same number, wider extension: not the set the examiner named.
+    fs::write(dir.path().join("disk.0002"), vec![0xAA; data.len() - mid]).unwrap();
+    let opened = open_image(&dir.path().join("disk.001"), InputFormat::Split).unwrap();
+    assert_eq!(read_all(opened.source.as_ref()).unwrap(), data);
+}

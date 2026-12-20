@@ -251,7 +251,15 @@ fn read_block_list(
             }
             count += 1;
             let mapping = if flags & FLAG_FORWARDER != 0 {
-                if relative == original {
+                // D-249: a forwarder names another block of the volume; one
+                // off the block grid or past the volume end would send the
+                // read outside it.
+                if relative == original
+                    || relative % BLOCK != 0
+                    || relative
+                        .checked_add(BLOCK)
+                        .is_none_or(|end| end > volume.len())
+                {
                     continue;
                 }
                 Mapping::Forward(relative)
@@ -345,8 +353,9 @@ impl<'a> SnapshotView<'a> {
         Some((block.checked_add(within)?, BLOCK - within))
     }
 
-    /// Resolve `block + within` starting at store `layer`, ignoring overlays
-    /// below (they are folded to whole-block reads of the layer they are in).
+    /// Resolve `block + within` starting at store `layer`. D-250: a lower
+    /// overlay supplies only the sectors its bitmap marks; any other sector
+    /// is looked up further down.
     fn below(&self, mut block: u64, within: u64, mut layer: usize) -> Option<u64> {
         let mut guard = 0;
         while let Some(store) = self.stores.get(layer) {
@@ -355,7 +364,14 @@ impl<'a> SnapshotView<'a> {
                 return None;
             }
             match store.blocks.get(&block) {
-                Some(Mapping::Copy(at) | Mapping::Overlay(at, _)) => return at.checked_add(within),
+                Some(Mapping::Copy(at)) => return at.checked_add(within),
+                Some(Mapping::Overlay(at, bits)) => {
+                    let sector = within / SECTOR;
+                    if bits.checked_shr(sector as u32).unwrap_or(0) & 1 != 0 {
+                        return at.checked_add(within);
+                    }
+                    layer += 1;
+                }
                 Some(Mapping::Forward(next)) => {
                     block = *next;
                     layer += 1;

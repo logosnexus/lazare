@@ -47,9 +47,10 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 
 ## Transitive
 
-- Runtime on Linux: **59 packages** (including `lazare`), counted with
+- Runtime on Linux: **66 packages** (including `lazare`), counted with
   `cargo tree --locked -e normal -p lazare --prefix none` with duplicates
-  removed; 74 with `--target all`. They include the clap/anstyle, ctrlc/nix,
+  removed (`sed 's/ (\*)//' | sort -u`), using cargo 1.100.1 on
+  x86_64-unknown-linux-gnu; 81 with `--target all`. They include the clap/anstyle, ctrlc/nix,
   rayon/crossbeam, sha2/md-5/digest, serde, flate2/miniz_oxide and
   jpeg-decoder groups.
 - Root workspace (runtime, dev and every target): 106 packages in

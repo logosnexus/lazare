@@ -2,8 +2,9 @@
 //!
 //! A candidate starts at the RAR marker (`Rar!\x1a\x07\x00` or
 //! `Rar!\x1a\x07\x01\x00`). The analyzer walks the archive's blocks by their
-//! sizes and checks every block header against its header CRC, so the walk
-//! stops at the first damaged or foreign byte. The archive is complete when
+//! sizes and checks every block header against its header CRC (for the
+//! RAR 2.x comment layouts, the part of the header that CRC covers), so the
+//! walk stops at the first damaged or foreign byte. The archive is complete when
 //! the walk reaches the end-of-archive block.
 //!
 //! Lazare does not decompress RAR data. Decode validation therefore checks
@@ -32,6 +33,7 @@ const B4_MAIN: u8 = 0x73;
 const B4_FILE: u8 = 0x74;
 const B4_SUB: u8 = 0x7a;
 const B4_END: u8 = 0x7b;
+const B4_COMMENT: u8 = 0x75;
 const F4_LONG: u16 = 0x8000;
 const MAIN4_VOLUME: u16 = 0x0001;
 const MAIN4_SOLID: u16 = 0x0008;
@@ -41,6 +43,7 @@ const FILE4_SPLIT: u16 = 0x0003;
 const FILE4_PASSWORD: u16 = 0x0004;
 const FILE4_COMMENT: u16 = 0x0008;
 const FILE4_LARGE: u16 = 0x0100;
+const FILE4_SALT: u16 = 0x0400;
 const FILE4_DIR: u16 = 0x00e0;
 const END4_NEXT_VOLUME: u16 = 0x0001;
 
@@ -228,13 +231,30 @@ fn header4_crc_ok(header: &[u8], kind: u8, flags: u16) -> bool {
             };
             check(header.len()) || check(base)
         }
-        // A file comment (RAR 2.x) is likewise outside the CRC.
-        B4_FILE if flags & FILE4_COMMENT != 0 => true,
+        // D-232: a RAR 2.x file comment follows the parsed fields and is
+        // outside the CRC, which then covers the header up to the name (and
+        // the salt, when there is one). The covered prefix is still checked.
+        B4_FILE if flags & FILE4_COMMENT != 0 => {
+            check(header.len())
+                || file4_name_end(header, flags).is_some_and(|end| {
+                    check(end) || (flags & FILE4_SALT != 0 && check(end.saturating_add(8)))
+                })
+        }
         B4_FILE | B4_SUB | B4_END => check(header.len()),
-        // Old auxiliary blocks (comment, authenticity, recovery, sign) have
-        // CRC rules of their own; their sizes still have to chain.
-        _ => true,
+        // D-232: an old comment block's CRC may cover only its 13-byte fixed
+        // part; every other auxiliary block (authenticity, old subblock,
+        // recovery, signature) is checked over its whole header.
+        B4_COMMENT => check(header.len()) || check(13),
+        _ => check(header.len()),
     }
+}
+
+/// Where the name of a RAR 4 file header ends.
+fn file4_name_end(header: &[u8], flags: u16) -> Option<usize> {
+    let name_len = usize::from(le16(header, 26)?);
+    let name_at: usize = if flags & FILE4_LARGE != 0 { 40 } else { 32 };
+    let end = name_at.checked_add(name_len)?;
+    (end <= header.len()).then_some(end)
 }
 
 fn file4(header: &[u8], flags: u16, data_start: usize) -> Option<Entry> {

@@ -386,6 +386,9 @@ impl Warning {
                 // failed footer scan skipped the whole join pass.
                 | "IMAGE_REASSEMBLY_LIMIT"
                 | "FRAGMENT_FOOTER_SCAN_FAILED"
+                // D-263: a recovery method the user asked for did not run.
+                | "FRAGMENT_RECOVERY_SKIPPED"
+                | "INDEX_REASSEMBLY_SKIPPED"
                 | "OUTPUT_LIMIT"
                 | "OUTPUT_WRITE_FAILED"
                 | "TRUNCATED_TOO_LARGE"

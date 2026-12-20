@@ -28,6 +28,14 @@ const NEIGHBOURS: u64 = 4;
 const MAX_DEFERRED: usize = 64;
 /// Pages kept in the placer's read cache.
 const MAX_CACHED: usize = 16_384;
+/// D-259: bytes kept in that cache. 16,384 pages of 64 KiB would be 1 GiB;
+/// the page count is cut so the cache stays within this.
+const MAX_CACHED_BYTES: usize = 64 << 20;
+
+/// Pages of `page_len` bytes the read cache may hold.
+fn cache_pages(page_len: usize) -> usize {
+    MAX_CACHED.min((MAX_CACHED_BYTES / page_len.max(1)).max(1))
+}
 
 pub(super) struct SqlitePlan {
     page_size: u64,
@@ -613,7 +621,7 @@ impl Placer<'_, '_, '_> {
         }
         let page: Option<Rc<[u8]>> = self.space.read(at, self.db.page_len()).map(Rc::from);
         let mut cache = self.pages.borrow_mut();
-        if cache.len() < MAX_CACHED {
+        if cache.len() < cache_pages(self.db.page_len()) {
             cache.insert(at, page.clone());
         }
         page
@@ -1103,14 +1111,21 @@ fn schema_root(record: &[u8]) -> Option<u64> {
     let mut body = usize::try_from(hdr).ok()?;
     for col in 0..4 {
         let (serial, m) = varint(record, pos)?;
-        pos += m;
+        pos = pos.checked_add(m)?;
         let len = usize::try_from(serial_len(serial)?).ok()?;
+        // D-256: a hostile header length or column size must not overflow
+        // (release builds check overflow and would abort the scan).
+        let end = body.checked_add(len)?;
         if col == 3 {
-            let bytes = record.get(body..body + len)?;
+            // rootpage is an integer column: at most 8 bytes.
+            if len > 8 {
+                return None;
+            }
+            let bytes = record.get(body..end)?;
             let value = bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
             return (value > 0).then_some(value);
         }
-        body += len;
+        body = end;
     }
     None
 }
@@ -1121,6 +1136,31 @@ mod tests {
 
     use super::*;
     use crate::image::fuzz_support::MemSource;
+
+    /// D-259: the read cache holds at most 64 MiB whatever the page size.
+    #[test]
+    fn d259_read_cache_is_bounded_in_bytes() {
+        for page in [512usize, 1024, 4096, 65_536] {
+            assert!(cache_pages(page) * page <= MAX_CACHED_BYTES, "{page}");
+            assert!(cache_pages(page) >= 1);
+        }
+        assert_eq!(cache_pages(1024), MAX_CACHED);
+        assert_eq!(cache_pages(65_536), 1024);
+    }
+
+    /// D-256: a header length near `usize::MAX` is a miss, not an overflow.
+    #[test]
+    fn d256_schema_root_with_a_huge_header_length_is_none() {
+        // varint 0xffffffffffffffff (9 bytes), then four serial types.
+        let mut record = vec![0xff; 9];
+        record.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        assert_eq!(schema_root(&record), None);
+        // A huge text column before rootpage.
+        let mut record = vec![0x06, 0x01, 0x01];
+        record.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
+        record.push(0x01);
+        assert_eq!(schema_root(&record), None);
+    }
 
     /// A plan for a database of `pages` 1 KiB pages, from the fixture's
     /// header with its page count changed.

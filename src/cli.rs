@@ -158,7 +158,12 @@ fn parse_from(
         .map_err(|err| from_config(err, &command, &args, &typed, &origins))?;
     let mut cli = Cli::from_arg_matches(&matches)?;
     if let Some(path) = &typed.config {
-        cli.general.config_overrides = config::safety_overrides(&origins, path);
+        let enabled = |id: &str| {
+            matches
+                .subcommand()
+                .is_some_and(|(_, sub)| matches!(sub.try_get_one::<bool>(id), Ok(Some(true))))
+        };
+        cli.general.config_overrides = config::safety_overrides(&origins, path, enabled);
     }
     if let (Command::Scan(scan), Some(("scan", sub))) = (&mut cli.command, matches.subcommand()) {
         scan.config_file.clone_from(&cli.general.config);
@@ -250,6 +255,8 @@ fn ui_config(cli: &Cli) -> ui::Config {
     };
     if let Some((quiet, verbose, log_file)) = display {
         config.log_file.clone_from(log_file);
+        // D-253: the log waits until the image's own files are known.
+        config.hold_log = true;
         config.verbosity = ui::Verbosity::from_flags(quiet, verbose, cli.display.debug);
     }
     config
@@ -343,6 +350,17 @@ fn info(args: InfoArgs) -> Result<i32> {
         },
     };
     let image = open_image_with_options(&args.image, args.source.input_format, &options)?;
+    if let Some(log) = &args.display.log_file {
+        // D-253: every file behind the image, not just the named one.
+        let backing: Vec<PathBuf> = image
+            .identity
+            .as_ref()
+            .map(|identity| identity.files().iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default();
+        imaging::refuse_same_file(&backing, log, "image")
+            .context("--log-file would overwrite the image")?;
+    }
+    ui::release_log()?;
     for notice in &image.warnings {
         ui::warn(format_args!("warning[{}]: {}", notice.code, notice.message));
     }
@@ -1497,15 +1515,23 @@ fn apply_free_stream_pass(
     // count where the examiner chose to write, never land on another disk
     // (which may be the evidence disk), and the results can be renamed into
     // place. It is removed with anything left in it when this returns.
-    let temp = tempfile::Builder::new()
-        .prefix(".lazare-free-stream-")
-        .tempdir_in(spec.out_dir)
-        .with_context(|| {
-            format!(
-                "cannot create the free-stream work directory in '{}'",
-                spec.out_dir.display()
-            )
-        })?;
+    // D-237: owner-only like every directory a run creates (D-196); tempfile
+    // otherwise asks for 0o777 and leaves the umask to narrow it.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".lazare-free-stream-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(
+            crate::util::OUTPUT_DIR_MODE,
+        ));
+    }
+    let temp = builder.tempdir_in(spec.out_dir).with_context(|| {
+        format!(
+            "cannot create the free-stream work directory in '{}'",
+            spec.out_dir.display()
+        )
+    })?;
     let (stream, stream_report) = run_free_stream_pass(
         spec.physical,
         volume,
@@ -1720,6 +1746,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
         Opening::Stopped(code) => return Ok(code),
     };
     refuse_scan_outputs_over_backing_files(&args, &image)?;
+    ui::release_log()?;
     let len = image.len;
     let source = image.source.as_ref();
     let selection = select_scan_regions(&args, source, len)?;
@@ -1749,13 +1776,14 @@ fn scan(args: ScanArgs) -> Result<i32> {
     );
     // H-55: opening counts against --time-budget; a scan that starts after the
     // deadline stops on its first check instead of inheriting a fresh budget.
-    if args.time_budget > 0 {
-        let remaining = opts.time_budget.saturating_sub(open_started.elapsed());
-        opts.time_budget = if remaining.is_zero() {
-            std::time::Duration::from_nanos(1)
-        } else {
-            remaining
-        };
+    remaining_time_budget(&mut opts, &args, open_started);
+    // D-255: a post-pass that cannot run is refused before the scan writes
+    // anything, not after it.
+    if args.free_stream && selection.volumes.len() != 1 {
+        bail!("--recover free-stream requires exactly one selected volume; use --partition <N>");
+    }
+    if args.metadata && selection.volumes.is_empty() {
+        bail!("--recover metadata requires at least one selected volume");
     }
     let input = scan::ScanInput {
         source,
@@ -1805,6 +1833,9 @@ fn scan(args: ScanArgs) -> Result<i32> {
     // the report is written (D-123).
     let forced = interrupt.forced();
     if args.free_stream && !forced {
+        // D-254: each post-pass gets what is left of --time-budget now, not
+        // what was left when the scan started.
+        remaining_time_budget(&mut opts, &args, open_started);
         apply_free_stream_pass(
             &mut report,
             FreeStreamRunSpec {
@@ -1819,6 +1850,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
         )?;
     }
     if args.metadata && !forced {
+        remaining_time_budget(&mut opts, &args, open_started);
         apply_metadata_pass(
             &mut report,
             source,
@@ -1840,6 +1872,25 @@ fn scan(args: ScanArgs) -> Result<i32> {
         warnings,
         &interrupt,
     )
+}
+
+/// What is left of `--time-budget`, counted from the start of opening. An
+/// expired budget becomes 1 ns, so the next pass stops on its first check
+/// instead of reading 0 as no limit.
+fn remaining_time_budget(
+    opts: &mut ScanOptions,
+    args: &ScanArgs,
+    open_started: std::time::Instant,
+) {
+    if args.time_budget > 0 {
+        let total = std::time::Duration::from_secs(args.time_budget);
+        let remaining = total.saturating_sub(open_started.elapsed());
+        opts.time_budget = if remaining.is_zero() {
+            std::time::Duration::from_nanos(1)
+        } else {
+            remaining
+        };
+    }
 }
 
 #[cfg(test)]

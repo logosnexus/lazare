@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse, json, os, shutil, statistics, subprocess, tempfile, time
 from pathlib import Path
 
+# D-236: the thresholds file is the gate; without tomllib (Python < 3.11)
+# every absolute limit would be skipped, so the gate refuses to run instead.
 try:
     import tomllib
-except Exception:
+except ImportError:
     tomllib = None
 
 
@@ -82,7 +84,10 @@ def main():
         print(f'SKIPPED perf (lazare missing: {lazare})')
         return 0
     cfg = {}
-    if args.thresholds.exists() and tomllib:
+    if args.thresholds.exists():
+        if tomllib is None:
+            print('ERROR perf: reading the thresholds file needs Python 3.11 or newer (tomllib)')
+            return 2
         cfg = tomllib.loads(args.thresholds.read_text())
     scenarios_cfg = cfg.get('scenarios', {})
     baseline = load_baseline(args.baseline)

@@ -919,10 +919,10 @@ fn parse_xref_stream(
     room: usize,
 ) -> Result<Section, Issue> {
     let header = xref_stream_header(data, body)?;
-    let filter = stream_filter(data, header.dict.clone())?;
-    let payload = inflate_bounded(
+    let payload = decode_stream(
+        data,
+        header.dict.clone(),
         data.get(header.pos..header.stream_end).unwrap_or_default(),
-        filter,
         max_inflate(limits),
         "xref_stream",
     )?;
@@ -1000,21 +1000,16 @@ fn object_body(
             ),
         ));
     }
-    let end = find_token(
-        data,
-        body,
-        data.len().min(body + MAX_OBJECT_SCAN),
-        b"endobj",
-    )
-    .or_else(|| {
-        find_token(
-            data,
-            body,
-            data.len().min(body + MAX_OBJECT_SCAN),
-            b"stream",
-        )
-    })
-    .unwrap_or_else(|| data.len().min(body + MAX_OBJECT_SCAN));
+    // D-229: the body is the object's dictionary or value. It ends at its
+    // `endobj`, or just after its `stream` keyword, so stream data is never
+    // searched for keys or for the next object header.
+    let window = data.len().min(body.saturating_add(MAX_OBJECT_SCAN));
+    let stream = find_token(data, body, window, b"stream");
+    let limit = stream.unwrap_or(window);
+    let end = match find_token(data, body, limit, b"endobj") {
+        Some(end) => end,
+        None => stream.map_or(window, |at| at + b"stream".len()),
+    };
     // D-173 (H2): an object without its own `endobj` must not borrow the next
     // object's dictionary, so the body also ends at the next `N G obj` header.
     let end = next_object_header(data, body, end).unwrap_or(end);
@@ -1217,7 +1212,6 @@ fn load_object_stream(
     let length = direct_int(data, dict.clone(), b"/Length").ok_or_else(|| {
         Issue::unsupported("stream_length", "object stream /Length is not direct")
     })?;
-    let filter = stream_filter(data, dict)?;
     let pos = skip_eol(data, stream + b"stream".len());
     let length = usize::try_from(length).map_err(|_| {
         Issue::fail(
@@ -1240,9 +1234,10 @@ fn load_object_stream(
             "object stream /Length does not agree with endstream",
         ));
     }
-    let decoded = inflate_bounded(
+    let decoded = decode_stream(
+        data,
+        dict,
         data.get(pos..end).unwrap_or_default(),
-        filter,
         max_inflate(limits),
         "xref_entries",
     )?;
@@ -1351,18 +1346,195 @@ enum Filter {
 }
 
 fn stream_filter(data: &[u8], dict: std::ops::Range<usize>) -> Result<Filter, Issue> {
-    let Some(filter) = name_value(data, dict, b"/Filter") else {
+    let Some(at) = find_key(data, dict.start, dict.end, b"/Filter") else {
         return Ok(Filter::Raw);
     };
+    let pos = skip_ws_comments(data, at, dict.end);
+    // D-231: a one-element filter array is the same filter as its name.
+    let filter = if data.get(pos) == Some(&b'[') {
+        let inner = skip_ws_comments(data, pos + 1, dict.end);
+        let name = name_at(data, inner, dict.end);
+        let close = name.map(|n| skip_ws_comments(data, inner + n.len(), dict.end));
+        match (name, close.and_then(|c| data.get(c))) {
+            (Some(name), Some(b']')) => Some(name),
+            _ => None,
+        }
+    } else {
+        name_at(data, pos, dict.end)
+    };
     match filter {
-        b"/FlateDecode" | b"/Fl" => Ok(Filter::Flate),
-        other => Err(Issue::unsupported(
+        Some(b"/FlateDecode" | b"/Fl") => Ok(Filter::Flate),
+        Some(other) => Err(Issue::unsupported(
             "xref_stream",
             format!(
                 "unsupported stream filter {}; only FlateDecode is validated",
                 String::from_utf8_lossy(other)
             ),
         )),
+        None => Err(Issue::unsupported(
+            "xref_stream",
+            "stream /Filter is not one direct filter name",
+        )),
+    }
+}
+
+/// The name token starting at `pos`, if one starts there.
+fn name_at(data: &[u8], pos: usize, end: usize) -> Option<&[u8]> {
+    if data.get(pos) != Some(&b'/') || pos >= end {
+        return None;
+    }
+    let mut stop = pos + 1;
+    while stop < end && !data.get(stop).is_some_and(|byte: &u8| is_delim(*byte)) {
+        stop += 1;
+    }
+    data.get(pos..stop)
+}
+
+/// D-230: PNG predictor parameters from a stream's `/DecodeParms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PngPredictor {
+    /// Bytes per complete pixel, at least one.
+    bpp: usize,
+    /// Bytes per row, without the filter-type byte.
+    row: usize,
+}
+
+/// The predictor a stream's `/DecodeParms` asks for: `None` for no predictor,
+/// unsupported for anything other than a direct dictionary with predictor 1
+/// or a PNG predictor (10-15).
+fn decode_parms(
+    data: &[u8],
+    dict: std::ops::Range<usize>,
+    check: &'static str,
+) -> Result<Option<PngPredictor>, Issue> {
+    let Some(at) = find_key(data, dict.start, dict.end, b"/DecodeParms") else {
+        return Ok(None);
+    };
+    let open = skip_ws_comments(data, at, dict.end);
+    let unsupported = |why: &str| Issue::unsupported(check, format!("stream /DecodeParms {why}"));
+    if data.get(open..open + 2) != Some(b"<<".as_slice()) {
+        return Err(unsupported("is not a direct dictionary"));
+    }
+    let close = find_code(data, open, dict.end, b">>", |_, dicts, _| dicts == 1)
+        .ok_or_else(|| unsupported("is not closed"))?;
+    let parms = open..close + 2;
+    let int = |key: &[u8], default: u64| -> Result<u64, Issue> {
+        match find_key(data, parms.start, parms.end, key) {
+            None => Ok(default),
+            Some(_) => direct_int(data, parms.clone(), key)
+                .ok_or_else(|| unsupported("has a value that is not a direct integer")),
+        }
+    };
+    let predictor = int(b"/Predictor", 1)?;
+    if predictor == 1 {
+        return Ok(None);
+    }
+    if !(10..=15).contains(&predictor) {
+        return Err(unsupported(&format!(
+            "asks for predictor {predictor}; only PNG predictors are validated"
+        )));
+    }
+    let colors = int(b"/Colors", 1)?;
+    let bits = int(b"/BitsPerComponent", 8)?;
+    let columns = int(b"/Columns", 1)?;
+    if !(1..=4).contains(&colors) || ![1, 2, 4, 8, 16].contains(&bits) || columns == 0 {
+        return Err(unsupported("has predictor parameters out of range"));
+    }
+    let bits_per_pixel = colors * bits;
+    let row = columns
+        .checked_mul(bits_per_pixel)
+        .map(|b| b.div_ceil(8))
+        .and_then(|b| usize::try_from(b).ok())
+        .filter(|&b| b <= MAX_XREF_STREAM_BYTES)
+        .ok_or_else(|| unsupported("has a row length out of range"))?;
+    let bpp = usize::try_from(bits_per_pixel.div_ceil(8))
+        .unwrap_or(1)
+        .max(1);
+    Ok(Some(PngPredictor { bpp, row }))
+}
+
+/// Undo the PNG row filters of an inflated stream.
+fn unpredict(input: &[u8], png: PngPredictor, check: &'static str) -> Result<Vec<u8>, Issue> {
+    let stride = png.row.saturating_add(1);
+    if !input.len().is_multiple_of(stride) {
+        return Err(Issue::fail(
+            check,
+            format!(
+                "predicted stream of {} bytes is not a whole number of {stride}-byte rows",
+                input.len()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(input.len() / stride * png.row);
+    let mut prior = vec![0u8; png.row];
+    for line in input.chunks_exact(stride) {
+        let (kind, raw) = line.split_first().unwrap_or((&0, &[]));
+        let mut row = raw.to_vec();
+        for i in 0..row.len() {
+            let left = i
+                .checked_sub(png.bpp)
+                .and_then(|j| row.get(j))
+                .copied()
+                .unwrap_or(0);
+            let up = prior.get(i).copied().unwrap_or(0);
+            let corner = i
+                .checked_sub(png.bpp)
+                .and_then(|j| prior.get(j))
+                .copied()
+                .unwrap_or(0);
+            let add = match kind {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => paeth(left, up, corner),
+                other => {
+                    return Err(Issue::fail(
+                        check,
+                        format!("predicted stream row has filter type {other}"),
+                    ))
+                }
+            };
+            if let Some(byte) = row.get_mut(i) {
+                *byte = byte.wrapping_add(add);
+            }
+        }
+        out.extend_from_slice(&row);
+        prior = row;
+    }
+    Ok(out)
+}
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let p = i16::from(left) + i16::from(up) - i16::from(corner);
+    let (pa, pb, pc) = (
+        (p - i16::from(left)).abs(),
+        (p - i16::from(up)).abs(),
+        (p - i16::from(corner)).abs(),
+    );
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        corner
+    }
+}
+
+/// Inflate a stream and undo its predictor.
+fn decode_stream(
+    data: &[u8],
+    dict: std::ops::Range<usize>,
+    input: &[u8],
+    max: usize,
+    check: &'static str,
+) -> Result<Vec<u8>, Issue> {
+    let filter = stream_filter(data, dict.clone())?;
+    let predictor = decode_parms(data, dict, check)?;
+    let decoded = inflate_bounded(input, filter, max, check)?;
+    match predictor {
+        Some(png) => unpredict(&decoded, png, check),
+        None => Ok(decoded),
     }
 }
 
@@ -1436,34 +1608,111 @@ fn find_startxref(data: &[u8]) -> Option<u64> {
     Some(value)
 }
 
-fn find_token(data: &[u8], start: usize, end: usize, token: &[u8]) -> Option<usize> {
-    let slice = data.get(start..end.min(data.len()))?;
-    let mut from = 0usize;
-    while let Some(relative) = memchr::memmem::find(slice.get(from..)?, token) {
-        let pos = start + from + relative;
-        let before = pos.checked_sub(1).and_then(|p| data.get(p)).copied();
-        let after = data.get(pos + token.len()).copied();
-        if before.is_none_or(is_delim) && after.is_none_or(is_delim) {
+/// D-229: the first `pat` in `data[start..end]` that lies in PDF code, not
+/// inside a literal string, a hex string or a comment, and that `accept`
+/// takes. `accept` gets the match position and the dictionary and array depth
+/// there, counted from `start`.
+fn find_code(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    pat: &[u8],
+    mut accept: impl FnMut(usize, usize, usize) -> bool,
+) -> Option<usize> {
+    let end = end.min(data.len());
+    let first = *pat.first()?;
+    let mut pos = start;
+    let (mut dicts, mut arrays) = (0usize, 0usize);
+    while pos < end {
+        let byte = *data.get(pos)?;
+        if byte == first
+            && pos.saturating_add(pat.len()) <= end
+            && data.get(pos..pos + pat.len()) == Some(pat)
+            && accept(pos, dicts, arrays)
+        {
             return Some(pos);
         }
-        from = from.saturating_add(relative).saturating_add(1);
+        pos = match byte {
+            b'(' => skip_literal(data, pos, end),
+            b'%' => skip_comment(data, pos, end),
+            b'<' if data.get(pos + 1) == Some(&b'<') => {
+                dicts = dicts.saturating_add(1);
+                pos + 2
+            }
+            b'<' => skip_hex(data, pos, end),
+            b'>' if data.get(pos + 1) == Some(&b'>') => {
+                dicts = dicts.saturating_sub(1);
+                pos + 2
+            }
+            b'[' => {
+                arrays = arrays.saturating_add(1);
+                pos + 1
+            }
+            b']' => {
+                arrays = arrays.saturating_sub(1);
+                pos + 1
+            }
+            _ => pos + 1,
+        };
     }
     None
 }
 
-fn find_key(data: &[u8], start: usize, end: usize, key: &[u8]) -> Option<usize> {
-    let slice = data.get(start..end.min(data.len()))?;
-    let mut from = 0usize;
-    while let Some(relative) = memchr::memmem::find(slice.get(from..)?, key) {
-        let pos = start + from + relative;
-        let before = pos.checked_sub(1).and_then(|p| data.get(p)).copied();
-        let after = data.get(pos + key.len()).copied();
-        if before.is_none_or(is_delim) && after.is_none_or(is_delim) {
-            return Some(pos + key.len());
+/// Past a literal string opening at `pos`: balanced parentheses, with `\`
+/// escaping the next byte.
+fn skip_literal(data: &[u8], pos: usize, end: usize) -> usize {
+    let mut depth = 0usize;
+    let mut at = pos;
+    while at < end {
+        match data.get(at) {
+            Some(b'\\') => at += 2,
+            Some(b'(') => {
+                depth += 1;
+                at += 1;
+            }
+            Some(b')') => {
+                depth = depth.saturating_sub(1);
+                at += 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            Some(_) => at += 1,
+            None => return end,
         }
-        from = from.saturating_add(relative).saturating_add(1);
     }
-    None
+    end
+}
+
+/// Past a comment starting at `pos`, through its end of line.
+fn skip_comment(data: &[u8], pos: usize, end: usize) -> usize {
+    let slice = data.get(pos..end).unwrap_or_default();
+    memchr::memchr2(b'\n', b'\r', slice).map_or(end, |eol| pos + eol + 1)
+}
+
+/// Past a hex string opening at `pos`.
+fn skip_hex(data: &[u8], pos: usize, end: usize) -> usize {
+    let slice = data.get(pos..end).unwrap_or_default();
+    memchr::memchr(b'>', slice).map_or(end, |close| pos + close + 1)
+}
+
+fn find_token(data: &[u8], start: usize, end: usize, token: &[u8]) -> Option<usize> {
+    find_code(data, start, end, token, |pos, _, _| {
+        let before = pos.checked_sub(1).and_then(|p| data.get(p)).copied();
+        let after = data.get(pos + token.len()).copied();
+        before.is_none_or(is_delim) && after.is_none_or(is_delim)
+    })
+}
+
+/// D-229: a key of the dictionary in `data[start..end]`. A name delimits
+/// itself, so only the byte after the key is checked; keys of nested
+/// dictionaries and names inside arrays are not this dictionary's keys.
+fn find_key(data: &[u8], start: usize, end: usize, key: &[u8]) -> Option<usize> {
+    find_code(data, start, end, key, |pos, dicts, arrays| {
+        let after = data.get(pos + key.len()).copied();
+        dicts <= 1 && arrays == 0 && after.is_none_or(is_delim)
+    })
+    .map(|pos| pos + key.len())
 }
 
 fn skip_ws(data: &[u8], mut pos: usize) -> usize {

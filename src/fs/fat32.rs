@@ -1145,6 +1145,8 @@ pub fn deleted_entries(
         scan_dir_block(&scan, &block, &mut state)?;
     }
     let mut visited = BTreeSet::new();
+    // D-247: directory reads are charged to max_work_bytes, as exFAT's are.
+    let mut work = 0u64;
 
     while let Some((cluster, depth, deleted_chain)) = state.queue.pop_front() {
         if fat32_queue_done(depth, state.out.len(), state.queue.len(), limits) {
@@ -1161,6 +1163,7 @@ pub fn deleted_entries(
         loop {
             if steps >= limits.max_depth.saturating_mul(16).max(16)
                 || state.out.len() >= limits.max_entries
+                || work >= limits.max_work_bytes
             {
                 break;
             }
@@ -1173,6 +1176,7 @@ pub fn deleted_entries(
                 break;
             }
             let data = ctx.read_vec(phys, cluster_bytes)?;
+            work = work.saturating_add(data.len() as u64);
             let block = DirBlock {
                 data: &data,
                 phys,
@@ -1180,9 +1184,10 @@ pub fn deleted_entries(
             };
             scan_dir_block(&scan, &block, &mut state)?;
 
+            // D-247: every cluster walked is visited, so a head queued into
+            // a chain already read stops at once instead of re-reading it.
             let next = fat32_next_cluster(&fat, current, geom.total_clusters, deleted_chain);
-            if next < 2 || next >= geom.total_clusters.saturating_add(2) || visited.contains(&next)
-            {
+            if next < 2 || next >= geom.total_clusters.saturating_add(2) || !visited.insert(next) {
                 break;
             }
             current = next;

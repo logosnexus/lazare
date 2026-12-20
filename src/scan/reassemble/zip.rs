@@ -6,6 +6,7 @@
 use super::space::{read_file, Run, Space};
 use super::walk::{Bridge, Locator, Plan};
 use super::*;
+use crate::scan::budget::MemoryBudget;
 use flate2::{Decompress, FlushDecompress, Status as InflateStatus};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -679,8 +680,15 @@ fn parse_directory(tail: &[u8], cd_size: u64, cd_offset: u64, count: usize) -> O
 }
 
 /// Every end record in free space that fits the cluster grid, with its
-/// directory.
-fn directories(space: &Space<'_>, deadline: Instant) -> Vec<Directory> {
+/// directory. D-260: each kept directory is charged to `--max-memory`
+/// (twice its bytes, for the parsed entries); once the budget is full the
+/// search stops and `held` says what was charged.
+fn directories(
+    space: &Space<'_>,
+    deadline: Instant,
+    budget: &MemoryBudget,
+    held: &mut u64,
+) -> Vec<Directory> {
     let mut out = Vec::new();
     for image in space.find_all(EOCD_SIG, MAX_EOCDS, deadline) {
         let Some(record) = space.read(image, EOCD_LEN as usize) else {
@@ -715,12 +723,22 @@ fn directories(space: &Space<'_>, deadline: Instant) -> Vec<Directory> {
         if rel != Some(end_off % space.cs) || !contiguous {
             continue;
         }
+        let charge = len.saturating_mul(2);
+        if !matches!(
+            budget.try_reserve(charge, "a ZIP central directory"),
+            Ok(true)
+        ) {
+            break;
+        }
         let Some(tail) = usize::try_from(len).ok().and_then(|n| space.read(start, n)) else {
+            budget.release(charge);
             continue;
         };
         let Some(entries) = parse_directory(&tail, cd_size, cd_offset, usize::from(total)) else {
+            budget.release(charge);
             continue;
         };
+        *held = held.saturating_add(charge);
         out.push(Directory {
             image: start,
             tail,
@@ -734,23 +752,39 @@ fn directories(space: &Space<'_>, deadline: Instant) -> Vec<Directory> {
 /// The directories of a volume, found once and shared by its heads.
 pub(super) struct ZipIndex {
     dirs: Vec<Directory>,
+    budget: Arc<MemoryBudget>,
+    /// Bytes of `budget` the kept directories hold (D-260).
+    held: u64,
+}
+
+impl Drop for ZipIndex {
+    fn drop(&mut self) {
+        self.budget.release(self.held);
+    }
 }
 
 impl ZipIndex {
-    pub(super) fn new(space: &Space<'_>, deadline: Instant) -> Self {
+    pub(super) fn new(space: &Space<'_>, deadline: Instant, budget: &Arc<MemoryBudget>) -> Self {
+        let mut held = 0;
+        let dirs = directories(space, deadline, budget, &mut held);
         Self {
-            dirs: directories(space, deadline),
+            dirs,
+            budget: Arc::clone(budget),
+            held,
         }
     }
 
     /// The plan for the ZIP head at image byte `head`: the directory whose
-    /// first entries the head holds.
-    pub(super) fn plan(&self, space: &Space<'_>, head: u64) -> Option<ZipPlan> {
+    /// first entries the head holds. D-260: a package longer than
+    /// `max_size` is never kept, so its entries are not read; each entry read
+    /// is charged to `--max-memory` while it is checked.
+    pub(super) fn plan(&self, space: &Space<'_>, head: u64, max_size: u64) -> Option<ZipPlan> {
         let extent = space.extent_of(head)?;
         let room = extent.end() - head;
         let mut best: Vec<(usize, &Directory)> = Vec::new();
         for dir in &self.dirs {
-            if dir.entries.iter().any(|e| e.csize > MAX_ENTRY) {
+            let total = dir.cd_offset.saturating_add(dir.tail.len() as u64);
+            if dir.entries.iter().any(|e| e.csize > MAX_ENTRY) || total > max_size {
                 continue;
             }
             let mut score = 0usize;
@@ -766,13 +800,16 @@ impl ZipIndex {
                     }
                     break;
                 }
-                let Some(region) = usize::try_from(entry.end - entry.local)
-                    .ok()
-                    .and_then(|n| space.read(head + entry.local, n))
-                else {
+                let span = entry.end - entry.local;
+                if !matches!(self.budget.try_reserve(span, "a ZIP entry"), Ok(true)) {
                     break;
-                };
-                if !entry_ok(entry, &region) {
+                }
+                let region = usize::try_from(span)
+                    .ok()
+                    .and_then(|n| space.read(head + entry.local, n));
+                let ok = region.is_some_and(|region| entry_ok(entry, &region));
+                self.budget.release(span);
+                if !ok {
                     break;
                 }
                 score += 1;

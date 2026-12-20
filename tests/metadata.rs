@@ -2615,6 +2615,7 @@ fn d164_metadata_summary_is_an_info_note() {
 /// D-189 (B6): a panic while analysing one deleted entry is contained; the
 /// run finishes, names the entry and exits 3.
 #[test]
+#[cfg(feature = "test-hooks")]
 fn d189_metadata_analysis_panic_is_contained() {
     let payload = png_1x1();
     let dir = tempfile::tempdir().unwrap();

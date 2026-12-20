@@ -105,7 +105,9 @@ impl WorkCounter {
 ///
 /// H-08 changed `--max-memory` from a post-hoc cap on retained output into a
 /// blocking permit pool. A request larger than the whole budget fails
-/// immediately (a deterministic per-candidate skip); otherwise the caller
+/// immediately; [`is_fatal`] treats that failure as ending the scan (D-264),
+/// and only callers that catch it before it reaches a stage boundary skip
+/// one candidate. Otherwise the caller
 /// waits until enough permits are available. Threads waiting for growth first
 /// release and drop their old buffer, so a worker holding no permit can always
 /// make progress.
@@ -159,7 +161,8 @@ pub(super) fn is_fatal(error: &anyhow::Error) -> bool {
 /// Why an interruptible budget wait returned without a permit (H-53).
 #[derive(Debug)]
 pub(super) enum BudgetWaitError {
-    /// The request can never fit; deterministic caller-side skip.
+    /// The request can never fit. [`is_fatal`] counts it as fatal; a caller
+    /// that wants a per-candidate skip has to handle it itself (D-264).
     TooLarge(String),
     /// The caller's time budget or SIGINT fired while waiting.
     Interrupted,

@@ -102,8 +102,10 @@ backtraces:
 | `--json` | off | NDJSON on stdout: one object per finding, then a summary object |
 | `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); an unwritable path is an error |
 
-`--help` is grouped into **Input**, **Detection**, **Output**, **Display** and
-**Misc**, with a short usage line and examples; its text feeds the option
+`scan --help` is grouped into **Input**, **Volumes**, **Find**, **Keep**,
+**Recovery**, **Output**, **Reports**, **Limits**, **Display** and **Misc**
+(`image --help` into **Input**, **Output**, **Reports**, **E01**, **Limits**,
+**Display** and **Misc**), with a short usage line and examples; its text feeds the option
 table in [`USAGE.md`](USAGE.md) (`bench/render_docs.py`).
 
 **Streams.** Banner, log lines, status line, tables and footer go to
@@ -122,8 +124,8 @@ keeps its data on stdout; the banner is on stderr.
 (bytes, rate, ETA and the unreadable sectors so far, in a terminal only),
 `[*]` log lines, a `Summary` block ending with `ending @ ...` and
 `warning[IMAGE_UNREADABLE_RANGES]` when ranges could not be read. Its `--json`
-prints the map document on stdout instead of NDJSON; it has no `-q`, `-v` or
-`--log-file`. Writing an E01 adds a `Format` and an `MD5` row to the summary,
+prints the map document on stdout instead of NDJSON; `-q`, `-v` and
+`--log-file` work as they do for `info`. Writing an E01 adds a `Format` and an `MD5` row to the summary,
 and `warning[IMAGE_E01_PADDED]` when the source is not whole sectors.
 
 **`--json`** lines are built from the final report (exactly its `files[]`,

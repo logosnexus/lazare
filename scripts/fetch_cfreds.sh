@@ -55,7 +55,7 @@ echo "[*] Extracting to $DEST (the DD image is 4 GB)"
 
 IMAGE="$DEST/$DD_NAME"
 if [[ ! -f "$IMAGE" ]]; then
-  IMAGE="$(find "$DEST" -maxdepth 2 -type f \( -iname '*.dd' -o -iname '*.img' -o -iname '*.raw' \) | head -n 1)"
+  IMAGE="$(find "$DEST" -maxdepth 2 -type f \( -iname '*.dd' -o -iname '*.img' -o -iname '*.raw' \) -print -quit)"
 fi
 if [[ -z "${IMAGE:-}" || ! -f "$IMAGE" ]]; then
   echo "[!] No extracted DD/IMG/RAW image found in $DEST" >&2

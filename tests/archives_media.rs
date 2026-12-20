@@ -296,3 +296,81 @@ fn d142_final_prefix_verdicts_are_stable() {
         }
     }
 }
+
+/// RAR 4 header CRC-16: the low half of the CRC-32 of `bytes`.
+fn rar4_crc(bytes: &[u8]) -> u16 {
+    (crc32fast::hash(bytes) & 0xffff) as u16
+}
+
+/// D-232: a RAR 4 file header with the comment flag, and an old auxiliary
+/// block, are checked like every other header: a wrong CRC is not carved, the
+/// full-header CRC and (for the comment flag) the RAR 2.x prefix CRC are.
+#[test]
+fn d232_rar4_comment_and_auxiliary_headers_are_crc_checked() {
+    let original = fixture("d142_rar4.rar");
+    let file_header = 20usize;
+    let size = usize::from(u16::from_le_bytes([
+        original[file_header + 5],
+        original[file_header + 6],
+    ]));
+    let with_comment_flag = |crc: Option<u16>, prefix: bool| {
+        let mut data = original.clone();
+        let header = &mut data[file_header..file_header + size];
+        header[3..5].copy_from_slice(&0x8008u16.to_le_bytes());
+        let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        let covered = if prefix { 32 + name_len } else { size };
+        let crc = crc.unwrap_or_else(|| rar4_crc(&header[2..covered]));
+        header[0..2].copy_from_slice(&crc.to_le_bytes());
+        data
+    };
+    let with_auxiliary = |kind: u8, crc: Option<u16>| {
+        let mut block = vec![0, 0, kind];
+        block.extend_from_slice(&0x8000u16.to_le_bytes());
+        block.extend_from_slice(&11u16.to_le_bytes());
+        block.extend_from_slice(&4u32.to_le_bytes());
+        let crc = crc.unwrap_or_else(|| rar4_crc(&block[2..]));
+        block[0..2].copy_from_slice(&crc.to_le_bytes());
+        block.extend_from_slice(b"ABCD");
+        let mut data = original[..file_header].to_vec();
+        data.extend_from_slice(&block);
+        data.extend_from_slice(&original[file_header..]);
+        data
+    };
+    let cases = [
+        (
+            "comment flag, zero CRC",
+            with_comment_flag(Some(0), false),
+            false,
+        ),
+        (
+            "comment flag, full CRC",
+            with_comment_flag(None, false),
+            true,
+        ),
+        (
+            "comment flag, prefix CRC",
+            with_comment_flag(None, true),
+            true,
+        ),
+        (
+            "old comment block, zero CRC",
+            with_auxiliary(0x75, Some(0)),
+            false,
+        ),
+        (
+            "auxiliary block, wrong CRC",
+            with_auxiliary(0x77, Some(0xBEEF)),
+            false,
+        ),
+        (
+            "auxiliary block, right CRC",
+            with_auxiliary(0x77, None),
+            true,
+        ),
+    ];
+    for (name, data, carved) in cases {
+        let report = scan(&image(&[data]), &["--types", "rar", "--validate", "decode"]);
+        let verified = files(&report).iter().any(|f| f["validity"] == "verified");
+        assert_eq!(verified, carved, "{name}: {report:#}");
+    }
+}

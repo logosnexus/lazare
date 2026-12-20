@@ -637,6 +637,7 @@ pub(super) fn reassemble_images(
     let deadline = Instant::now() + opts.frag_time_limit;
     let mut stopped = false;
     let mut joined = 0u64;
+    let mut failed = 0u64;
     let mut tried: HashSet<(u64, FileType)> = HashSet::new();
     for cand in ctx.candidates {
         if !matches!(cand.kind, FileType::Jpeg | FileType::Png) {
@@ -667,6 +668,7 @@ pub(super) fn reassemble_images(
         }
         if ctx.stop.check() || Instant::now() >= deadline {
             stopped = true;
+            state.image_time_limit |= ctx.stop.expired() || Instant::now() >= deadline;
             break;
         }
         let attempt = match catch_unwind(AssertUnwindSafe(|| {
@@ -677,6 +679,7 @@ pub(super) fn reassemble_images(
                 if super::budget::is_fatal(&error) {
                     return Err(error);
                 }
+                failed = failed.saturating_add(1);
                 Attempt::Nothing
             }
             Err(payload) => {
@@ -703,6 +706,7 @@ pub(super) fn reassemble_images(
                 // now; a head that ran out of its own feeds or memory does
                 // not stop the others.
                 if ctx.stop.check() || Instant::now() >= deadline {
+                    state.image_time_limit |= ctx.stop.expired() || Instant::now() >= deadline;
                     break;
                 }
             }
@@ -712,6 +716,14 @@ pub(super) fn reassemble_images(
         warnings.push(Warning::new(
             "IMAGE_REASSEMBLY_LIMIT",
             "image reassembly stopped at a work, time or memory limit; some heads were not completed",
+        ));
+    }
+    if failed > 0 {
+        // D-267: an error in one head (a read error, say) is reported, not
+        // just counted as a miss.
+        warnings.push(Warning::new(
+            "IMAGE_REASSEMBLY_FAILED",
+            format!("{failed} image reassembly attempt(s) failed with an error and were skipped"),
         ));
     }
     if opts.verbose && joined > 0 {

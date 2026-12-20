@@ -267,6 +267,7 @@ pub(super) fn image(args: ImageArgs) -> Result<i32> {
         imaging::refuse_same_file(&backing, log, "source")
             .context("--log-file would overwrite the source")?;
     }
+    crate::ui::release_log()?;
     ui::info(format_args!(
         "Imaging {} ({}, {}) to {}{}",
         args.source.display(),

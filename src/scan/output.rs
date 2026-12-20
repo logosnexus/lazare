@@ -592,6 +592,12 @@ fn stage_output(
     let WriteCtx(source, out_dir, _files, volumes, mode, opts, _budget, _stop, _pool) = ctx;
     ensure_output_parent(out_dir, &paths, created_dirs)?;
     let (tmp, file) = create_private_temp(&paths.path)?;
+    // D-266: the guard exists from the moment the file does, so a panic
+    // while streaming (caught per batch) still removes the temporary file.
+    let mut tmp_guard = TmpGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     let mut paths = paths;
     paths.tmp = tmp;
     let fail_after = injected_write_limit(&paths.rel_path);
@@ -599,27 +605,25 @@ fn stage_output(
         Ok(result) => result,
         Err(e) => {
             discard_output_tmp(&paths.tmp, warnings, stats);
+            tmp_guard.armed = false;
             return Err(e);
         }
     };
     if digest != data.sha256 {
         drop(file);
         discard_output_tmp(&paths.tmp, warnings, stats);
+        tmp_guard.armed = false;
         stats.rejected = stats.rejected.saturating_add(1);
         warnings.push(source_changed_warning(data, &paths.rel_path, &digest));
         return Ok(None);
     }
     let record = build_carved_file(paths.seq, data, paths.rel_path.clone(), volumes, mode, opts);
-    let paths_tmp = paths.tmp.clone();
     Ok(Some(PendingOutput {
         paths,
         record,
         output_len: data.output_len,
         file: Some(file),
-        tmp_guard: TmpGuard {
-            path: paths_tmp,
-            armed: true,
-        },
+        tmp_guard,
     }))
 }
 

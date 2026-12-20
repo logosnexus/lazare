@@ -710,14 +710,14 @@ fn open_image_inner(
 
     let probe = RawFile::open(path)?;
     let len = probe.len();
+    let mut notices = Vec::new();
     let chosen = if format == InputFormat::Auto {
-        detect(path, &probe, len)?
+        detect_with_policy(path, &probe, len, options.on_read_error, &mut notices)?
     } else {
         format
     };
 
     let regions: RegionLog = Arc::new(Mutex::new(Vec::new()));
-    let mut notices = Vec::new();
     let (source, len, paths): (Box<dyn ImageSource>, u64, Vec<PathBuf>) = match chosen {
         InputFormat::Auto => unreachable!("auto was resolved above"),
         InputFormat::Raw => (
@@ -889,7 +889,41 @@ fn looks_like_vmdk_descriptor(prefix: &[u8]) -> bool {
     has_ver || has_cid || has_create || has_extent
 }
 
-fn detect(path: &Path, probe: &RawFile, len: u64) -> Result<InputFormat> {
+/// D-242: the detection reads follow `--on-read-error` too. Under `abort`
+/// they read the file directly; under `zero-fill` or `skip` an unreadable
+/// sector reads as zeros, the format is guessed from what was read, and a
+/// notice says so. The ranges are logged again by the run's own reads.
+fn detect_with_policy(
+    path: &Path,
+    probe: &RawFile,
+    len: u64,
+    policy: OnReadError,
+    notices: &mut Vec<OpenWarning>,
+) -> Result<InputFormat> {
+    if policy == OnReadError::Abort {
+        return detect(path, probe, len);
+    }
+    let regions: RegionLog = Arc::new(Mutex::new(Vec::new()));
+    let source = PolicySource::new(
+        Box::new(RawFile::open(path)?),
+        OnReadError::ZeroFill,
+        Arc::clone(&regions),
+    );
+    let chosen = detect(path, &source, len)?;
+    let unreadable = regions.lock().map_or(0, |r| r.len());
+    if unreadable > 0 {
+        notices.push(OpenWarning {
+            code: "FORMAT_DETECTION_UNREADABLE".to_string(),
+            message: format!(
+                "{unreadable} unreadable range(s) were read as zeros while detecting the input format, which was taken as {}; pass --input-format to choose it",
+                chosen.as_str()
+            ),
+        });
+    }
+    Ok(chosen)
+}
+
+fn detect(path: &Path, probe: &dyn ImageSource, len: u64) -> Result<InputFormat> {
     const EWF_MAGIC: &[u8] = b"EVF\x09\x0d\x0a\xff\x00";
     const LVF_MAGIC: &[u8] = b"LVF\x09\x0d\x0a\xff\x00";
     const EWF2_MAGIC: &[u8] = b"EVF2\r\n\x81\x00";

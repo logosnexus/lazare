@@ -131,7 +131,12 @@ impl VmdkImage {
                 .checked_mul(SECTOR)
                 .context("VMDK extent size overflow")?;
             let kind = match line.kind.as_str() {
-                "ZERO" => ExtentKind::Zero,
+                "ZERO" => {
+                    // D-244: a ZERO extent has no file of its own; the
+                    // descriptor is the backing file that is watched.
+                    paths.push(path.to_path_buf());
+                    ExtentKind::Zero
+                }
                 "FLAT" => {
                     let resolved = resolve(parent, &line.filename, allow_external)?;
                     let file = RawFile::open(&resolved)?;
@@ -548,26 +553,13 @@ impl VmdkSparse {
         directory
             .try_reserve_exact(gd_count)
             .map_err(|_| anyhow!("cannot allocate the VMDK grain directory"))?;
+        // D-243: the table cache keeps at most TABLE_CACHE_SLOTS tables and
+        // MAX_TABLE_CACHE_BYTES bytes, and MAX_GTE_PER_TABLE bounds one
+        // table, so a large image with many distinct tables is not refused:
+        // only the cache's own bound decides what is retained.
         let table_bytes = num_gte
             .checked_mul(4)
             .context("VMDK grain table size overflow")?;
-        // A bounded number of distinct tables may exist; verify the total
-        // declared table footprint before loading any of them.
-        let mut unique: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for i in 0..gd_count {
-            let sector = le_u32(&raw_gd, i * 4, "VMDK grain directory entry")?;
-            if sector != 0 && !(zeroed_grain && sector == 1) {
-                unique.insert(sector);
-            }
-        }
-        if (unique.len() as u64).saturating_mul(table_bytes as u64) > MAX_TABLE_CACHE_BYTES {
-            bail!(
-                "VMDK declares {} distinct grain tables of {} bytes (limit {} bytes)",
-                unique.len(),
-                table_bytes,
-                MAX_TABLE_CACHE_BYTES
-            );
-        }
         for i in 0..gd_count {
             directory.push(le_u32(&raw_gd, i * 4, "VMDK grain directory entry")?);
         }

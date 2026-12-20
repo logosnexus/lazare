@@ -139,6 +139,16 @@ fn is_regular(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// D-245: how well a segment file matches the one the user named; lower wins.
+fn segment_rank(candidate: &Path, named: &Path) -> (bool, bool, std::ffi::OsString) {
+    let width = |p: &Path| p.extension().map_or(0, std::ffi::OsStr::len);
+    (
+        candidate.file_name() != named.file_name(),
+        width(candidate) != width(named),
+        candidate.file_name().unwrap_or_default().to_os_string(),
+    )
+}
+
 fn discover(path: &Path) -> Result<Discovered> {
     if !looks_like_split(path) {
         bail!(
@@ -175,7 +185,19 @@ fn discover(path: &Path) -> Result<Discovered> {
                 }
                 continue;
             }
-            siblings.entry(number).or_insert(candidate);
+            // D-245: `disk.001` and `disk.01` are both segment 1. The file
+            // named on the command line wins, then the one whose extension
+            // has its width, then the first name; never directory order.
+            match siblings.entry(number) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(candidate);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if segment_rank(&candidate, path) < segment_rank(slot.get(), path) {
+                        slot.insert(candidate);
+                    }
+                }
+            }
         }
     }
     if siblings.is_empty() {

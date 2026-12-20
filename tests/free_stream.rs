@@ -340,3 +340,32 @@ fn d160_nested_pass_does_not_report_volume_stages_as_skipped() {
         );
     }
 }
+
+#[test]
+fn d255_a_post_pass_without_a_volume_is_refused_before_output() {
+    // A raw image with no file system: neither free-stream nor metadata has a
+    // volume to work on, so the run must fail before it creates `-o` or a report.
+    for recover in ["--recover=free-stream", "--recover=metadata"] {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("blank.img");
+        fs::write(&img, vec![0u8; 1 << 20]).unwrap();
+        let out = dir.path().join("out");
+        let json = dir.path().join("report.json");
+        let status = Command::new(env!("CARGO_BIN_EXE_lazare"))
+            .args([
+                "scan",
+                img.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "--quiet",
+                "--json-report",
+                json.to_str().unwrap(),
+                recover,
+            ])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "{recover}: {status}");
+        assert!(!out.exists(), "{recover}: -o was created");
+        assert!(!json.exists(), "{recover}: a report was written");
+    }
+}

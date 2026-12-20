@@ -351,9 +351,9 @@ output directory is group- or world-writable (`mode & 0o022`), the report
 carries the non-fatal `OUTPUT_DIR_INSECURE` warning naming the mode but the
 run continues: the fix removes the follow race, it does not make
 a shared directory a trusted store. A directory the run creates itself, and any
-missing parent, is made with mode `0755` before the umask, so a default
-run under the user-private-group `umask 002` does not warn about its own
-directory and `umask 077` still narrows it to `0700`; an existing directory
+missing parent, is made owner-only, with mode `0700` before the umask, so a
+default run under the user-private-group `umask 002` does not warn about its
+own directory and another local user cannot list it; an existing directory
 keeps its mode.
 
 The report stays the index of evidence when the output media fills.
@@ -569,6 +569,10 @@ never reads allocated clusters in unallocated/auto mode. Schema 1 strips both
 fields; CSV columns are unchanged. Bounded warnings are
 `FRAGMENT_RECOVERY_SKIPPED`, `FRAGMENT_FOOTER_SCAN_FAILED`,
 `FRAGMENT_CANDIDATE_LIMIT` and `FRAGMENT_TIME_LIMIT`.
+
+**Update, 2026-12-19.** `FRAGMENT_RECOVERY_SKIPPED` and
+`INDEX_REASSEMBLY_SKIPPED` now put a run in the exit-3 incomplete set: the
+method the examiner asked for did not run.
 
 **Update, 2026-12-16.** Fragment recovery now joins every supported type, not only
 JPEG, PNG and PDF, and the statements above that name those three describe the

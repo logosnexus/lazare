@@ -89,7 +89,7 @@ difference from a raw-scanning carver.
 | ZIP | The same walk, but encrypted entries and other compression methods are accepted and left unchecked. A package that DOCX, XLSX or PPTX would take is rejected, so it is written once; EPUB, ODF and JAR archives are named in the notes. | 100 if complete, minus 15 per directory mismatch; 50 if truncated. |
 | SQLite 3 | The 100-byte header (page size, versions, payload fractions, a trustworthy page count); the length is page size × page count. | 100 if complete; 60 if truncated (whole pages only). |
 | MP4 | An `ftyp` box with an MP4-family brand (MP4, M4V/M4A, 3GP, QuickTime; HEIF/AVIF images are rejected), then top-level boxes by their sizes; `moov` with a movie header, its tracks (handler, codec, size). | 100 if complete; 50 if `moov` is present but the file is cut or damaged; 40 for media data without `moov`. |
-| RAR | The RAR 4 or RAR 5 marker, a main header, then every block with its header CRC; archives with encrypted headers are rejected. | 100 if the end-of-archive block is reached (or a RAR 2.x archive ends cleanly); 50 if cut or damaged. |
+| RAR | The RAR 4 or RAR 5 marker, a main header, then every block with its header CRC (for a RAR 2.x comment, the part of the header the CRC covers); archives with encrypted headers are rejected. | 100 if the end-of-archive block is reached (or a RAR 2.x archive ends cleanly); 50 if cut or damaged. |
 
 Candidates below `--min-score` (50 by default) are discarded, which removes
 most accidental `FF D8 FF` or `%PDF-` sequences in free space.

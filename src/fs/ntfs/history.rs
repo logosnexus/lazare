@@ -43,8 +43,10 @@ const MAX_STORES: usize = 16;
 /// Most catalog blocks followed on one volume.
 const MAX_CATALOG_BLOCKS: usize = 64;
 
-/// The pieces of an entry, as compared to drop duplicates.
-type PieceKey = Vec<(u8, u64, u64, u64)>;
+/// The pieces of an entry, as compared to drop duplicates. D-251: a resident
+/// piece has no place on disk, so its bytes tell two files of one length
+/// apart.
+type PieceKey = Vec<(u8, u64, u64, u64, Option<Vec<u8>>)>;
 
 fn piece_key(entry: &DeletedEntry) -> PieceKey {
     entry
@@ -61,6 +63,7 @@ fn piece_key(entry: &DeletedEntry) -> PieceKey {
                 p.physical_start.unwrap_or(u64::MAX),
                 p.volume_offset,
                 p.length,
+                p.resident_bytes.clone(),
             )
         })
         .collect()
