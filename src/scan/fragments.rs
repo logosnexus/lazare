@@ -216,13 +216,56 @@ struct FragmentHeadClassification {
     png_crc_heads: HashSet<(u64, FileType)>,
 }
 
+/// D-204/D-314: the PNG heads whose first bytes hold a chunk-CRC oracle gap.
+/// Each probe reads up to [`png_oracle_cap`] bytes into one buffer charged to
+/// `--max-memory`; a stop ends the probing.
+fn png_crc_join_heads(
+    source: &dyn ImageSource,
+    candidates: &[Candidate],
+    (opts, stop): (&ScanOptions, &Stop),
+    budget: &MemoryBudget,
+    warnings: &mut Vec<Warning>,
+) -> HashSet<(u64, FileType)> {
+    if opts.validate != ValidationMode::Decode
+        || !candidates.iter().any(|cand| cand.kind == FileType::Png)
+    {
+        return HashSet::new();
+    }
+    let cap = png_oracle_cap(budget);
+    let mut head = Vec::new();
+    let charged = budget
+        .try_reserve(cap, "reading PNG heads for CRC joins")
+        .unwrap_or(false);
+    if !charged
+        || head
+            .try_reserve_exact(usize::try_from(cap).unwrap_or(usize::MAX))
+            .is_err()
+    {
+        if charged {
+            budget.release(cap);
+        }
+        warnings.push(Warning::new(
+            "FRAGMENT_RECOVERY_SKIPPED",
+            "--max-memory cannot hold a PNG head now, so PNG heads were not checked for a \
+             chunk-CRC join (raise --max-memory to check them)",
+        ));
+        return HashSet::new();
+    }
+    let _guard = BudgetGuard::assume(budget, cap);
+    candidates
+        .iter()
+        .take_while(|_| !stop.check())
+        .filter(|cand| png_head_needs_crc_join(source, cand, opts, (&mut head, cap)))
+        .map(|cand| (cand.offset, cand.kind))
+        .collect()
+}
+
 fn classify_fragment_heads(
     source: &dyn ImageSource,
     candidates: &[Candidate],
-    kept: &[CarvedData],
-    volumes: &[FsInfo],
-    opts: &ScanOptions,
-    stop: &Stop,
+    (kept, volumes): (&[CarvedData], &[FsInfo]),
+    (opts, stop): (&ScanOptions, &Stop),
+    (budget, warnings): (&MemoryBudget, &mut Vec<Warning>),
 ) -> FragmentHeadClassification {
     let mut required: HashMap<(u64, FileType), bool> = candidates
         .iter()
@@ -300,13 +343,7 @@ fn classify_fragment_heads(
         })
         .collect();
     let png_crc_heads = if opts.fragment_recovery {
-        // D-204: each probe reads up to 8 MiB, so a stop ends the probing.
-        candidates
-            .iter()
-            .take_while(|_| !stop.check())
-            .filter(|cand| png_head_needs_crc_join(source, cand, opts))
-            .map(|cand| (cand.offset, cand.kind))
-            .collect()
+        png_crc_join_heads(source, candidates, (opts, stop), budget, warnings)
     } else {
         HashSet::new()
     };
@@ -1142,7 +1179,13 @@ pub(super) fn recover_fragments(
             nondeterministic_stop: false,
         });
     }
-    let classification = classify_fragment_heads(source, candidates, &kept, volumes, opts, stop);
+    let classification = classify_fragment_heads(
+        source,
+        candidates,
+        (&kept, volumes),
+        (opts, stop),
+        (budget, warnings),
+    );
     let mut state = FragmentScanState::new(started, &kept, opts, internal_errors);
     let probe_ctx = FragmentProbeCtx {
         source,

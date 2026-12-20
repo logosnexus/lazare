@@ -5157,6 +5157,44 @@ the VMDK open race and extent cap, other device spellings in the guard,
 install.sh, scaling and architecture items, and the feature gaps.
 ```
 
+### Memory held outside --max-memory: D-306 to D-313 (2026-12-20, branch `fix/memory-pool`)
+
+```text
+Source: the R2 and R5 items of the 2026-12-20 review and the memory items of
+its fourth-pass addendum that #15 left open.
+D-306 probabilistic image reassembly charges its decoder rollback state and
+caps its snapshots. D-307 the source's index, caches and read buffers, the
+volume maps and the scan plan are charged before the working pool, which
+must keep at least 4 MiB. D-308 filesystem detection reads (including FAT
+tables and NTFS runs) are bounded by a quarter of --max-memory and the
+retained volume maps by another quarter. D-309 the candidate list (a quarter
+of the pool), the discovery hit lists and chunk reads (the batch is sized to
+the pool) and the carve results (half of the pool) are charged; long-lived
+charges lower the largest single request. D-310 crop repairs are rebuilt at
+write time instead of held. D-311 NTFS $UsnJrnl and history readers stay
+inside their memory. D-312 index-guided reassembly reserves its sweep
+window, MP4 index, SQLite page cache and ZIP splice buffer before a walk.
+D-313 image checks its index, cache and one --chunk-size buffer against
+--max-memory.
+Tests: d306_* (prob_images), d307_* (memory_budget, e01_exact_reads,
+regress_vmdk_safety), d308_* (fs_detect), d309_* (memory_budget, scan
+budget tests), d313_* (memory_budget); boundary budgets updated in
+repair_budget, memory_budget and metadata.
+Still outside --max-memory, as docs/LIMITATIONS.md says: decode checks
+(--max-validator-memory), the report, thread stacks and allocator overhead.
+```
+
+```text
+D-314 the PNG oracle heads of fragment recovery are charged (one buffer for
+the classification, one per kept head in the join search), capped at a
+quarter of the largest request; a pool that cannot hold one is a
+recorded skip.
+D-315 a --resume session file is at most a quarter of the pool and its kept
+candidates at most another quarter; discovery lists are bounded while
+parsed. Tests: d309_discovery_batch_fits_the_pool, d314_* and d315_*
+(session).
+```
+
 ### Stops, VMDK open race, device spellings, install.sh — D-340 to D-346 (2026-12-20, branch `fix/stop-vmdk-install`)
 
 ```text

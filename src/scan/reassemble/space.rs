@@ -7,7 +7,7 @@ use super::*;
 /// cannot tell the place apart and the sweep gives up.
 pub(super) const MAX_SWEEP_HITS: usize = 64;
 /// Bytes of image read per step of a sweep.
-const SWEEP_CHUNK: u64 = 4 * 1024 * 1024;
+pub(super) const SWEEP_CHUNK: u64 = 4 * 1024 * 1024;
 /// Bytes past a cluster start a sweep window may reach into the next cluster.
 pub(super) const SWEEP_WINDOW: usize = 256;
 

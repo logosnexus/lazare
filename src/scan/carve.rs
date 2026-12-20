@@ -6,29 +6,125 @@ use super::*;
 pub(super) fn carve_candidates(
     source: &dyn ImageSource,
     candidates: &[Candidate],
-    opts: &ScanOptions,
-    thread_count: usize,
+    (opts, thread_count): (&ScanOptions, usize),
     pool: &rayon::ThreadPool,
     stop: &Stop,
-    budget: Arc<MemoryBudget>,
+    (budget, records): (Arc<MemoryBudget>, &mut HeldCharge),
+    warnings: &mut Vec<Warning>,
 ) -> Result<(Vec<CarveOutcome>, Arc<MemoryBudget>)> {
     let carve_progress = Arc::new(Progress::new(candidates.len() as u64));
     crate::ui::info(format_args!("carving {} candidate(s)", candidates.len()));
     let carve_phase = track_progress(&carve_progress, "Carving", crate::ui::Unit::Items, None);
-    let mut outcomes = Vec::with_capacity(candidates.len());
+    let mut outcomes = Vec::new();
     // Batching is only a scheduling aid now: the budget itself bounds
     // concurrent buffers. A fixed multiple of the thread count keeps result
     // order deterministic (`par_iter().collect()` preserves input order).
     let batch_size = thread_count.max(1).saturating_mul(4);
+    let mut carved = 0usize;
+    // Results may pin at most half the pool, so the carve buffers of the
+    // candidates still to come keep room to work.
+    let records_cap = budget.limit() / 2;
     for batch in candidates.chunks(batch_size.max(1)) {
         if stop.check() {
             break;
         }
         let mut batch_out = carve_batch(source, batch, opts, &budget, pool, &carve_progress, stop)?;
+        // D-309: the results stay until the write stage, so they are charged
+        // for the rest of the scan. When they no longer fit, the candidates
+        // left are not carved and the run says so.
+        let bytes = batch_out.iter().map(outcome_bytes).sum::<u64>();
+        if records.held().saturating_add(bytes) > records_cap
+            || !records.try_grow(bytes, "keeping carve results")?
+        {
+            warnings.push(Warning::new(
+                "CANDIDATE_LIMIT",
+                format!(
+                    "--max-memory holds the results of {carved} carved candidate(s); the other {} \
+                     were not carved (raise --max-memory to carve them)",
+                    candidates.len() - carved
+                ),
+            ));
+            break;
+        }
+        carved += batch_out.len();
         outcomes.append(&mut batch_out);
     }
     drop(carve_phase);
     Ok((outcomes, budget))
+}
+
+/// D-309: what one carve outcome keeps on the heap until the write stage.
+fn outcome_bytes(outcome: &CarveOutcome) -> u64 {
+    let own = std::mem::size_of::<CarveOutcome>() as u64;
+    let extra = match outcome {
+        CarveOutcome::Carved(data) => {
+            std::mem::size_of::<CarvedData>() as u64 + record_heap_bytes(data)
+        }
+        CarveOutcome::InternalError { message, .. } | CarveOutcome::Rejected(message) => {
+            message.capacity() as u64
+        }
+        _ => 0,
+    };
+    own.saturating_add(extra)
+}
+
+/// D-309: what the kept records hold from the postfilter to the write stage.
+pub(super) fn kept_record_bytes(kept: &[CarvedData]) -> u64 {
+    kept.iter()
+        .fold((std::mem::size_of_val(kept)) as u64, |sum, data| {
+            sum.saturating_add(record_heap_bytes(data))
+        })
+}
+
+/// D-309: heap bytes behind one [`CarvedData`] record.
+pub(super) fn record_heap_bytes(data: &CarvedData) -> u64 {
+    fn strings(list: &[String], capacity: usize) -> u64 {
+        let own = (capacity * std::mem::size_of::<String>()) as u64;
+        list.iter()
+            .fold(own, |sum, text| sum.saturating_add(text.capacity() as u64))
+    }
+    fn checks(list: &[ValidationCheck], capacity: usize) -> u64 {
+        let own = (capacity * std::mem::size_of::<ValidationCheck>()) as u64;
+        list.iter().fold(own, |sum, check| {
+            sum.saturating_add((check.name.capacity() + check.note.capacity()) as u64)
+        })
+    }
+    let fragments =
+        |list: &Vec<Fragment>| (list.capacity() * std::mem::size_of::<Fragment>()) as u64;
+    let payload = match &data.payload {
+        PayloadSpec::Join { fragments: list } => fragments(list),
+        PayloadSpec::Range { .. } => 0,
+    };
+    let joins = data.join_alternatives.as_ref().map_or(0, |list| {
+        let own = (list.capacity() * std::mem::size_of::<JoinAlternative>()) as u64;
+        list.iter().fold(own, |sum, alt| {
+            sum.saturating_add(alt.sha256.capacity() as u64)
+        })
+    });
+    let join = data
+        .join
+        .as_ref()
+        .map_or(0, |join| join.method.capacity() as u64);
+    [
+        strings(&data.analysis.notes, data.analysis.notes.capacity()),
+        checks(
+            &data.analysis.integrity_checks,
+            data.analysis.integrity_checks.capacity(),
+        ),
+        data.sha256.capacity() as u64,
+        data.sha256_original
+            .as_ref()
+            .map_or(0, |s| s.capacity() as u64),
+        data.repair_suffix.capacity() as u64,
+        strings(&data.validation_notes, data.validation_notes.capacity()),
+        checks(&data.validation_checks, data.validation_checks.capacity()),
+        fragments(&data.fragments),
+        payload,
+        joins,
+        join,
+    ]
+    .iter()
+    .fold(0u64, |sum, part| sum.saturating_add(*part))
 }
 
 fn carve_batch(
@@ -218,7 +314,7 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         sha256_original: repair.sha256_original,
         repaired: repair.repaired,
         repair_suffix: repair.suffix,
-        repair_replacement: repair.replacement,
+        crop_repair: repair.replacement.is_some(),
         recovered_rows: repair.recovered_rows,
         total_rows: repair.total_rows,
         validation,

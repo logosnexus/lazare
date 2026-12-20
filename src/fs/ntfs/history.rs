@@ -194,7 +194,12 @@ fn logfile_entries(
         stats.unreadable += 1;
         return Ok(());
     };
-    let want = size.min(limits.max_work_bytes);
+    // D-311: `max_work_bytes` bounds the whole reader. Half of it is the log
+    // read; a quarter the operations kept while parsing (the log is still
+    // held then); a quarter the replay, which holds up to three record copies
+    // per image (the image being rebuilt, its best version and the output).
+    let work = limits.max_work_bytes;
+    let want = size.min(work / 2);
     stats.limited |= want < size;
     let Ok(log) = scan.ntfs.read_logical(&runs, 0, want) else {
         stats.unreadable += 1;
@@ -209,11 +214,15 @@ fn logfile_entries(
     let log_limits = logfile::LogLimits {
         // The operations kept hold their redo and undo bytes; their total is
         // bounded by the work budget, and their count by one record each.
-        max_ops: usize::try_from(limits.max_work_bytes / record_size.max(1))
+        max_ops: usize::try_from(work / 4 / record_size.max(1))
             .unwrap_or(usize::MAX)
             .clamp(1, 1 << 20),
-        max_op_bytes: usize::try_from(limits.max_work_bytes).unwrap_or(usize::MAX),
-        max_images: limits.max_entries,
+        max_op_bytes: usize::try_from(work / 4).unwrap_or(usize::MAX),
+        max_images: limits.max_entries.min(
+            usize::try_from(work / 4 / record_size.max(1).saturating_mul(3))
+                .unwrap_or(usize::MAX)
+                .max(1),
+        ),
     };
     let parsed = logfile::parse_log(&log, &geom, &log_limits);
     drop(log);
@@ -310,8 +319,10 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
     let vss_limits = vss::VssLimits {
         max_catalog_blocks: MAX_CATALOG_BLOCKS,
         max_stores: MAX_STORES,
-        // One descriptor is held as a map entry of about 64 bytes.
-        max_descriptors: usize::try_from(limits.max_work_bytes / 64).unwrap_or(usize::MAX),
+        // One descriptor is held as a map entry of about 64 bytes. D-311:
+        // half the work bytes, since each snapshot's `$MFT` walk runs while
+        // the maps are held.
+        max_descriptors: usize::try_from(limits.max_work_bytes / 2 / 64).unwrap_or(usize::MAX),
     };
     let (stores, vss_stats) = vss::read_stores(&volume, &vss_limits);
     stats.vss_stores = vss_stats.stores;
@@ -507,7 +518,8 @@ fn read_usn_journal(scan: &MftScan<'_, '_>, stats: &mut HistoryStats) -> Option<
         .vcn
         .saturating_mul(cluster)
         .min(size);
-    let window = scan.limits.max_work_bytes;
+    // D-311: half the work bytes for the journal, half for its index.
+    let window = scan.limits.max_work_bytes / 2;
     let mut begin = first.max(size.saturating_sub(window));
     stats.limited |= begin > first;
     begin -= begin % 4096;
@@ -523,9 +535,10 @@ fn usn_pass(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistoryStats)
         }
         return;
     };
-    // A version is a few dozen bytes of index; bound the index by the budget.
-    let max_versions = usize::try_from(scan.limits.max_work_bytes / 256).unwrap_or(usize::MAX);
-    let (index, usn_stats) = usn::index_journal(&journal, max_versions);
+    // D-311: the index takes the other half of the work bytes; each version
+    // is charged for its entry and its name.
+    let max_bytes = usize::try_from(scan.limits.max_work_bytes / 2).unwrap_or(usize::MAX);
+    let (index, usn_stats) = usn::index_journal(&journal, max_bytes);
     drop(journal);
     stats.usn_records = usn_stats.records;
     stats.usn_deletes = usn_stats.deletes;

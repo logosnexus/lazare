@@ -197,6 +197,26 @@ impl ImageSource for VmdkImage {
         self.len
     }
 
+    /// D-307: grain directories, each extent's full table cache, and one
+    /// table per concurrent reader loading outside the cache lock.
+    fn retained_bytes(&self, readers: usize) -> u64 {
+        let mut total = (self.extents.capacity() * std::mem::size_of::<Extent>()) as u64;
+        let mut largest_table = 0u64;
+        for extent in &self.extents {
+            if let ExtentKind::Sparse(sparse) = &extent.kind {
+                let table = sparse.table_bytes as u64;
+                largest_table = largest_table.max(table);
+                let cache = table
+                    .saturating_mul(TABLE_CACHE_SLOTS as u64)
+                    .min(MAX_TABLE_CACHE_BYTES);
+                total = total
+                    .saturating_add((sparse.directory.capacity() * 4) as u64)
+                    .saturating_add(cache);
+            }
+        }
+        total.saturating_add(largest_table.saturating_mul(readers as u64))
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);

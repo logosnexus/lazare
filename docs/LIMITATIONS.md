@@ -184,16 +184,20 @@ behind it where one exists.
 
 ## Resources
 
-- **Memory.** `--max-memory` bounds the concurrent carve, join and write
-  buffers, not total process memory: per-thread inflate buffers (at most
-  1 MiB each), the discovery read buffers, a repaired file's new bytes until it
-  is written, the decoder snapshots of `--recover images` (counted only in
-  part) and allocator overhead are outside it. The NTFS history readers of
-  `--recover ntfs-history` read up to 64 MiB of each log and can hold two to
-  three times that while they parse. The E01 chunk table
-  (about 48 bytes per chunk) is checked against `--max-memory` when the image
-  opens, so an acquisition above roughly 700 GiB at 32 KiB chunks needs a
-  larger value.
+- **Memory.** `--max-memory` covers what a scan holds: the container index,
+  cache and per-reader buffers, the volume maps and the scan plan are taken
+  off it first, and the rest is the working pool for discovery, carving,
+  reassembly, repairs, writing and the metadata pass, which also holds the
+  candidate list and the carve results. A value too small for what the image
+  needs stops the scan with a message that names each part. Outside it are
+  the pixels and tables of one decode check per thread (bounded by
+  `--max-validator-memory`), the report itself, thread stacks and allocator
+  overhead. Detection reads at most a quarter of `--max-memory` at a time
+  and keeps at most a quarter for free-run maps and FAT tables, so a very
+  large or very fragmented volume can need a larger value; it is then
+  reported as not parsed. A `--resume` session file may take at most a
+  quarter of the pool, and the candidates it keeps another quarter. Files
+  added by fragment recovery are not charged to the pool.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the

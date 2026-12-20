@@ -280,3 +280,29 @@ fn d197_repeated_partition_start_is_probed_once() {
         .collect();
     assert_eq!(repeats.len(), 2, "{:?}", set.errors);
 }
+
+/// D-308: detection reads a FAT or allocation bitmap only when it fits in a
+/// quarter of `--max-memory`; a volume whose table does not fit is listed as
+/// not parsed, with the limit named, and the rest of the image still is.
+#[test]
+fn d308_detection_reads_are_bounded_by_max_memory() {
+    let big = fat32_volume_sectors(65536);
+    let small = fat32_volume_sectors(2048);
+    let image = mbr_image(&[(2048, 0x0C, &big), (2048 + 65536, 0x0C, &small)]);
+    let src = MemSource::new(image);
+
+    let set = fs::detect_all_within(&src, src.len(), 0).unwrap();
+    assert_eq!(set.volumes.len(), 2);
+
+    // The large volume's FAT is about 254 KiB, the small one's about 8 KiB;
+    // a 64 KiB limit lets one read take 16 KiB.
+    let set = fs::detect_all_within(&src, src.len(), 64 * 1024).unwrap();
+    assert_eq!(set.volumes.len(), 1, "{:?}", set.errors);
+    assert_eq!(set.volumes[0].partition_index, Some(2));
+    assert_eq!(set.errors.len(), 1);
+    assert!(
+        set.errors[0].reason.contains("--max-memory"),
+        "{}",
+        set.errors[0].reason
+    );
+}

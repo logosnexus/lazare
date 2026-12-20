@@ -632,9 +632,10 @@ pub(super) struct ScanArgs {
     /// Stop after this long and write a partial report (0 = no limit)
     #[arg(help_heading = "Limits", display_order = 800, long, value_name = "DURATION", value_parser = parse_whole_seconds, default_value = "0")]
     pub(super) time_budget: u64,
-    /// Working memory for carve, join and write buffers. Carved files are
-    /// streamed, not held in RAM; the E01 chunk table and per-thread inflate
-    /// buffers are outside this pool, so it is not a cap on total memory
+    /// Memory the scan may hold: the image index and read buffers, volume
+    /// maps and scan plan first, the rest for carve, join, reassembly and
+    /// write buffers. Carved files are streamed, not held in RAM; decode
+    /// checks are bounded by --max-validator-memory instead
     #[arg(help_heading = "Limits", display_order = 820, long, value_name = "SIZE", value_parser = parse_size, default_value = "1G")]
     pub(super) max_memory: u64,
     /// Most header candidates evaluated

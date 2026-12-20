@@ -87,7 +87,7 @@ fn output_paths(
 fn stream_file_digest(
     source: &dyn ImageSource,
     mut file: File,
-    data: &CarvedData,
+    data: (&CarvedData, Option<&[u8]>),
     scratch: &mut [u8],
     fail_after: Option<u64>,
 ) -> Result<(String, File)> {
@@ -115,10 +115,11 @@ fn stream_payload(
     source: &dyn ImageSource,
     file: &mut dyn Write,
     hasher: &mut sha2::Sha256,
-    data: &CarvedData,
+    data: (&CarvedData, Option<&[u8]>),
     scratch: &mut [u8],
 ) -> Result<()> {
-    if let Some(bytes) = data.repair_replacement.as_deref() {
+    let (data, replacement) = data;
+    if let Some(bytes) = replacement {
         file.write_all(bytes)
             .with_context(|| "cannot write cropped repair output")?;
         hasher.update(bytes);
@@ -592,7 +593,20 @@ fn stage_output(
     warnings: &mut Vec<Warning>,
     stats: &mut ScanStats,
 ) -> Result<Option<PendingOutput>> {
-    let WriteCtx(source, out_dir, _files, volumes, mode, opts, _budget, _stop, _pool) = ctx;
+    let WriteCtx(source, out_dir, _files, volumes, mode, opts, budget, stop, _pool) = ctx;
+    // D-310: a crop repair is rebuilt here, under the pool, instead of being
+    // held from carving to writing. The guard covers the prefix and the
+    // rebuilt bytes until the file is written.
+    let (_crop_guard, replacement) = if data.crop_repair {
+        // D-340: a stop while waiting for the memory skips this file; the
+        // write loop then ends at its next stop check.
+        let Some((guard, bytes)) = rebuild_crop_repair(source, data, (opts, stop), budget)? else {
+            return Ok(None);
+        };
+        (Some(guard), Some(bytes))
+    } else {
+        (None, None)
+    };
     ensure_output_parent(out_dir, &paths, created_dirs)?;
     let (tmp, file) = create_private_temp(&paths.path)?;
     // D-266: the guard exists from the moment the file does, so a panic
@@ -604,7 +618,8 @@ fn stage_output(
     let mut paths = paths;
     paths.tmp = tmp;
     let fail_after = injected_write_limit(&paths.rel_path);
-    let (digest, file) = match stream_file_digest(source, file, data, scratch, fail_after) {
+    let streamed = (data, replacement.as_deref());
+    let (digest, file) = match stream_file_digest(source, file, streamed, scratch, fail_after) {
         Ok(result) => result,
         Err(e) => {
             discard_output_tmp(&paths.tmp, warnings, stats);
@@ -628,6 +643,44 @@ fn stage_output(
         file: Some(file),
         tmp_guard,
     }))
+}
+
+/// D-310: rebuild a crop repair from the carved prefix, as the carve stage
+/// built it (same kind, bytes and validator limits). A source that changed
+/// since carving yields other bytes or none; the digest check that follows
+/// reports it as `SOURCE_CHANGED`.
+fn rebuild_crop_repair<'b>(
+    source: &dyn ImageSource,
+    data: &CarvedData,
+    (opts, stop): (&ScanOptions, &Stop),
+    budget: &'b MemoryBudget,
+) -> Result<Option<(BudgetGuard<'b>, Vec<u8>)>> {
+    let PayloadSpec::Range { offset, len } = data.payload else {
+        return Ok(Some((BudgetGuard::assume(budget, 0), Vec::new())));
+    };
+    let need = len.saturating_add(data.output_len);
+    let Some(guard) =
+        BudgetGuard::reserve_or_stop(budget, need, "rebuilding a repaired file", stop)?
+    else {
+        return Ok(None);
+    };
+    let mut prefix = Vec::new();
+    let Ok(prefix_len) = usize::try_from(len) else {
+        return Ok(Some((guard, Vec::new())));
+    };
+    if prefix.try_reserve_exact(prefix_len).is_err() {
+        bail!("cannot allocate {len} bytes to rebuild a repaired file");
+    }
+    prefix.resize(prefix_len, 0);
+    if read_exact_at(source, &mut prefix, offset).is_err() {
+        return Ok(Some((guard, Vec::new())));
+    }
+    let limits = ValidationLimits::new(opts.max_validator_memory.min(budget.limit()));
+    let rebuilt = crate::signatures::build_plan(data.candidate.kind, &prefix, limits, None)
+        .ok()
+        .and_then(|plan| plan.replacement)
+        .unwrap_or_default();
+    Ok(Some((guard, rebuilt)))
 }
 
 /// H-57: the write stage returns the files it managed to publish together

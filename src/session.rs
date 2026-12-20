@@ -118,6 +118,9 @@ pub struct Loaded {
     pub candidates: Vec<SessionCandidate>,
     /// Whether the saved discovery had stopped at its candidate limit.
     pub candidate_limit_hit: bool,
+    /// D-315: the load kept only the first candidates, because the rest did
+    /// not fit in the memory [`load_within`] was given.
+    pub memory_cut: bool,
 }
 
 /// `[offset, extent_end, extent_id, type, header prefix]`.
@@ -133,6 +136,16 @@ struct LoadFilter {
     requested: u64,
     over_limit: bool,
     unknown: Option<String>,
+    /// D-315: memory the kept entries may take, what they take, and whether
+    /// an entry was dropped for it.
+    max_kept_bytes: u64,
+    kept_bytes: u64,
+    memory_cut: bool,
+    /// D-315: the most extents, volumes and types a compatible session can
+    /// list (this run's count plus one, so a longer list still differs).
+    max_extents: usize,
+    max_volumes: usize,
+    max_types: usize,
 }
 
 thread_local! {
@@ -181,7 +194,18 @@ impl<'de> Deserialize<'de> for KeptCandidates {
                         if filter.requested > filter.max_candidates {
                             filter.over_limit = true;
                         }
-                        !filter.over_limit && filter.unknown.is_none()
+                        if filter.over_limit || filter.unknown.is_some() || filter.memory_cut {
+                            return false;
+                        }
+                        let bytes = (std::mem::size_of::<Entry>()
+                            + entry.3.capacity()
+                            + entry.4.capacity()) as u64;
+                        if filter.kept_bytes.saturating_add(bytes) > filter.max_kept_bytes {
+                            filter.memory_cut = true;
+                            return false;
+                        }
+                        filter.kept_bytes = filter.kept_bytes.saturating_add(bytes);
+                        true
                     });
                     if keep {
                         kept.push(entry);
@@ -202,9 +226,81 @@ struct SessionIn {
     tool_version: String,
     image_len: u64,
     fingerprint: String,
-    discovery: Discovery,
+    discovery: DiscoveryIn,
     candidate_limit_hit: bool,
     candidates: KeptCandidates,
+}
+
+/// D-315: a [`Discovery`] as a load reads it, with each list kept to the
+/// length a compatible session can have.
+#[derive(Deserialize)]
+struct DiscoveryIn {
+    mode: String,
+    #[serde(deserialize_with = "bounded_types")]
+    types: Vec<String>,
+    align: String,
+    chunk_size: u64,
+    max_candidates: u64,
+    #[serde(deserialize_with = "bounded_extents")]
+    extents: Vec<(u64, u64)>,
+    #[serde(deserialize_with = "bounded_volumes")]
+    volumes: Vec<VolumeKey>,
+}
+
+impl From<DiscoveryIn> for Discovery {
+    fn from(d: DiscoveryIn) -> Self {
+        Self {
+            mode: d.mode,
+            types: d.types,
+            align: d.align,
+            chunk_size: d.chunk_size,
+            max_candidates: d.max_candidates,
+            extents: d.extents,
+            volumes: d.volumes,
+        }
+    }
+}
+
+/// D-315: read a list, keeping at most `cap(filter)` entries (every entry
+/// when no filter is set). The rest are read and dropped.
+fn bounded_seq<'de, D, T>(
+    deserializer: D,
+    cap: fn(&LoadFilter) -> usize,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Visit<T>(usize, std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut kept = Vec::new();
+            while let Some(item) = seq.next_element::<T>()? {
+                if kept.len() < self.0 {
+                    kept.push(item);
+                }
+            }
+            Ok(kept)
+        }
+    }
+    let max = LOAD_FILTER.with(|cell| cell.borrow().as_ref().map_or(usize::MAX, cap));
+    deserializer.deserialize_seq(Visit(max, std::marker::PhantomData))
+}
+
+fn bounded_types<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    bounded_seq(d, |f| f.max_types)
+}
+
+fn bounded_extents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u64, u64)>, D::Error> {
+    bounded_seq(d, |f| f.max_extents)
+}
+
+fn bounded_volumes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<VolumeKey>, D::Error> {
+    bounded_seq(d, |f| f.max_volumes)
 }
 
 /// Clears [`LOAD_FILTER`] however the parse ends.
@@ -444,6 +540,20 @@ pub fn load_stoppable(
     current: &Discovery,
     stop: &dyn Fn() -> bool,
 ) -> Result<Loaded> {
+    load_within(path, source, image_len, (current, u64::MAX), stop)
+}
+
+/// D-315: [`load_stoppable`] for a run whose `--max-memory` gives the load
+/// `max_bytes`: a larger session file is refused, and the kept candidates take
+/// at most `max_bytes` too (the rest are dropped and [`Loaded::memory_cut`] is
+/// set).
+pub fn load_within(
+    path: &Path,
+    source: &dyn ImageSource,
+    image_len: u64,
+    (current, max_bytes): (&Discovery, u64),
+    stop: &dyn Fn() -> bool,
+) -> Result<Loaded> {
     let file =
         File::open(path).with_context(|| format!("cannot open session '{}'", path.display()))?;
     let size = file.metadata().map_or(0, |m| m.len());
@@ -452,11 +562,17 @@ pub fn load_stoppable(
         "session '{}' is {size} bytes; the limit is {MAX_SESSION_BYTES}",
         path.display()
     );
+    ensure!(
+        size <= max_bytes,
+        "session '{}' is {size} bytes; --max-memory reads a session of at most {max_bytes} \
+         bytes (raise --max-memory to resume it)",
+        path.display()
+    );
     load_checked(
         BufReader::new(file),
         path,
         (source, image_len),
-        current,
+        (current, max_bytes),
         stop,
     )
 }
@@ -471,14 +587,20 @@ pub fn load_from_reader(
     image_len: u64,
     current: &Discovery,
 ) -> Result<Loaded> {
-    load_checked(reader, path, (source, image_len), current, &never)
+    load_checked(
+        reader,
+        path,
+        (source, image_len),
+        (current, u64::MAX),
+        &never,
+    )
 }
 
 fn load_checked(
     reader: impl Read,
     path: &Path,
     (source, image_len): (&dyn ImageSource, u64),
-    current: &Discovery,
+    (current, max_kept_bytes): (&Discovery, u64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Loaded> {
     let refuse = |reason: String| -> anyhow::Error {
@@ -494,14 +616,21 @@ fn load_checked(
             requested: 0,
             over_limit: false,
             unknown: None,
+            max_kept_bytes,
+            kept_bytes: 0,
+            memory_cut: false,
+            max_extents: current.extents.len().saturating_add(1),
+            max_volumes: current.volumes.len().saturating_add(1),
+            max_types: current.types.len().saturating_add(1),
         });
     });
     let parsed: std::result::Result<SessionIn, _> =
         serde_json::from_reader(reader.take(MAX_SESSION_BYTES));
     let filter = LOAD_FILTER.with(|cell| cell.borrow_mut().take());
     drop(guard);
-    let (listed, requested, unknown) =
-        filter.map_or((0, 0, None), |f| (f.listed, f.requested, f.unknown));
+    let (listed, requested, unknown, memory_cut) = filter.map_or((0, 0, None, false), |f| {
+        (f.listed, f.requested, f.unknown, f.memory_cut)
+    });
     let session =
         parsed.with_context(|| format!("'{}' is not a Lazare session", path.display()))?;
     let kept = session.candidates.0;
@@ -531,10 +660,10 @@ fn load_checked(
     }
     // D-211 (Low 1): a session that lists exactly its own limit may have
     // stopped there, whatever its flag says, so it is held to the same rule.
-    let limit_hit = session.candidate_limit_hit || listed >= session.discovery.max_candidates;
-    compatibility(&session.discovery, current, limit_hit)
-        .map_err(|reason| refuse(reason.to_string()))?;
-    if listed > session.discovery.max_candidates {
+    let saved = Discovery::from(session.discovery);
+    let limit_hit = session.candidate_limit_hit || listed >= saved.max_candidates;
+    compatibility(&saved, current, limit_hit).map_err(|reason| refuse(reason.to_string()))?;
+    if listed > saved.max_candidates {
         return Err(refuse("it lists more candidates than its own limit".into()));
     }
     // D-212 (Low 9): check this run's limit before reading any candidate's
@@ -589,6 +718,7 @@ fn load_checked(
     Ok(Loaded {
         candidates,
         candidate_limit_hit: session.candidate_limit_hit,
+        memory_cut,
     })
 }
 
@@ -870,6 +1000,12 @@ mod tests {
                 requested: 0,
                 over_limit: false,
                 unknown: None,
+                max_kept_bytes: u64::MAX,
+                kept_bytes: 0,
+                memory_cut: false,
+                max_extents: usize::MAX,
+                max_volumes: usize::MAX,
+                max_types: usize::MAX,
             });
         });
         let mut list = Vec::new();
@@ -913,5 +1049,59 @@ mod tests {
         let error = load_stoppable(&path, &image(), len(), &types, &|| true).unwrap_err();
         assert!(error.is::<SessionStopped>(), "{error:#}");
         assert!(load_stoppable(&path, &image(), len(), &types, &|| false).is_ok());
+    }
+
+    fn filter(max_kept_bytes: u64, max_extents: usize) -> LoadFilter {
+        LoadFilter {
+            types: vec!["jpeg".into()],
+            max_candidates: 100,
+            listed: 0,
+            requested: 0,
+            over_limit: false,
+            unknown: None,
+            max_kept_bytes,
+            kept_bytes: 0,
+            memory_cut: false,
+            max_extents,
+            max_volumes: 1,
+            max_types: 2,
+        }
+    }
+
+    /// D-315: the kept entries stay inside the memory the load was given;
+    /// the first ones are kept and the cut is reported.
+    #[test]
+    fn d315_kept_candidates_stay_inside_the_memory_given() {
+        let _guard = FilterGuard;
+        let one = std::mem::size_of::<Entry>() as u64 + 16;
+        LOAD_FILTER.with(|cell| *cell.borrow_mut() = Some(filter(3 * one, usize::MAX)));
+        let list: Vec<String> = (0..10)
+            .map(|i| format!("[{i},9,0,\"jpeg\",\"\"]"))
+            .collect();
+        let json = format!("[{}]", list.join(","));
+        let kept: KeptCandidates = serde_json::from_str(&json).unwrap();
+        let filter = LOAD_FILTER.with(|cell| cell.borrow_mut().take()).unwrap();
+        assert!(filter.memory_cut);
+        assert!((1..=3).contains(&kept.0.len()), "{}", kept.0.len());
+        assert_eq!(kept.0.first().map(|e| e.0), Some(0));
+        assert_eq!(filter.requested, 10);
+    }
+
+    /// D-315: a session's extent list is read no longer than this run's plus
+    /// one, so a long list costs no memory and still fails as different.
+    #[test]
+    fn d315_discovery_lists_are_bounded_while_parsed() {
+        let _guard = FilterGuard;
+        LOAD_FILTER.with(|cell| *cell.borrow_mut() = Some(filter(u64::MAX, 2)));
+        let extents: Vec<String> = (0..1000).map(|i| format!("[{i},1]")).collect();
+        let json = format!(
+            "{{\"mode\":\"raw\",\"types\":[\"jpeg\"],\"align\":\"Auto\",\"chunk_size\":1,\
+             \"max_candidates\":1,\"extents\":[{}],\"volumes\":[]}}",
+            extents.join(",")
+        );
+        let parsed: DiscoveryIn = serde_json::from_str(&json).unwrap();
+        drop(LOAD_FILTER.with(|cell| cell.borrow_mut().take()));
+        assert_eq!(parsed.extents.len(), 2);
+        assert_eq!(parsed.types.len(), 1);
     }
 }

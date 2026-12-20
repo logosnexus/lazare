@@ -607,6 +607,7 @@ impl NtfsCtx<'_> {
         if len > 512 * 1024 * 1024 {
             bail!("NTFS: logical read larger than 512 MiB is not supported");
         }
+        self.reads.check_read("NTFS: a metadata stream read", len)?;
         let end = byte_off
             .checked_add(len)
             .context("NTFS: logical read overflow")?;

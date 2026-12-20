@@ -30,11 +30,11 @@ const MAX_DEFERRED: usize = 64;
 const MAX_CACHED: usize = 16_384;
 /// D-259: bytes kept in that cache. 16,384 pages of 64 KiB would be 1 GiB;
 /// the page count is cut so the cache stays within this.
-const MAX_CACHED_BYTES: usize = 64 << 20;
+pub(super) const MAX_CACHED_BYTES: usize = 64 << 20;
 
-/// Pages of `page_len` bytes the read cache may hold.
-fn cache_pages(page_len: usize) -> usize {
-    MAX_CACHED.min((MAX_CACHED_BYTES / page_len.max(1)).max(1))
+/// Pages of `page_len` bytes a read cache of `cap` bytes may hold.
+fn cache_pages(page_len: usize, cap: usize) -> usize {
+    MAX_CACHED.min((cap / page_len.max(1)).max(1))
 }
 
 pub(super) struct SqlitePlan {
@@ -43,6 +43,8 @@ pub(super) struct SqlitePlan {
     pages: u32,
     freelist_trunk: u64,
     auto_vacuum: bool,
+    /// D-312: bytes the placer's page cache may hold.
+    pub(super) cache_bytes: usize,
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u64> {
@@ -98,6 +100,7 @@ impl SqlitePlan {
             pages: h.page_count,
             freelist_trunk: u64::from(h.freelist_trunk),
             auto_vacuum: h.largest_root > 0,
+            cache_bytes: MAX_CACHED_BYTES,
         })
     }
 
@@ -629,7 +632,7 @@ impl Placer<'_, '_, '_> {
         }
         let page: Option<Rc<[u8]>> = self.space.read(at, self.db.page_len()).map(Rc::from);
         let mut cache = self.pages.borrow_mut();
-        if cache.len() < cache_pages(self.db.page_len()) {
+        if cache.len() < cache_pages(self.db.page_len(), self.db.cache_bytes) {
             cache.insert(at, page.clone());
         }
         page
@@ -1149,11 +1152,15 @@ mod tests {
     #[test]
     fn d259_read_cache_is_bounded_in_bytes() {
         for page in [512usize, 1024, 4096, 65_536] {
-            assert!(cache_pages(page) * page <= MAX_CACHED_BYTES, "{page}");
-            assert!(cache_pages(page) >= 1);
+            assert!(
+                cache_pages(page, MAX_CACHED_BYTES) * page <= MAX_CACHED_BYTES,
+                "{page}"
+            );
+            assert!(cache_pages(page, MAX_CACHED_BYTES) >= 1);
         }
-        assert_eq!(cache_pages(1024), MAX_CACHED);
-        assert_eq!(cache_pages(65_536), 1024);
+        assert_eq!(cache_pages(1024, MAX_CACHED_BYTES), MAX_CACHED);
+        assert_eq!(cache_pages(65_536, MAX_CACHED_BYTES), 1024);
+        assert_eq!(cache_pages(4096, 1 << 20), 256);
     }
 
     /// D-256: a header length near `usize::MAX` is a miss, not an overflow.

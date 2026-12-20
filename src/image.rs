@@ -280,6 +280,10 @@ impl ImageSource for PolicySource {
         self.inner.cache_bytes()
     }
 
+    fn retained_bytes(&self, readers: usize) -> u64 {
+        self.inner.retained_bytes(readers)
+    }
+
     fn sector_size(&self) -> u64 {
         self.inner.sector_size()
     }

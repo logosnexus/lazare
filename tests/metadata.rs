@@ -982,9 +982,17 @@ fn ntfs_mft_scan_bound_is_reported() {
     ];
     let index = 100usize;
     insert_record_at(&mut image, 4 * CLUSTER + index * 1024, &attrs, false);
+    // D-307: the volume maps the scan keeps come off --max-memory first.
+    let held: u64 =
+        lazare::fs::detect_all(&common::MemSource::new(image.clone()), image.len() as u64)
+            .unwrap()
+            .volumes
+            .iter()
+            .map(lazare::fs::FsInfo::retained_bytes)
+            .sum();
     let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
         // 200 KiB / 1 KiB records: scan records 0..199 only.
-        opts.max_memory = 200 * 1024;
+        opts.max_memory = 200 * 1024 + held;
     });
     assert!(results.iter().any(|r| r.file.sha256 == sha256(&payload)));
     assert_eq!(stats.mft_unscanned, 4_800);

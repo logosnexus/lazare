@@ -369,3 +369,54 @@ fn d340_reserve_or_stop_ends_at_a_stop_holding_nothing() {
         .unwrap()
         .is_some());
 }
+
+/// D-309: a held charge lowers the most one request can take, so a request
+/// that only fit before it fails at once instead of waiting for memory that
+/// is never given back, and the rest of the pool is still usable.
+#[test]
+fn d309_held_charge_lowers_the_limit_without_counting_twice() {
+    let budget = Arc::new(MemoryBudget::new(1000));
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    let mut held = HeldCharge::new(&budget);
+    assert!(held.try_grow(300, "test").unwrap());
+    assert_eq!(budget.limit(), 700);
+    assert!(matches!(
+        budget.reserve_interruptible(701, "test", &stop),
+        Err(BudgetWaitError::TooLarge(_))
+    ));
+    // Exactly the 700 left fits.
+    budget.reserve_interruptible(700, "test", &stop).unwrap();
+    budget.release(700);
+    assert!(!held.try_grow(701, "test").unwrap());
+    held.shrink_to(100);
+    assert_eq!(budget.limit(), 900);
+    drop(held);
+    assert_eq!(budget.limit(), 1000);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+#[test]
+fn d309_discovery_batch_fits_the_pool() {
+    use crate::scan::candidates::discovery_batch;
+    const MIB: u64 = 1024 * 1024;
+    // A roomy pool keeps the full batch.
+    let (batch, held) = discovery_batch(1024 * MIB, 8, 4 * MIB).expect("fits");
+    assert_eq!(batch, 64);
+    assert!(held <= 768 * MIB);
+    // The documented minimum still scans, one task at a time.
+    let (batch, held) = discovery_batch(12 * MIB, 4, 4 * MIB).expect("fits");
+    assert!(batch >= 1);
+    assert!(held <= 9 * MIB);
+    // A chunk larger than the pool is refused, naming the flags.
+    let error = discovery_batch(4 * MIB, 4, 4 * MIB).expect_err("too large");
+    assert!(error.to_string().contains("--chunk-size"));
+}
+
+/// D-314: the PNG oracle head is charged and shrinks with a small pool.
+#[test]
+fn d314_png_oracle_head_fits_the_pool() {
+    use crate::scan::fragments::png_oracle_cap;
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(png_oracle_cap(&MemoryBudget::new(1024 * MIB)), 8 * MIB);
+    assert_eq!(png_oracle_cap(&MemoryBudget::new(12 * MIB)), 3 * MIB);
+}

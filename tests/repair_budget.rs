@@ -39,10 +39,18 @@ fn run_raw(
 
 /// H-53 follow-up (L1): every object is complete but the file has no
 /// xref/trailer, so `--repair` has to append one. `total` is the exact size.
-fn pdf_without_trailer(total: usize) -> Vec<u8> {
-    let objects: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+///
+/// `extra` small objects come before the stream, so the rebuilt xref (one
+/// 20-byte row per object) is that many rows longer.
+fn pdf_without_trailer(total: usize, extra: usize) -> Vec<u8> {
+    let mut objects = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
           2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
-          3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
+          3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+        .to_vec();
+    for number in 0..extra {
+        objects.extend_from_slice(format!("{} 0 obj\nnull\nendobj\n", number + 5).as_bytes());
+    }
+    let objects = objects.as_slice();
     let tail: &[u8] = b"\nendstream\nendobj\n";
     let header = |length: usize| format!("4 0 obj\n<< /Length {length} >>\nstream\n");
     // The header grows with the number of digits in /Length: iterate to the
@@ -94,7 +102,11 @@ fn repair_that_cannot_fit_the_budget_keeps_the_file_and_does_not_hang() {
     // repair instead of the file, as every other repair failure does. A small
     // complete PDF follows the large one: it is only carved if the permit is
     // still consistent.
-    let big = pdf_without_trailer(16 * 1024 * 1024 - 16);
+    // D-307/D-309: the scan plan and the candidate list are charged before
+    // the working pool, so --max-memory has 4 KiB of headroom over the 16 MiB
+    // carve window, and 800 extra objects make the rebuilt xref (about
+    // 16 KiB) larger than that headroom.
+    let big = pdf_without_trailer(16 * 1024 * 1024 - 16, 800);
     let small = small_complete_pdf();
     let small_offset = big.len() as u64;
     let mut image = big;
@@ -103,7 +115,7 @@ fn repair_that_cannot_fit_the_budget_keeps_the_file_and_does_not_hang() {
     opts.min_size = 1;
     opts.max_size = 32 * 1024 * 1024;
     opts.max_truncated_size = 32 * 1024 * 1024;
-    opts.max_memory = 16 * 1024 * 1024;
+    opts.max_memory = 16 * 1024 * 1024 + 4 * 1024;
     opts.threads = 1;
     opts.repair = true;
     opts.min_score = 0;

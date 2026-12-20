@@ -125,6 +125,13 @@ impl ImageSource for FreeStreamSource<'_> {
         self.backing.cache_bytes()
     }
 
+    fn retained_bytes(&self, readers: usize) -> u64 {
+        self.backing
+            .retained_bytes(readers)
+            .saturating_add((self.extents.capacity() * std::mem::size_of::<Extent>()) as u64)
+            .saturating_add((self.starts.capacity() * std::mem::size_of::<u64>()) as u64)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || offset >= self.len {
             return Ok(0);
