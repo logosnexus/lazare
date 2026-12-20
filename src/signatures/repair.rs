@@ -123,6 +123,9 @@ pub(crate) fn build_plan(
             "MP4 repair is not supported: the sample index cannot be rebuilt".into(),
         )),
         FileType::Rar => Err(RepairError::Rejected("RAR repair is not supported".into())),
+        FileType::Custom => Err(RepairError::Rejected(
+            "custom signatures are not repaired".into(),
+        )),
     }
 }
 
@@ -197,7 +200,9 @@ pub(crate) fn validate(
             "repair rebuilt the ZIP central directory from verified entries and revalidated"
                 .to_string()
         }
-        FileType::Sqlite | FileType::Mp4 | FileType::Rar => "repair revalidated".to_string(),
+        FileType::Sqlite | FileType::Mp4 | FileType::Rar | FileType::Custom => {
+            "repair revalidated".to_string()
+        }
         FileType::Jpeg | FileType::Png => match rows {
             Some((recovered, total)) => {
                 format!("repair cropped to {recovered} of {total} rows")

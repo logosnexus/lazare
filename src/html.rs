@@ -195,6 +195,7 @@ fn group_key(card: &Card<'_>) -> GroupKey {
         FileType::Mp4 => (8, "MP4 videos"),
         FileType::Zip => (9, "ZIP archives"),
         FileType::Rar => (10, "RAR archives"),
+        FileType::Custom => (11, "Custom signatures"),
     };
     GroupKey {
         class,
@@ -422,6 +423,9 @@ fn write_card(out: &mut String, card: &Card<'_>, page_dir: &Path) {
         let _ = write!(out, "<dt>{key}</dt><dd>{}</dd>", escape(&value));
     };
     row("type", file.file_type.label().to_string());
+    if let Some(name) = &file.signature {
+        row("signature", name.clone());
+    }
     row("size", human_size(file.size));
     if let (Some(w), Some(h)) = (file.width, file.height) {
         row("pixels", format!("{w}\u{00D7}{h}"));

@@ -5,6 +5,8 @@
 //! means adding one [`FormatSpec`] and one validator module.
 
 #![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+/// User-defined signatures from `--signatures FILE` (D-410).
+pub mod custom;
 /// JPEG signature analysis and validation.
 pub mod jpeg;
 /// MP4 / ISO base media file analysis and validation (D-142).
@@ -109,6 +111,10 @@ pub enum FileType {
     /// RAR archive, versions 1.5 to 4.x and 5 (D-142).
     #[value(help = "RAR archive (RAR 1.5-4.x and RAR 5)")]
     Rar,
+    /// A user-defined signature from `--signatures FILE` (D-410). Never
+    /// selected by `--types`; the definition's name is in `files[].signature`.
+    #[value(skip)]
+    Custom,
 }
 
 impl FileType {
@@ -136,12 +142,19 @@ impl FileType {
     /// Whether `head` (the first bytes of a file) carries this type's
     /// signature at its offset.
     pub fn matches_head(self, head: &[u8]) -> bool {
-        head.get(self.header_offset()..)
-            .is_some_and(|rest| rest.starts_with(self.header()))
+        // D-410: `custom` has no header of its own; its pass matches each
+        // definition itself.
+        self != FileType::Custom
+            && head
+                .get(self.header_offset()..)
+                .is_some_and(|rest| rest.starts_with(self.header()))
     }
 
     /// Method.
     pub fn spec(self) -> &'static FormatSpec {
+        if self == FileType::Custom {
+            return &CUSTOM_SPEC;
+        }
         FORMATS
             .iter()
             .find(|f| f.file_type == self)
@@ -222,6 +235,8 @@ impl FileType {
             | FileType::Sqlite
             | FileType::Mp4
             | FileType::Rar => true,
+            // D-410: a custom carve is one contiguous run.
+            FileType::Custom => false,
         }
     }
 }
@@ -344,6 +359,18 @@ pub const FORMATS: [FormatSpec; 10] = [
         validation: "block walk, header CRCs; decode: stored-file CRC",
     },
 ];
+
+/// What [`FileType::Custom`] reports as its type (D-410). The name and
+/// extension of each definition travel with its files instead.
+pub const CUSTOM_SPEC: FormatSpec = FormatSpec {
+    file_type: FileType::Custom,
+    ext: "custom",
+    label: "custom",
+    header: &[],
+    header_offset: 0,
+    footer: "as defined",
+    validation: "none (header and footer match only)",
+};
 
 /// The `PdfEofMode` enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum, Default)]
@@ -566,6 +593,7 @@ pub fn base_validity_checks(
                     "every page accounted for by the b-tree walk; row contents were not checked"
                 }
                 FileType::Jpeg | FileType::Png => "payload decoded successfully",
+                FileType::Custom => "content not checked",
             },
         )),
         Validation::Unverified => checks.push(ValidationCheck::new(
@@ -796,6 +824,8 @@ pub(crate) fn analyze_with_limits_meter(
         },
         FileType::Mp4 => mp4::analyze(data, at_limit, work),
         FileType::Rar => rar::analyze(data, at_limit, work),
+        // D-410: custom signatures are carved by their own pass, not here.
+        FileType::Custom => Need::Reject("custom signatures have no analyzer".into()),
     }
 }
 
@@ -1012,6 +1042,7 @@ pub(crate) fn validate_deep_detail_meter(
         FileType::Sqlite => sqlite::validate_meter(data, analysis, limits, work),
         FileType::Mp4 => mp4::validate_meter(data, analysis, limits, work),
         FileType::Rar => rar::validate_meter(data, analysis, limits, work),
+        FileType::Custom => Ok(ValidationDetail::new(Validation::Unverified, Vec::new())),
     }
 }
 

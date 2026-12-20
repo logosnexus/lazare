@@ -267,6 +267,9 @@ pub struct ReportOptions {
     /// D-156 index-guided reassembly was enabled (omitted otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_reassembly: Option<bool>,
+    /// D-412: the `--signatures` file and its definitions (omitted otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_signatures: Option<crate::signatures::custom::CustomSignaturesReport>,
 }
 
 /// Configuration/data structure.
@@ -389,6 +392,8 @@ impl Warning {
                 // D-263: a recovery method the user asked for did not run.
                 | "FRAGMENT_RECOVERY_SKIPPED"
                 | "INDEX_REASSEMBLY_SKIPPED"
+                // D-411: `--signatures` was asked for and not searched.
+                | "CUSTOM_SIGNATURES_SKIPPED"
                 | "OUTPUT_LIMIT"
                 | "OUTPUT_WRITE_FAILED"
                 | "TRUNCATED_TOO_LARGE"
@@ -617,6 +622,10 @@ pub struct CarvedFile {
     /// H-29: zero-filled bytes contributed by sparse runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sparse_bytes: Option<u64>,
+    /// D-412: name of the user-defined signature that produced this carve
+    /// (`type` is then `custom`); omitted for built-in types.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 pub(super) fn is_zero(value: &usize) -> bool {

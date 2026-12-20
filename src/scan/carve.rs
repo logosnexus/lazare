@@ -232,6 +232,7 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         alternatives: None,
         join: None,
         join_alternatives: None,
+        custom: None,
     })
 }
 
@@ -260,7 +261,8 @@ fn initial_carve_len(kind: FileType, hard_limit: u64) -> u64 {
         | FileType::Pptx
         | FileType::Mp4
         | FileType::Zip
-        | FileType::Rar => 64 * 1024,
+        | FileType::Rar
+        | FileType::Custom => 64 * 1024,
     };
     hard_limit.min(preferred)
 }

@@ -61,6 +61,7 @@ pub fn print_results(report: &ScanReport) {
     }
     let rows: Vec<crate::ui::TypeRow> = FileType::all()
         .into_iter()
+        .chain([FileType::Custom])
         .filter_map(|kind| type_row(report, kind))
         .collect();
     crate::ui::results_table(rows);

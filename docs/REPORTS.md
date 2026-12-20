@@ -44,6 +44,10 @@ directories are created with mode `0700` and carved files with mode `0600`
   └─────────────────────────── sequence number
 ```
 
+A carve of a custom signature (`--signatures`) uses the definition's name in
+place of the type and its extension, for example
+`00042_tar-ustar_0000000000a00000.tar`.
+
 Sequence numbers can have gaps after nested files are removed; that is
 expected. Names recovered with `--recover metadata` are reported in the JSON report but
 are never used as output paths.
@@ -96,7 +100,7 @@ The JSON report (schema 2, the default) is described by the published
 | `unreadable_regions[]` | `{offset, len, reason}` for every source range that could not be read. |
 | `internal_errors[]` | A contained panic in one candidate's analysis, with its offset and type. |
 | `interrupted`, `nondeterministic_stop` | Whether Ctrl-C or a wall-clock limit ended the run. |
-| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. A fragment join has `source: joined`, two `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is `png_chunk_crc`, `sqlite_page_walk` or `mp4_nal_walk`. |
+| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. A fragment join has `source: joined`, two `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is `png_chunk_crc`, `sqlite_page_walk` or `mp4_nal_walk`. A custom-signature carve has `type: custom` and the definition's name in `signature`; `options.custom_signatures` records the definition file, its SHA-256 and every definition. |
 
 `--report-schema 1` writes the older schema-1 shape and omits every schema-2
 field. Published fields are never renamed or retyped; new information is only
@@ -124,7 +128,8 @@ jq '.files[] | select(.validity == "suspect") | {path, checks}' report.json
 `offset`, `size`, `carved_size`, `sha256`, `status`, `score`, `width`,
 `height`, `repaired`, `path`, `notes`, `validation`, `validated_bytes`, `lba`,
 `cluster`, `partition_index`, `extent_id`, `allocated`, `source`, `fragments`,
-`validity`, `sha256_original` and `alternatives`. Columns are only ever added
+`validity`, `sha256_original`, `alternatives` and `signature` (the custom
+signature's name, empty for built-in types). Columns are only ever added
 at the end.
 
 ## The output manifest
@@ -137,7 +142,10 @@ Verify the outputs from inside the output directory:
 (cd recovered && sha256sum -c SHA256SUMS)
 ```
 
-On macOS use `shasum -a 256 -c SHA256SUMS`.
+On macOS use `shasum -a 256 -c SHA256SUMS`. `lazare verify recovered` does
+the same check on every platform, refuses paths that leave the directory, and
+with `--report report.json` also compares the report's hashes; see
+[`lazare verify`](USAGE.md#lazare-verify-check-carved-files).
 
 ## The HTML review page
 
@@ -197,6 +205,7 @@ Common warning codes:
 | `TRUNCATED_TOO_LARGE` | A truncated file was longer than `--max-truncated-size` and was not written. With `--recover metadata` the message names the deleted file. A deleted file that `--max-size`, `--max-memory` or `--max-output` shortened never gets it: it is kept as a partial row. |
 | `METADATA_TRUNCATED_BY_LIMITS`, `METADATA_MEMORY_LIMIT` | `--recover metadata` kept only the first bytes of a deleted file because `--max-size` (or `--max-output`) or `--max-memory` was lower than its declared size. One warning per file, up to 32 per code, naming the file and the flag to raise; the row is `partial` with `validity_reason: truncated_by_limits`. |
 | `PARTIAL_AT_EXTENT_END` | A `partial` carve ran to the end of its free extent, which is how a file split into fragments ends. Run again with `--recover metadata` to follow the file system's run list. Informational: it does not change the exit code. |
+| `CUSTOM_SIGNATURES_SKIPPED` | `--verified-only` was given with `--signatures`; custom carves are never `verified`, so none was searched for (exit 3). |
 | `CANDIDATE_PANIC` | One candidate's analysis panicked and was contained; the others continued. |
 | `SESSION_RESUMED`, `SESSION_NOT_SAVED` | A saved discovery session was used, or could not be saved. |
 | `INTERRUPTED` | Ctrl-C stopped the run (exit 4 or 130). |
@@ -214,7 +223,7 @@ with `interrupted: true` and the files already published remain (exit 4). The
    `--examiner`.
 4. Check the exit code and `warnings[]`; treat exit 3 as incomplete.
 5. Use `validity`, not `status`, when you describe how a file was checked.
-6. Verify `SHA256SUMS`, hash the source again and confirm that both hashes
+6. Verify `SHA256SUMS` (`lazare verify OUT --report report.json`), hash the source again and confirm that both hashes
    match.
 7. Record the exact command line and the `tool_info` block from the report.
 

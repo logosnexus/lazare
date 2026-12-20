@@ -98,6 +98,7 @@ fn strip_v2_fields(value: &mut serde_json::Value) {
                 "overwritten_clusters",
                 "metadata_notes",
                 "sparse_bytes",
+                "signature",
             ] {
                 file.remove(key);
             }
@@ -113,7 +114,7 @@ pub fn ndjson_lines(report: &ScanReport) -> Vec<String> {
         .files
         .iter()
         .map(|file| {
-            serde_json::json!({
+            let mut line = serde_json::json!({
                 "event": "finding",
                 "seq": file.seq,
                 "type": file.file_type.label(),
@@ -125,8 +126,12 @@ pub fn ndjson_lines(report: &ScanReport) -> Vec<String> {
                 "score": file.score,
                 "repaired": file.repaired,
                 "path": file.path,
-            })
-            .to_string()
+            });
+            // D-412: only a custom carve names its signature.
+            if let (Some(name), Some(obj)) = (&file.signature, line.as_object_mut()) {
+                obj.insert("signature".into(), name.clone().into());
+            }
+            line.to_string()
         })
         .collect();
     lines.push(
@@ -196,12 +201,12 @@ fn write_csv_rows(report: &ScanReport, w: &mut impl Write) -> Result<()> {
         w,
         "seq,type,offset,size,carved_size,sha256,status,score,width,height,repaired,path,notes,\
          validation,validated_bytes,lba,cluster,partition_index,extent_id,allocated,source,fragments,\
-         validity,sha256_original,alternatives"
+         validity,sha256_original,alternatives,signature"
     )?;
     for f in &report.files {
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             f.seq,
             f.file_type.ext(),
             f.offset,
@@ -232,7 +237,8 @@ fn write_csv_rows(report: &ScanReport, w: &mut impl Write) -> Result<()> {
             ),
             f.validity.as_str(),
             f.sha256_original.as_deref().unwrap_or_default(),
-            f.alternatives.map(|v| v.to_string()).unwrap_or_default()
+            f.alternatives.map(|v| v.to_string()).unwrap_or_default(),
+            csv_escape(f.signature.as_deref().unwrap_or_default())
         )?;
     }
     Ok(())

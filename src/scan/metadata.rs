@@ -800,6 +800,7 @@ fn metadata_carved_file(spec: &MetadataRowSpec<'_>, ctx: &MetadataPassCtx<'_>) -
         },
         metadata_notes: Some(spec.entry.notes.clone()),
         sparse_bytes: Some(spec.entry.sparse_bytes()),
+        signature: None,
     }
 }
 

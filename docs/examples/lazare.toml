@@ -40,6 +40,7 @@
 # align = "none"                      # none | auto | cluster | sector (where a header may start)
 # max-size = "64M"                    # bytes read after a header before giving up
 # pdf-eof = "smart"                   # smart | first | last (which %%EOF ends a PDF)
+# signatures = "docs/examples/signatures.toml"  # also carve these user-defined signatures; unset
 # save-session = "case.session"       # save what discovery found; unset
 # resume = "case.session"             # reuse a saved discovery instead of searching; unset
 
@@ -174,3 +175,26 @@
 # quiet = false                       # only results, warnings and errors
 # verbose = 0
 # log-file = "image.log"              # append a plain copy of the run; unset
+
+# ─── lazare signatures ─────────────────────────────────────────────────────────
+
+[signatures.input]
+# signatures = "docs/examples/signatures.toml"  # check and list this file too; unset
+
+# ─── lazare verify DIR ─────────────────────────────────────────────────────────
+
+[verify.input]
+# report = "report.json"              # also compare with this JSON report's files[]; unset
+# no-manifest = false                 # do not read DIR/SHA256SUMS (needs report)
+
+[verify.check]
+# strict = false                      # also fail on files that nothing lists
+
+[verify.output]
+# json = false                        # NDJSON on stdout
+# verbose = false                     # also list the files that match
+
+# ─── lazare man ────────────────────────────────────────────────────────────────
+
+[man.output]
+# output = "man"                      # write every page into this directory; unset (stdout)

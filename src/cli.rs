@@ -4,6 +4,7 @@ mod args;
 mod config;
 mod image_cmd;
 mod legacy;
+mod tools_cmd;
 
 use crate::fs::{self, FsInfo, PartitionSel};
 use crate::imaging;
@@ -67,10 +68,16 @@ pub fn run() -> Result<i32> {
         Command::Info(args) => info(args),
         Command::Scan(args) => scan(args),
         Command::Image(args) => image_cmd::image(args),
-        Command::Signatures => {
+        Command::Signatures(args) => {
             crate::signatures::print_signatures();
+            if let Some(custom) = &args.custom {
+                crate::signatures::custom::print_custom(custom);
+            }
             Ok(0)
         }
+        Command::Verify(args) => tools_cmd::verify(&args),
+        Command::Completions(args) => tools_cmd::completions(&args),
+        Command::Man(args) => tools_cmd::man(&args),
     }
 }
 
@@ -179,6 +186,17 @@ fn parse_from(
             return Err(scan_command.error(kind, message));
         }
     }
+    if let Command::Signatures(sig) = &mut cli.command {
+        if let Some(path) = &sig.signatures {
+            let loaded = crate::signatures::custom::load(path).map_err(|message| {
+                let mut sub = command
+                    .find_subcommand_mut("signatures")
+                    .map_or_else(Cli::command, std::mem::take);
+                sub.error(clap::error::ErrorKind::InvalidValue, message)
+            })?;
+            sig.custom = Some(loaded);
+        }
+    }
     Ok((cli, notices))
 }
 
@@ -231,7 +249,15 @@ fn ui_config(cli: &Cli) -> ui::Config {
     let mut config = ui::Config {
         color: cli.display.color,
         no_color: cli.display.no_color,
-        no_banner: cli.display.no_banner || matches!(cli.command, Command::Signatures),
+        // D-416: commands whose stdout is data never show the banner.
+        no_banner: cli.display.no_banner
+            || matches!(
+                cli.command,
+                Command::Signatures(_)
+                    | Command::Verify(_)
+                    | Command::Completions(_)
+                    | Command::Man(_)
+            ),
         debug: cli.display.debug,
         verbosity: ui::Verbosity::from_flags(false, 0, cli.display.debug),
         ..ui::Config::default()
@@ -251,7 +277,9 @@ fn ui_config(cli: &Cli) -> ui::Config {
             args.display.verbose,
             &args.display.log_file,
         )),
-        Command::Signatures => None,
+        Command::Signatures(_) | Command::Verify(_) | Command::Completions(_) | Command::Man(_) => {
+            None
+        }
     };
     if let Some((quiet, verbose, log_file)) = display {
         config.log_file.clone_from(log_file);
@@ -456,7 +484,11 @@ fn refuse_log_file_over_inputs(cli: &Cli) -> Result<()> {
     let (source, log, written) = match &cli.command {
         Command::Info(args) => (args.image.as_path(), &args.display.log_file, Vec::new()),
         Command::Image(args) => (args.source(), &args.display.log_file, args.written_files()),
-        Command::Scan(_) | Command::Signatures => return Ok(()),
+        Command::Scan(_)
+        | Command::Signatures(_)
+        | Command::Verify(_)
+        | Command::Completions(_)
+        | Command::Man(_) => return Ok(()),
     };
     let Some(log) = log else {
         return Ok(());
@@ -493,7 +525,9 @@ fn refuse_outputs_on_source_device(cli: &Cli) -> Result<Vec<String>> {
             (Some(log), false) => (args.image.as_path(), vec![("--log-file", log.as_path())]),
             _ => return Ok(Vec::new()),
         },
-        Command::Signatures => return Ok(Vec::new()),
+        Command::Signatures(_) | Command::Verify(_) | Command::Completions(_) | Command::Man(_) => {
+            return Ok(Vec::new())
+        }
     };
     crate::device_guard::refuse_outputs_on_source(&[source], &outputs)
 }
@@ -1022,6 +1056,7 @@ fn build_scan_options(
         metadata: args.metadata,
         metadata_history: history_sources(&args.metadata_history),
         index_reassembly: args.index_reassembly,
+        custom_signatures: args.custom_signatures.clone(),
     };
     let ctx = ScanContext {
         argv: std::env::args_os().map(|arg| argv_text(&arg)).collect(),
@@ -1085,7 +1120,12 @@ fn config_rows(args: &ScanArgs, image: &OpenedImage, volumes: &[FsInfo]) -> Vec<
     } else {
         args.threads.to_string()
     };
-    rows.push(("Signatures".to_string(), types.join(", ")));
+    let mut signatures = types.join(", ");
+    if let Some(custom) = &args.custom_signatures {
+        let names: Vec<&str> = custom.defs.iter().map(|d| d.name.as_str()).collect();
+        signatures.push_str(&format!(" + custom: {}", names.join(", ")));
+    }
+    rows.push(("Signatures".to_string(), signatures));
     rows.push(("Mode".to_string(), mode));
     if !args.recover.is_empty() {
         rows.push(("Recover".to_string(), args.recover_names().join(", ")));

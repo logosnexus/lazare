@@ -14,7 +14,7 @@ else
              fuzz_e01 fuzz_vhd fuzz_vmdk fuzz_split_names fuzz_open_image
              fuzz_fragment_join free_stream fat32_dir ntfs_deleted_mft ntfs_history
              office_sqlite archives_media index_reassembly fuzz_image_reassembly
-             exfat_dir thumbnail session_file config_file)
+             exfat_dir thumbnail session_file config_file signatures_file)
 fi
 LOG_DIR="$ROOT/bench/results/fuzz"
 mkdir -p "$LOG_DIR"

@@ -74,18 +74,23 @@ fn scan_repaired_mode(payload: &[u8], name: &str, mode: &str) -> (Value, Vec<u8>
     assert_eq!(csv.lines().count(), 2, "unexpected CSV rows: {csv}");
     let header = csv.lines().next().unwrap();
     assert!(
-        header.ends_with(",sha256_original,alternatives"),
+        header.ends_with(",sha256_original,alternatives,signature"),
         "CSV must append alternatives after sha256_original: {header}"
     );
     // Notes can contain quoted commas, so the two new numeric/identity columns
     // are read from the end of the row rather than by a naive split index.
     let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
     assert_eq!(
-        row[row.len() - 2],
+        row[row.len() - 3],
         file["sha256_original"].as_str().unwrap_or_default(),
         "CSV sha256_original must match JSON"
     );
-    assert_eq!(row[row.len() - 1], "", "repairs have no alternatives count");
+    assert_eq!(row[row.len() - 2], "", "repairs have no alternatives count");
+    assert_eq!(
+        row[row.len() - 1],
+        "",
+        "a built-in type has no custom signature"
+    );
     (file, carved)
 }
 

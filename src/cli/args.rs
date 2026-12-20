@@ -136,9 +136,26 @@ pub(super) enum Command {
     Scan(ScanArgs),
     /// Copy a source to one raw or E01 image and list what could not be read
     Image(super::image_cmd::ImageArgs),
-    /// Show built-in signatures and validators
+    /// Show built-in signatures and validators, and check a --signatures file
     #[command(disable_help_flag = true)]
-    Signatures,
+    Signatures(SignaturesArgs),
+    /// Hash carved files again and compare them with SHA256SUMS and the report
+    Verify(super::tools_cmd::VerifyArgs),
+    /// Print a shell completion script
+    Completions(super::tools_cmd::CompletionsArgs),
+    /// Write the manual pages
+    Man(super::tools_cmd::ManArgs),
+}
+
+/// `lazare signatures`: the built-in table, and a custom file when given.
+#[derive(Args)]
+pub(super) struct SignaturesArgs {
+    /// Check this custom signature file (as `scan --signatures`) and list it
+    #[arg(help_heading = "Input", long, value_name = "FILE")]
+    pub(super) signatures: Option<PathBuf>,
+    /// The definitions read from `--signatures`, checked at parse time.
+    #[arg(skip)]
+    pub(super) custom: Option<crate::signatures::custom::CustomSignatures>,
 }
 
 /// How the source image is opened; the same for `info`, `scan` and `image`.
@@ -397,6 +414,13 @@ pub(super) struct ScanArgs {
     /// Which %%EOF ends a PDF
     #[arg(help_heading = "Find", display_order = 330, long, value_enum, value_name = "RULE", default_value_t = PdfEofMode::Smart)]
     pub(super) pdf_eof: PdfEofMode,
+    /// Also carve the user-defined signatures in this TOML file
+    #[arg(help_heading = "Find", display_order = 335, long, value_name = "FILE")]
+    pub(super) signatures: Option<PathBuf>,
+    /// The definitions read from `--signatures`, checked by `finish`.
+    #[arg(skip)]
+    pub(super) custom_signatures:
+        Option<std::sync::Arc<crate::signatures::custom::CustomSignatures>>,
     /// Save the candidates found by discovery so a later run can skip it
     #[arg(
         help_heading = "Find",
@@ -683,7 +707,17 @@ impl ScanArgs {
         &mut self,
         matches: &ArgMatches,
     ) -> Result<(), (clap::error::ErrorKind, String)> {
-        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        use clap::error::ErrorKind::{ArgumentConflict, InvalidValue, MissingRequiredArgument};
+        if let Some(path) = &self.signatures {
+            if self.report_schema == 1 {
+                return Err((
+                    ArgumentConflict,
+                    "--signatures needs report schema 2: schema 1 has no `custom` type".to_string(),
+                ));
+            }
+            let loaded = crate::signatures::custom::load(path).map_err(|e| (InvalidValue, e))?;
+            self.custom_signatures = Some(std::sync::Arc::new(loaded));
+        }
         let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
         self.recover.sort_unstable();
         self.recover.dedup();

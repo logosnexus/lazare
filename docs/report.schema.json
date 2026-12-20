@@ -218,7 +218,35 @@
         "image_reassembly": { "type": "boolean", "description": "Experimental JPEG/PNG reassembly by boundary continuity was enabled (omitted otherwise)" },
         "free_stream": { "type": "boolean", "description": "Free-space stream pass was enabled (omitted otherwise)" },
         "metadata": { "type": "boolean", "description": "Deleted-metadata pass was enabled (omitted otherwise)" },
-        "metadata_history": { "type": "array", "items": { "enum": ["logfile", "usn", "vss"] }, "description": "NTFS history sources the deleted-metadata pass also read (omitted unless that pass read any)" }
+        "metadata_history": { "type": "array", "items": { "enum": ["logfile", "usn", "vss"] }, "description": "NTFS history sources the deleted-metadata pass also read (omitted unless that pass read any)" },
+        "custom_signatures": {
+          "type": "object",
+          "description": "The --signatures file and its definitions (omitted otherwise)",
+          "required": ["file", "sha256", "definitions"],
+          "additionalProperties": false,
+          "properties": {
+            "file": { "type": "string", "description": "The file as given on the command line" },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the file's bytes" },
+            "definitions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name", "extension", "header", "header_offset", "require_footer", "max_size"],
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string" },
+                  "extension": { "type": "string" },
+                  "description": { "type": "string" },
+                  "header": { "type": "string", "description": "Header bytes in hex; ?? is a wildcard byte" },
+                  "header_offset": { "type": "integer", "minimum": 0 },
+                  "footer": { "type": "string", "description": "Footer bytes in hex, when defined" },
+                  "require_footer": { "type": "boolean" },
+                  "max_size": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "volume": {
@@ -351,7 +379,7 @@
       "additionalProperties": false,
       "properties": {
         "seq": { "type": "integer", "minimum": 1 },
-        "type": { "enum": ["jpeg", "png", "pdf", "docx", "xlsx", "sqlite", "pptx", "mp4", "zip", "rar"] },
+        "type": { "enum": ["jpeg", "png", "pdf", "docx", "xlsx", "sqlite", "pptx", "mp4", "zip", "rar", "custom"], "description": "custom: a user-defined signature from --signatures; signature names it" },
         "offset": { "type": "integer", "minimum": 0 },
         "size": { "type": "integer", "minimum": 0 },
         "carved_size": { "type": "integer", "minimum": 0 },
@@ -394,7 +422,8 @@
         "contiguous_assumed": { "type": "boolean", "description": "FAT clusters were assumed contiguous" },
         "overwritten_clusters": { "type": "integer", "minimum": 0, "description": "Clusters/runs marked allocated after deletion" },
         "metadata_notes": { "type": "array", "items": { "type": "string" }, "description": "Stable notes from the deleted-metadata parser" },
-        "sparse_bytes": { "type": "integer", "minimum": 0, "description": "Zero-filled bytes contributed by sparse NTFS runs" }
+        "sparse_bytes": { "type": "integer", "minimum": 0, "description": "Zero-filled bytes contributed by sparse NTFS runs" },
+        "signature": { "type": "string", "description": "Name of the user-defined signature (--signatures) that produced a custom carve; omitted for built-in types" }
       }
     }
   }

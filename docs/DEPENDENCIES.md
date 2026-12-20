@@ -12,6 +12,8 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 | `anstream` | 1.0.1 | Colour-aware writer for the terminal UI: strips escape sequences when colour is off, enables VT or translates to the console API on Windows (D-126); already in the tree through clap | MIT OR Apache-2.0 |
 | `anstyle` | 1.0.15 | Style values (colour, bold) rendered by the terminal UI (D-126); already in the tree through clap | MIT OR Apache-2.0 |
 | `clap` (derive) | 4.6.10 | Argument parsing, `--help`, enum values | MIT OR Apache-2.0 |
+| `clap_complete` | 4.6.12 | Shell completion scripts of `lazare completions`, generated from the clap command (D-416) | MIT OR Apache-2.0 |
+| `clap_mangen` | 0.3.4 | Manual pages of `lazare man`, generated from the clap command; brings `roff` 1.1.1 (D-416) | MIT OR Apache-2.0 |
 | `ctrlc` | 3.5.4 | Cooperative SIGINT/Ctrl-C handler for scans (H-28) | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | CRC-32 of PNG chunks and ZIP/RAR entries | MIT OR Apache-2.0 |
 | `flate2` | 1.1.11 | Inflate PNG IDAT and deflated ZIP entries when validating | MIT OR Apache-2.0 |
@@ -48,13 +50,13 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 
 ## Transitive
 
-- Runtime on Linux: **67 packages** (including `lazare`), counted with
+- Runtime on Linux: **70 packages** (including `lazare`), counted with
   `cargo tree --locked -e normal -p lazare --prefix none` with duplicates
   removed (`sed 's/ (\*)//' | sort -u`), using cargo 1.100.1 on
-  x86_64-unknown-linux-gnu; 82 with `--target all`. They include the clap/anstyle, ctrlc/nix,
+  x86_64-unknown-linux-gnu; 85 with `--target all`. They include the clap/anstyle, ctrlc/nix,
   rayon/crossbeam, sha2/md-5/sha1/digest, serde, flate2/miniz_oxide and
   jpeg-decoder groups.
-- Root workspace (runtime, dev and every target): 107 packages in
+- Root workspace (runtime, dev and every target): 110 packages in
   `cargo metadata --locked`. The separate `fuzz/` workspace is not included
   in that count.
 - `ctrlc` is maintained in the `Detegr/rust-ctrlc` repository and declares

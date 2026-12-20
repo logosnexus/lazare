@@ -16,6 +16,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and checks an E01's stored hashes without writing an image. Exit status 5
   says the data differs from the stored hash.
 - E01 images written by `lazare image` also store SHA-1 (`digest` section).
+- **Custom signatures:** `lazare scan --signatures FILE` also carves the
+  file types defined in a TOML file (header bytes with `??` wildcards, an
+  optional offset, an optional footer and a required size limit). These
+  carves have the new type `custom`, are never called `verified`, and carry
+  the definition's name in the report's `signature` field, a new last CSV
+  column `signature`, and `options.custom_signatures` (file, SHA-256 and
+  definitions). `lazare signatures --signatures FILE` checks a file and lists
+  its definitions. An example is `docs/examples/signatures.toml`.
+- **`lazare verify DIR`** re-hashes carved files against the run's
+  `SHA256SUMS` and, with `--report`, the report's `files[]`, and exits 5 when
+  a file is changed, missing, unreadable, listed differently by the two, or
+  (with `--strict`) unlisted. `--json` prints
+  one line per file and a summary.
+- **`lazare completions SHELL`** prints a completion script for bash, zsh,
+  fish, PowerShell or elvish, and **`lazare man`** prints the manual page or,
+  with `--output DIR`, writes one page per command.
+- Library: `FileType::Custom`, `ScanOptions::custom_signatures`,
+  `CarvedFile::signature` and `ReportOptions::custom_signatures`.
 
 ### Fixed
 

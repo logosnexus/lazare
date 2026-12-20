@@ -1,0 +1,51 @@
+# Example custom signatures for `lazare scan --signatures FILE` (D-410).
+#
+#   lazare signatures --signatures signatures.toml        # check and list them
+#   lazare scan disk.img -o recovered --signatures signatures.toml
+#
+# One [[signature]] table per format. A custom carve is one contiguous run of
+# the image: from the header (minus header-offset) to the end of the footer,
+# or, without a footer, the first max-size bytes (lowered by --max-size and
+# --max-truncated-size). Nothing inside the file is parsed, so a custom carve
+# is never `verified`: `structural` when its footer was found, `partial`
+# otherwise. See docs/USAGE.md, "Custom signatures".
+#
+# Keys:
+#   name            required; a-z, 0-9, '-' and '_', at most 32; not a built-in type
+#   extension       required; letters and digits, at most 16; the output file's extension
+#   description     optional text, at most 200 characters
+#   header          required; 2 to 64 hex bytes, `??` matches any byte, the first two are fixed
+#   header-offset   optional; bytes from the file start to the header, 0 to 4096 (default 0)
+#   footer          optional; 2 to 64 hex bytes, no `??`
+#   require-footer  optional; true drops a header whose footer is not found (default false)
+#   max-size        required; the most bytes one carve takes (a size such as "16M" or bytes)
+
+[[signature]]
+name = "gif"
+extension = "gif"
+description = "GIF 87a/89a image"
+header = "47 49 46 38 ?? 61"
+footer = "00 3B"
+max-size = "16M"
+
+[[signature]]
+name = "7z"
+extension = "7z"
+description = "7-Zip archive (no footer: the carve is a prefix)"
+header = "37 7A BC AF 27 1C"
+max-size = "64M"
+
+[[signature]]
+name = "wav"
+extension = "wav"
+description = "RIFF WAVE audio"
+header = "52 49 46 46 ?? ?? ?? ?? 57 41 56 45"
+max-size = "64M"
+
+[[signature]]
+name = "tar-ustar"
+extension = "tar"
+description = "POSIX tar: `ustar` sits 257 bytes into the first header block"
+header = "75 73 74 61 72"
+header-offset = 257
+max-size = "64M"
