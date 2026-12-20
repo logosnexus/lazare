@@ -7516,3 +7516,128 @@ cannot drift from the options. This adds `clap_complete` and `clap_mangen`
 rather than hand-written scripts. `lazare man` prints lazare(1); with
 `--output DIR` it writes `lazare.1` and one `lazare-COMMAND.1` per command,
 each atomically and owner-only like other outputs.
+## D-370. Read ext2, ext3 and ext4 (2026-12-20)
+
+Feature request (2026-12-20): ext4 was scanned raw, so live files were carved
+again and nothing was known of deleted ones. The kind comes from the feature
+flags: no journal and no ext4-only feature is ext2, a journal without one is
+ext3, anything else ext4. Free space comes from the block bitmaps, and the
+cluster numbers in the report count from block 0 (the bigalloc cluster where
+there is one). APFS was dropped from the request; XFS follows separately.
+
+## D-371. Validate the superblock geometry before any read (2026-12-20)
+
+Every superblock field that sizes a later read or allocation is checked: the
+block size (1 KiB to 64 KiB), the cluster size, blocks and inodes per group,
+the inode size, the first data block and the block count. A volume of more
+than 2^20 groups (128 TiB at 4 KiB blocks) is refused, since its descriptors
+are kept, about 40 bytes each. An unknown incompatible feature and an
+external journal device are refused, as the kernel refuses them.
+
+## D-372. Detect ext at byte 1024 and check its checksums (2026-12-20)
+
+The superblock leaves the first sector to the boot code, so detection reads
+byte 1024 after the FAT and NTFS probes fail. With `metadata_csum` the
+superblock, descriptors, bitmaps, inodes, extent blocks and directory blocks
+carry CRC32C; with `gdt_csum` the descriptors carry CRC16. A bad superblock
+checksum refuses the volume; a bad descriptor or bitmap makes its group count
+as in use; a bad inode or extent block is noted on the entry. A bare ext magic
+with no valid superblock is still named as a volume Lazare cannot read.
+
+## D-373. Stream the block bitmaps group by group (2026-12-20)
+
+No whole-volume bitmap is held: each group's bitmap is read, turned into
+merged free extents and dropped, under the existing cap on free extents. A
+`BLOCK_UNINIT` group's bitmap is computed as the kernel does
+(`ext4_init_block_bitmap`): only its superblock backup, descriptor table and,
+outside `flex_bg`, its own bitmaps and inode table are in use. The free
+extents match `dumpe2fs` on nine fixtures: ext2, ext3, ext4 at 1 KiB and
+4 KiB blocks, `meta_bg`, bigalloc, uninitialised groups, a volume left dirty
+and two `debugfs` deletions.
+
+## D-374. Replay a dirty volume's journal in memory (2026-12-20)
+
+A volume with `needs_recovery` set was not unmounted cleanly, so its bitmaps
+on disk are older than the journal. Committed transactions are read from the
+jbd2 log (v2 and v3 tags, revoke records, escaped blocks, the fast-commit
+area left out) and laid over the disk reads; nothing is written. At most
+256 MiB of log is read. A journal that cannot be read, or an external one, is
+named in the details, and free space is then as last written.
+
+## D-375. What an ext volume keeps unread (2026-12-20)
+
+Encrypted files are skipped, since their bytes are not the file. Inline data
+up to 60 bytes is returned whole from the inode. Directories that are
+encrypted or hold inline data are not searched for names. An extent tree
+deeper than five levels, or a map of more than 4096 tree or indirect blocks,
+is cut and the entry noted `ext4_block_map_incomplete`.
+
+## D-376. Fall back to a backup superblock (2026-12-20)
+
+When nothing is found at byte 1024, group 1's backup is tried for each block
+size, with the default group of `8 × block size` blocks and then smaller
+power-of-two groups down to 256 (`mke2fs -g`); a candidate counts only when
+its own block size, group size and group number agree. The kernel does not
+rewrite backup descriptors, so through a backup the primary descriptor table
+is preferred wherever a descriptor checksum proves it right; a group known
+only from the stale backup that says it was never used counts as in use. The
+details name the backup.
+
+## D-377. Read extent trees and indirect maps with bounds (2026-12-20)
+
+Extent nodes are checked for their magic, entry count, depth (at most five)
+and tail checksum; indirect blocks are walked to three levels. Every run is
+checked against the volume, uninitialised extents read as zeros, and at most
+4096 tree or indirect blocks are read for one file.
+
+## D-378. Scan the journal for every committed transaction (2026-12-20)
+
+The log is read as a ring from its first block. A transaction counts only
+when its descriptor and commit blocks carry the same sequence at the places
+the tags imply, no data block slot holds the journal magic, and a commit
+closes it; with v3 checksums each tag's CRC32C must match its block. The scan
+starts at the header whose predecessor in the ring has another sequence, so
+an old transaction behind the head is not read as new. At most 65,536
+transactions and 2^20 block copies are kept.
+
+## D-379. Gather names from directory blocks and their slack (2026-12-20)
+
+A directory entry removed by the kernel is merged into the record before it,
+so its name stays in that record's slack. Directory blocks are walked
+breadth first from the root, live records and the names in slack both taken,
+with the checksum tail skipped; journal copies of directory blocks are read
+the same way. A name is checked against the inode count and kept only for
+the inode it names.
+
+## D-380. Recover deleted inodes from journal copies (2026-12-20)
+
+The kernel clears a deleted file's extents and size, so the inode table holds
+nothing to read. The journal often keeps an older copy of the inode table
+block, from before the deletion: each committed copy is decoded, the newest
+copy whose inode is free now and still has a map is used, and its blocks are
+read only if the bitmap shows them free and the first bytes are a known
+signature. Such entries have `metadata_source` `ext4_journal_inode` and the
+note `ext4_inode_from_journal`.
+
+## D-381. Recover deleted inodes that kept their map (2026-12-20)
+
+A deletion made with `debugfs` leaves the map
+in place. The inode table is scanned, within `max_mft_scan_bytes`, for free
+inodes with a map; they have `metadata_source` `ext4_inode`. The scan reports
+through the same warning codes as the `$MFT` scan when it is cut short.
+
+## D-382. Hostile ext volumes: tests and fuzz targets (2026-12-20)
+
+On-disk data is untrusted. Tests cut each fixture at eleven lengths, flip
+bytes in 216 copies with a fixed seed, and set six superblock fields to
+impossible values with the checksum kept right; each must parse or be refused
+without a panic, read nothing outside the image and finish in seconds. Two
+fuzz targets, `ext4_volume` (detection, free space and replay) and
+`ext4_metadata` (deleted-file recovery), run with the others, seeded with
+small `mke2fs` images.
+
+## D-383. The CLI scans ext volumes end to end (2026-12-20)
+
+`lazare scan` on an ext4 image reports the volume, scans its free space by
+default and, with `--recover=metadata`, writes every deleted file of the
+fixture byte for byte under its original name in the report.

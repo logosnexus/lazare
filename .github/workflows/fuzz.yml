@@ -44,7 +44,8 @@ jobs:
            fuzz_e01, fuzz_vhd, fuzz_vmdk, fuzz_split_names, fuzz_open_image,
            fuzz_fragment_join, free_stream, fat32_dir, exfat_dir, ntfs_deleted_mft, ntfs_history,
            office_sqlite, archives_media, index_reassembly, fuzz_image_reassembly,
-           thumbnail, session_file, config_file, signatures_file]
+           thumbnail, session_file, config_file, signatures_file, ext4_volume,
+           ext4_metadata]
     env:
       FUZZ_SECONDS: >-
         ${{ github.event_name == 'workflow_dispatch' && inputs.seconds

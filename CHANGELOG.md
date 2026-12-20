@@ -34,6 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with `--output DIR`, writes one page per command.
 - Library: `FileType::Custom`, `ScanOptions::custom_signatures`,
   `CarvedFile::signature` and `ReportOptions::custom_signatures`.
+- ext2, ext3 and ext4 volumes are read: their free space comes from the block
+  bitmaps (journal replayed in memory when the volume was not cleanly
+  unmounted, backup superblock when the primary is gone), and
+  `--recover metadata` returns deleted files from the inode table and from
+  older inode copies in the journal, with names from their directories.
 
 ### Fixed
 

@@ -162,7 +162,7 @@ names.
 | Mode | Reads | Use it for |
 |---|---|---|
 | `auto` (default) | `unallocated` when a supported filesystem is found, otherwise `raw` | Everyday recovery |
-| `unallocated` | Free clusters of every selected FAT12/16/32, exFAT or NTFS volume | Deleted files only; fails if no filesystem is found |
+| `unallocated` | Free clusters of every selected FAT12/16/32, exFAT, NTFS or ext2/3/4 volume | Deleted files only; fails if no filesystem is found |
 | `raw` | The whole image | Unknown or damaged filesystems, comparison runs |
 | `allocated` | The complement of the free extents | Auditing files that still exist |
 
@@ -354,7 +354,9 @@ name (`--history-sources`, `--fragment-*`); giving it without the method is a
 usage error (exit 2), not a silent no-op.
 
 - **`--recover metadata`** recovers deleted directory entries: names, sizes and times
-  from FAT12/16/32, exFAT and NTFS (`$MFT`, including `$ATTRIBUTE_LIST`). It
+  from FAT12/16/32, exFAT and NTFS (`$MFT`, including `$ATTRIBUTE_LIST`), and
+  deleted ext2/3/4 inodes, read from the inode table or, when the kernel has
+  cleared the block map, from older copies of the inode in the journal. It
   annotates carved files and can add files the carver missed. Recovered names
   are reported, never used as output paths. NTFS run lists give the exact
   fragments, so this is the way to recover a large file that is split into

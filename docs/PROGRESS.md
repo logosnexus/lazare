@@ -5174,3 +5174,26 @@ Not changed: the Option allocation paths in joins.rs and gap.rs (left to the
 --max-memory work, D-306 to D-339), the VMDK extent cap.
 ```
 
+### ext2, ext3 and ext4 — D-370 to D-383 (2026-12-20, branch `feat/ext4`)
+
+```text
+Request: the feature list of 2026-12-20 (ext4/APFS); APFS dropped by James,
+XFS to follow in its own branch.
+Reader: D-370 kinds and free space from block bitmaps, D-371 geometry checks
+and the group cap, D-372 detection at byte 1024 and CRC32C/CRC16 checks,
+D-373 bitmaps streamed per group with BLOCK_UNINIT computed, D-374 jbd2
+replay in memory, D-375 encrypted and inline data, D-376 backup superblock
+and stale backup descriptors, D-377 extent trees and indirect maps, D-378
+journal transaction scan, D-379 names from directory slack.
+Recovery: D-380 deleted inodes from journal copies, D-381 deleted inodes
+that kept their map.
+Tests: tests/ext4.rs on nine fixtures made by scripts/make_ext4_fixtures.sh
+(mke2fs 1.47, Linux 6.18 kernel deletions, dumpe2fs free-space oracle):
+d373_* free space equals dumpe2fs, d374_* dirty volume, d376_* backup
+superblock, d380_* and d381_* deleted files byte-exact with names, d382_*
+truncated, mutated and hostile superblocks, d383_* the CLI. Unit tests in
+src/fs/ext4/*. Fuzz targets ext4_volume and ext4_metadata (D-382), 90 s each
+locally without a finding.
+Not done: APFS (dropped), XFS (next branch), external journal devices,
+encrypted files.
+```

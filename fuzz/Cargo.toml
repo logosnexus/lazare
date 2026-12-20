@@ -195,3 +195,17 @@ path = "fuzz_targets/signatures_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ext4_volume"
+path = "fuzz_targets/ext4_volume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext4_metadata"
+path = "fuzz_targets/ext4_metadata.rs"
+test = false
+doc = false
+bench = false

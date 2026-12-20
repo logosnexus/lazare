@@ -390,12 +390,10 @@ impl Superblock {
 
     /// Block of the `nr`-th group-descriptor block (`descriptor_loc`).
     pub fn descriptor_block(&self, nr: u64) -> u64 {
-        if !self.has(INCOMPAT_META_BG) || nr < self.first_meta_bg {
-            if self.backup_group > 0 {
-                return self
-                    .group_first_block(self.backup_group)
-                    .saturating_add(nr + 1);
-            }
+        if self.backup_group > 0 && (!self.has(INCOMPAT_META_BG) || nr < self.first_meta_bg) {
+            return self
+                .group_first_block(self.backup_group)
+                .saturating_add(nr + 1);
         }
         self.primary_descriptor_block(nr)
     }
