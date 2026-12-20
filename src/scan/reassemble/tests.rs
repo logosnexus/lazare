@@ -97,6 +97,26 @@ fn d260_zip_directories_are_charged_to_the_memory_budget() {
     assert!(row_at(&rows, head).is_none());
 }
 
+/// D-302: the reassembled bytes are judged under `--max-work-per-candidate`;
+/// a budget smaller than the checks needs leaves the file unplaced and is
+/// named in the stage's warning.
+#[test]
+fn d302_the_judge_is_charged_to_the_work_budget() {
+    let file = fixture("d137_pydocx.docx");
+    let (image, head) = scatter(&file, 512, &[0, 14, 29, 45, 61], &[3, 0, 4, 1, 2], 3);
+    let work = file.len() as u64 + 16;
+    let (rows, errors, warnings) =
+        reassemble_in_memory_limits(&image, 512, &[(head, FileType::Docx)], 64 << 20, work);
+    assert!(errors.is_empty());
+    assert!(row_at(&rows, head).is_none());
+    assert!(
+        warnings
+            .iter()
+            .any(|w| format!("{w:?}").contains("--max-work-per-candidate")),
+        "{warnings:?}"
+    );
+}
+
 #[test]
 fn d156_docx_with_zeroed_gaps_is_verified() {
     // A zeroed gap inflates as one literal repeated: the stream has to stop

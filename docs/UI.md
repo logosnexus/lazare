@@ -129,7 +129,8 @@ prints the map document on stdout instead of NDJSON; `-q`, `-v` and
 and `warning[IMAGE_E01_PADDED]` when the source is not whole sectors.
 
 **`--json`** lines are built from the final report (exactly its `files[]`,
-free-stream and metadata results included) and printed after the scan:
+free-stream and metadata results included) and printed after the scan. A run
+that `--on-read-error abort` stops prints the lines of its partial report:
 
 ```
 {"event":"finding","offset":4096,"path":"00001_png_0000000000001000.png","repaired":false,"score":100,"seq":1,"sha256":"9f60...b934","size":2678,"status":"complete","type":"PNG","validity":"structural"}

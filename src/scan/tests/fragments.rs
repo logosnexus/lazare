@@ -27,7 +27,7 @@ fn footer_scan_stops_at_head_window() {
         &[FileType::Jpeg],
         &ScanOptions::default(),
         &budget,
-        window,
+        &FooterBounds::up_to(&[(0, window)]),
         None,
     )
     .unwrap();
@@ -47,7 +47,7 @@ fn footer_scan_stops_at_head_window() {
         &[FileType::Jpeg],
         &ScanOptions::default(),
         &budget,
-        len,
+        &FooterBounds::up_to(&[(0, len)]),
         None,
     )
     .unwrap();
@@ -273,4 +273,61 @@ impl ImageSource for CountingSource {
         self.max_read_end.fetch_max(end, Ordering::SeqCst);
         Ok(take)
     }
+}
+
+/// D-291: the footer scan reads only the chunks that meet a head's window,
+/// and a JPEG end marker that straddles two 1 MiB chunks is found.
+#[test]
+fn d291_footer_scan_uses_the_windows_and_finds_straddling_markers() {
+    let mib = 1024 * 1024u64;
+    let len = 8 * mib;
+    let mut data = vec![0u8; len as usize];
+    // FF in the last byte of chunk 6, D9 in the first byte of chunk 7.
+    let marker = 7 * mib - 1;
+    data[marker as usize..marker as usize + 2].copy_from_slice(&[0xFF, 0xD9]);
+    // A marker before the window must not be read at all.
+    data[1024..1026].copy_from_slice(&[0xFF, 0xD9]);
+    let source = CountingSource::new(data);
+    let extents = [Extent { offset: 0, len }];
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let windows = [(6 * mib + 10, len)];
+    let found = find_footers(
+        &source,
+        &extents,
+        &[FileType::Jpeg],
+        &ScanOptions::default(),
+        &budget,
+        &FooterBounds {
+            windows: &windows,
+            deadline: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(found[&FileType::Jpeg], vec![marker + 2]);
+    // Chunks 6 and 7 only: two reads, none of the first six chunks.
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+
+    // An expired fragment deadline ends the scan before the first chunk.
+    let source = CountingSource::new(vec![0u8; len as usize]);
+    let found = find_footers(
+        &source,
+        &extents,
+        &[FileType::Jpeg],
+        &ScanOptions::default(),
+        &budget,
+        &FooterBounds {
+            windows: &windows,
+            deadline: Some(Instant::now()),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(found[&FileType::Jpeg].is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+        merge_windows(vec![(10, 20), (0, 5), (15, 30), (40, 40), (30, 35)]),
+        vec![(0, 5), (10, 35)]
+    );
 }

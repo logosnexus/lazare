@@ -470,6 +470,8 @@ fn find_eofs(data: &[u8], work: Option<&WorkMeter>) -> Result<Vec<EofCandidate>,
                 end += 1;
             }
         }
+        // D-269: the startxref window and the bounded target check are work.
+        charge((p.min(4096) + STARTXREF_TOKEN_WINDOW) as u64)?;
         let (startxref, xref_target) = find_startxref(data, p);
         let objects = obj_offsets.partition_point(|&off| off < end) as u32;
         let has_root = first_root.is_some_and(|r| r < end);
@@ -739,7 +741,18 @@ fn find_startxref(data: &[u8], eof_pos: usize) -> (Option<u64>, bool) {
     }
 }
 
-fn looks_like_xref_or_obj(data: &[u8], mut pos: usize) -> bool {
+/// D-269: how far past a `startxref` target the xref/object token check
+/// looks. A real target is the `xref` keyword or an `N G obj` header after at
+/// most a little whitespace; a crafted run of whitespace must not be walked
+/// once per `%%EOF` candidate.
+const STARTXREF_TOKEN_WINDOW: usize = 256;
+
+fn looks_like_xref_or_obj(data: &[u8], pos: usize) -> bool {
+    let end = pos.saturating_add(STARTXREF_TOKEN_WINDOW).min(data.len());
+    let Some(data) = data.get(..end) else {
+        return false;
+    };
+    let mut pos = pos;
     while pos < data.len() && data.get(pos).is_some_and(u8::is_ascii_whitespace) {
         pos += 1;
     }
@@ -1284,5 +1297,22 @@ mod tests {
         );
         let whole = assert_every_final_prefix_matches_the_whole(&d);
         assert!(whole.starts_with(&format!("end={} ", d.len())), "{whole}");
+    }
+
+    /// D-269 (F1): every `%%EOF` candidate charges its startxref window, and
+    /// the target check looks only a short way past the target, so a run of
+    /// whitespace followed by thousands of footers meets the work budget.
+    #[test]
+    fn d269_startxref_targets_are_bounded_and_metered() {
+        let mut data = b"%PDF-1.4\n".to_vec();
+        data.extend(std::iter::repeat_n(b' ', 64 * 1024));
+        for i in 0..512 {
+            data.extend_from_slice(format!("startxref\n{}\n%%EOF\n", 9 + i).as_bytes());
+        }
+        assert!(!looks_like_xref_or_obj(&data, 9));
+        let tight = WorkMeter::new(64 * 1024);
+        assert!(find_eofs(&data, Some(&tight)).is_err());
+        let ample = WorkMeter::new(64 << 20);
+        assert_eq!(find_eofs(&data, Some(&ample)).unwrap().len(), 512);
     }
 }

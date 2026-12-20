@@ -592,3 +592,42 @@ fn d240_damaged_volume_section_is_refused() {
     let err = open_image(&e01, InputFormat::E01).err().expect("refused");
     assert!(format!("{err:#}").contains("Adler-32"), "{err:#}");
 }
+
+/// D-297: `--json` prints the partial report's summary line when the run
+/// aborts on an unreadable range, as it prints the final report's.
+#[test]
+fn d297_json_lines_are_printed_on_an_abort() {
+    let dir = tmp_dir("d297_e01_short_abort_json");
+    let image = short_compressed_chunk_e01(&dir);
+    let output = dir.join("out");
+    let report = dir.join("report.json");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .args([
+            "scan",
+            image.to_str().unwrap(),
+            "--input-format",
+            "e01",
+            "--mode",
+            "raw",
+            "--no-fs",
+            "--min-size",
+            "1",
+            "--on-read-error",
+            "abort",
+            "--json",
+            "--json-report",
+            report.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("\"event\":\"summary\"")),
+        "stdout: {stdout}"
+    );
+}

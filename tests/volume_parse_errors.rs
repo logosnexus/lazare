@@ -151,3 +151,41 @@ fn info_reports_the_specific_parse_cause_and_exits_one() {
     );
     assert!(console.contains("$MFT"), "stderr: {console}");
 }
+
+/// D-295: `info` warns about a volume that failed to parse and exits 3, as
+/// `scan` does, instead of listing only the good one and exiting 0.
+#[test]
+fn d295_info_reports_volumes_that_failed_to_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("two-volumes.img");
+    let fat = fat32_volume_sectors(2048);
+    let ntfs = broken_ntfs_volume(2048);
+    fs::write(
+        &image,
+        mbr_image(&[(2048, 0x0C, &fat), (4096, 0x07, &ntfs)]),
+    )
+    .unwrap();
+    let out = run(&["info", image.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warning[VOLUME_PARSE_FAILED]"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+/// D-294: a volume label read from the image cannot write a terminal escape
+/// sequence through `info`; it is shown as `\xNN`.
+#[test]
+fn d294_info_escapes_control_characters_of_the_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut volume = fat32_volume_sectors(2048);
+    volume[0x47..0x52].copy_from_slice(b"\x1b]0;PWNED\x07A");
+    let image = dir.path().join("label.img");
+    fs::write(&image, &volume).unwrap();
+    let out = run(&["info", image.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!text.contains('\u{1b}'), "stdout: {text}");
+    assert!(text.contains("\\x1b]0;PWNED\\x07A"), "stdout: {text}");
+}

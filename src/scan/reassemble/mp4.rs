@@ -15,6 +15,17 @@ const MAX_HOPS: usize = 64;
 const MAX_SAMPLES: usize = 4_000_000;
 /// Largest `moov` box read.
 const MAX_MOOV: u64 = 64 * 1024 * 1024;
+/// D-282: the bytes of one sample read to check its NAL prefix. The check
+/// accepts a prefix, so a huge declared sample costs no more than this.
+const MAX_SAMPLE_CHECK: u64 = 1024 * 1024;
+
+/// Whether a sample lies inside the media payload, with checked arithmetic.
+fn sample_inside(s: &SampleAt, media_start: u64, media_end: u64) -> bool {
+    s.offset >= media_start
+        && s.offset
+            .checked_add(s.size)
+            .is_some_and(|end| end <= media_end)
+}
 
 pub(super) struct Mp4Plan {
     len: u64,
@@ -172,9 +183,9 @@ pub(super) fn plan(space: &Space<'_>, head: u64, deadline: Instant) -> Option<Mp
         }
         let bytes = space.read(head + moov.start, usize::try_from(moov.size).ok()?)?;
         let samples = sample_layout(&bytes, MAX_SAMPLES, None).ok()??;
-        if samples
+        if !samples
             .iter()
-            .any(|s| s.offset < media_start || s.offset + s.size > media_end)
+            .all(|s| sample_inside(s, media_start, media_end))
         {
             return None;
         }
@@ -207,7 +218,10 @@ fn tail_plan(
     let skip = |start: u64| start >= head && start < head_end && start - head < media_end.min(room);
     let hit = |window: &[u8]| moov_len(window).is_some();
     let places = space.sweep(media_end % cs, &skip, &hit, deadline, MAX_SWEEP_HITS)?;
-    let mut best: Vec<(usize, u64, Vec<u8>, Vec<SampleAt>)> = Vec::new();
+    // D-282: only the best candidate is kept; a tie with different bytes
+    // only marks the index ambiguous.
+    let mut best: Option<(usize, u64, Vec<u8>, Vec<SampleAt>)> = None;
+    let mut ambiguous_index = false;
     for cluster in places {
         let at = cluster + media_end % cs;
         let Some(len) = space.read(at, 16).and_then(|w| moov_len(&w)) else {
@@ -224,9 +238,9 @@ fn tail_plan(
             continue;
         };
         if samples.is_empty()
-            || samples
+            || !samples
                 .iter()
-                .any(|s| s.offset < media_start || s.offset + s.size > media_end)
+                .all(|s| sample_inside(s, media_start, media_end))
         {
             continue;
         }
@@ -234,19 +248,16 @@ fn tail_plan(
         if score == 0 {
             continue;
         }
-        if best.first().is_some_and(|b| b.0 > score) {
-            continue;
+        match &best {
+            Some(b) if b.0 > score => {}
+            Some(b) if b.0 == score => ambiguous_index |= b.2 != bytes,
+            _ => {
+                best = Some((score, at, bytes, samples));
+                ambiguous_index = false;
+            }
         }
-        if best.first().is_some_and(|b| b.0 < score) {
-            best.clear();
-        }
-        best.push((score, at, bytes, samples));
     }
-    let ambiguous_index = {
-        let distinct: HashSet<&[u8]> = best.iter().map(|b| b.2.as_slice()).collect();
-        distinct.len() > 1
-    };
-    let (_, at, bytes, samples) = best.into_iter().next()?;
+    let (_, at, bytes, samples) = best?;
     Some(Mp4Plan {
         len: media_end + bytes.len() as u64,
         head_proven: media_start,
@@ -265,10 +276,10 @@ fn head_score(space: &Space<'_>, head: u64, room: u64, samples: &[SampleAt]) -> 
     let mut score = 0;
     for s in samples.iter().filter(|s| s.nal_len.is_some()).take(64) {
         let Some(len_size) = s.nal_len else { break };
-        if s.offset + s.size > room {
+        if s.offset.checked_add(s.size).is_none_or(|end| end > room) {
             break;
         }
-        let ok = usize::try_from(s.size)
+        let ok = usize::try_from(s.size.min(MAX_SAMPLE_CHECK))
             .ok()
             .and_then(|n| space.read(head + s.offset, n))
             .is_some_and(|bytes| nal_prefix_ok(&bytes, s.size, len_size, s.hevc));

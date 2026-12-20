@@ -58,7 +58,10 @@ impl<'a> Space<'a> {
     }
 
     pub(super) fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; len];
+        // D-282: a read that cannot be allocated is a miss, not an abort.
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).ok()?;
+        buf.resize(len, 0);
         read_exact_at(self.source, &mut buf, at).ok()?;
         Some(buf)
     }

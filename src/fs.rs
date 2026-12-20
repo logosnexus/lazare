@@ -1006,6 +1006,30 @@ pub struct MetadataReads<'a> {
     pub regions: Option<&'a RegionLog>,
     /// How a failed metadata read is handled (`--on-read-error`).
     pub on_read_error: OnReadError,
+    /// Deadline and interrupt the parsers poll in their long loops (D-290).
+    pub stop: MetadataStop<'a>,
+}
+
+/// When a metadata walk must stop early (D-290): the pass's deadline from
+/// `--time-budget`, or a first Ctrl-C. A parser that sees it returns what it
+/// found so far, and the pass reports why it stopped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetadataStop<'a> {
+    /// Wall-clock deadline of the pass, when it has one.
+    pub deadline: Option<std::time::Instant>,
+    /// Cooperative interrupt of the scan, when the CLI installed one.
+    pub interrupt: Option<&'a crate::scan::Interrupt>,
+}
+
+impl MetadataStop<'_> {
+    /// True once the deadline has passed or a stop was requested.
+    pub fn reached(&self) -> bool {
+        self.interrupt
+            .is_some_and(crate::scan::Interrupt::requested)
+            || self
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
 }
 
 /// Read exactly `len` metadata bytes, recording a failure as unreadable.
@@ -1259,6 +1283,19 @@ pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
             });
             continue;
         }
+        // D-289: each probe can read a whole FAT or MFT; a table of thousands
+        // of distinct starts is listed, but only the first ones are probed.
+        if probed_starts.len() >= MAX_PROBED_PARTITIONS {
+            unsupported.push(p.clone());
+            errors.push(VolumeParseError {
+                partition_index: p.index,
+                offset: start,
+                reason: format!(
+                    "not probed: the table lists more than {MAX_PROBED_PARTITIONS} partitions"
+                ),
+            });
+            continue;
+        }
         probed_starts.push((start, p.index));
         match probe_or_backup(
             source,
@@ -1299,6 +1336,10 @@ pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
         image_len: len,
     })
 }
+
+/// D-289: most partitions [`detect_all`] probes for a filesystem. A GPT
+/// normally has room for 128 entries.
+pub(crate) const MAX_PROBED_PARTITIONS: usize = 128;
 
 /// D-197 (S2): most FAT table bytes [`detect_all`] keeps in memory across
 /// all volumes (one FAT32 table may be up to 512 MiB).
@@ -1669,35 +1710,55 @@ pub fn read_partition_table(source: &dyn ImageSource, image_len: u64) -> Result<
     Ok(out)
 }
 
-fn read_gpt(source: &dyn ImageSource, image_len: u64) -> Result<Vec<Partition>> {
-    if image_len < 1024 {
-        return Ok(Vec::new());
+/// One copy of a GPT: its header fields and entry table, and whether both
+/// CRC-32s match (D-287).
+struct GptCopy {
+    num_entries: usize,
+    entry_size: usize,
+    table: Vec<u8>,
+    valid: bool,
+    alternate_lba: u64,
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The GPT header at `lba` and its entry table, or `None` when no header is
+/// there. The header CRC covers its declared size with the CRC field zeroed;
+/// the table CRC covers every entry.
+fn read_gpt_copy(source: &dyn ImageSource, image_len: u64, lba: u64) -> Result<Option<GptCopy>> {
+    let at = lba.checked_mul(512).context("GPT header offset overflow")?;
+    if at.saturating_add(512) > image_len {
+        return Ok(None);
     }
-    let hdr = read_vec_at(source, 512, 92)?;
+    let hdr = read_vec_at(source, at, 512)?;
     if hdr.get(0..8) != Some(b"EFI PART") {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let entry_lba = u64::from_le_bytes(
-        hdr.get(72..80)
-            .context("GPT header is truncated")?
-            .try_into()
-            .context("GPT entry LBA")?,
-    );
-    let num_entries = u32::from_le_bytes(
-        hdr.get(80..84)
-            .context("GPT header is truncated")?
-            .try_into()
-            .context("GPT entry count")?,
-    ) as usize;
-    let entry_size = u32::from_le_bytes(
-        hdr.get(84..88)
-            .context("GPT header is truncated")?
-            .try_into()
-            .context("GPT entry size")?,
-    ) as usize;
+    let field = |v: Option<u64>, what: &str| v.with_context(|| format!("GPT {what}"));
+    let header_size = field(le_u32(&hdr, 12).map(u64::from), "header size")?;
+    let stored_header_crc = field(le_u32(&hdr, 16).map(u64::from), "header CRC")?;
+    let alternate_lba = field(le_u64(&hdr, 32), "alternate LBA")?;
+    let entry_lba = field(le_u64(&hdr, 72), "entry LBA")?;
+    let num_entries = field(le_u32(&hdr, 80).map(u64::from), "entry count")? as usize;
+    let entry_size = field(le_u32(&hdr, 84).map(u64::from), "entry size")? as usize;
+    let stored_table_crc = field(le_u32(&hdr, 88).map(u64::from), "entry table CRC")?;
     if num_entries == 0 || num_entries > 4096 || !(128..=4096).contains(&entry_size) {
         bail!("invalid GPT partition entry geometry");
     }
+    let header_ok = (92..=512).contains(&header_size)
+        && hdr.get(..header_size as usize).is_some_and(|bytes| {
+            let mut copy = bytes.to_vec();
+            if let Some(crc) = copy.get_mut(16..20) {
+                crc.fill(0);
+            }
+            u64::from(crc32fast::hash(&copy)) == stored_header_crc
+        });
     let table_off = entry_lba
         .checked_mul(512)
         .context("GPT entry table offset overflow")?;
@@ -1708,6 +1769,50 @@ fn read_gpt(source: &dyn ImageSource, image_len: u64) -> Result<Vec<Partition>> 
         bail!("GPT entry table lies outside the image");
     }
     let table = read_vec_at(source, table_off, table_len)?;
+    let valid = header_ok && u64::from(crc32fast::hash(&table)) == stored_table_crc;
+    Ok(Some(GptCopy {
+        num_entries,
+        entry_size,
+        table,
+        valid,
+        alternate_lba,
+    }))
+}
+
+/// D-287: the primary GPT when both its CRCs match, else the backup at the
+/// primary's alternate LBA (or the last LBA) when its CRCs match, else the
+/// primary as read: a damaged table still names partitions worth trying,
+/// and every volume found is checked on its own.
+fn read_gpt(source: &dyn ImageSource, image_len: u64) -> Result<Vec<Partition>> {
+    if image_len < 1024 {
+        return Ok(Vec::new());
+    }
+    let primary = read_gpt_copy(source, image_len, 1);
+    let last_lba = image_len / 512 - 1;
+    let chosen = match primary {
+        Ok(Some(copy)) if copy.valid => copy,
+        primary => {
+            let alternate = match &primary {
+                Ok(Some(copy)) if copy.alternate_lba > 1 && copy.alternate_lba <= last_lba => {
+                    copy.alternate_lba
+                }
+                _ => last_lba,
+            };
+            match read_gpt_copy(source, image_len, alternate) {
+                Ok(Some(backup)) if backup.valid => backup,
+                _ => match primary? {
+                    Some(copy) => copy,
+                    None => return Ok(Vec::new()),
+                },
+            }
+        }
+    };
+    let GptCopy {
+        num_entries,
+        entry_size,
+        table,
+        ..
+    } = chosen;
     let mut out = Vec::new();
     for i in 0..num_entries {
         let start = i
@@ -2008,5 +2113,93 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "flatten_regions took {elapsed:?} for 40k rows"
         );
+    }
+
+    /// A 128-sector disk with a primary and a backup GPT, each naming one
+    /// partition starting at `first[0]` (primary) or `first[1]` (backup).
+    fn gpt_disk(first: [u64; 2], break_primary: bool) -> Vec<u8> {
+        let sectors = 128u64;
+        let mut disk = vec![0u8; (sectors * 512) as usize];
+        let mut write = |header_lba: u64, entry_lba: u64, alternate: u64, start: u64| {
+            let mut table = vec![0u8; 128 * 128];
+            table[0] = 0xAF; // non-zero type GUID
+            table[32..40].copy_from_slice(&start.to_le_bytes());
+            table[40..48].copy_from_slice(&(start + 3).to_le_bytes());
+            let mut hdr = vec![0u8; 92];
+            hdr[0..8].copy_from_slice(b"EFI PART");
+            hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+            hdr[24..32].copy_from_slice(&header_lba.to_le_bytes());
+            hdr[32..40].copy_from_slice(&alternate.to_le_bytes());
+            hdr[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+            hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+            hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+            hdr[88..92].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
+            let crc = crc32fast::hash(&hdr);
+            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+            let h = (header_lba * 512) as usize;
+            disk[h..h + 92].copy_from_slice(&hdr);
+            let t = (entry_lba * 512) as usize;
+            disk[t..t + table.len()].copy_from_slice(&table);
+        };
+        write(1, 2, sectors - 1, first[0]);
+        write(sectors - 1, sectors - 33, 1, first[1]);
+        if break_primary {
+            disk[2 * 512 + 32] ^= 0x01; // a primary entry byte, not its CRC
+        }
+        disk
+    }
+
+    /// D-287: the primary GPT is used when its CRCs match; a damaged primary
+    /// falls back to the backup copy.
+    #[test]
+    fn d287_gpt_crc_and_backup_are_used() {
+        let image = gpt_disk([34, 40], false);
+        let source = crate::image::fuzz_support::MemSource::new(image.clone());
+        let parts = read_gpt(&source, image.len() as u64).unwrap();
+        assert_eq!(parts[0].start_lba, 34);
+        let image = gpt_disk([34, 40], true);
+        let source = crate::image::fuzz_support::MemSource::new(image.clone());
+        let parts = read_gpt(&source, image.len() as u64).unwrap();
+        assert_eq!(parts[0].start_lba, 40);
+    }
+
+    /// D-289: past the probe cap, partitions are listed as not probed.
+    #[test]
+    fn d289_only_the_first_partitions_are_probed() {
+        let entries = 200usize;
+        let sectors = 512u64;
+        let mut disk = vec![0u8; (sectors * 512) as usize];
+        disk[446 + 4] = 0xEE;
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        let mut table = vec![0u8; entries * 128];
+        for i in 0..entries {
+            let e = &mut table[i * 128..(i + 1) * 128];
+            e[0] = 0xAF;
+            let first = 100 + i as u64;
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&first.to_le_bytes());
+        }
+        let mut hdr = vec![0u8; 92];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[32..40].copy_from_slice(&(sectors - 1).to_le_bytes());
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+        hdr[80..84].copy_from_slice(&(entries as u32).to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
+        let crc = crc32fast::hash(&hdr);
+        hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        disk[512..512 + 92].copy_from_slice(&hdr);
+        disk[1024..1024 + table.len()].copy_from_slice(&table);
+        let source = crate::image::fuzz_support::MemSource::new(disk.clone());
+        let set = detect_all(&source, disk.len() as u64).unwrap();
+        assert_eq!(set.partitions.len(), entries);
+        let skipped = set
+            .errors
+            .iter()
+            .filter(|e| e.reason.contains("not probed"))
+            .count();
+        assert_eq!(skipped, entries - MAX_PROBED_PARTITIONS);
     }
 }

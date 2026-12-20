@@ -7,6 +7,7 @@
 //! one placement explains is `suspect`.
 
 use super::*;
+use crate::signatures::WorkExhausted;
 use std::collections::BTreeMap;
 
 mod mp4;
@@ -280,7 +281,9 @@ fn plan_for(
             let index = state
                 .zips
                 .get_or_insert_with(|| zip::ZipIndex::new(space, deadline, ctx.budget));
-            index.plan(space, head, ctx.opts.max_size).map(AnyPlan::Zip)
+            index
+                .plan(space, head, ctx.opts.max_size, deadline)
+                .map(AnyPlan::Zip)
         }
     }
 }
@@ -355,7 +358,14 @@ fn follow_head(
             ambiguous,
             cs,
         };
-        if let Some(data) = judge(ctx, &job) {
+        let verdict = match judge(ctx, &job) {
+            Ok(verdict) => verdict,
+            Err(WorkExhausted) => {
+                tally.miss("over --max-work-per-candidate");
+                return Ok(None);
+            }
+        };
+        if let Some(data) = verdict {
             tally.accepted += 1;
             if data.validity == Validity::Suspect {
                 tally.suspect += 1;
@@ -378,20 +388,35 @@ struct Assembled<'a> {
     cs: u64,
 }
 
-/// Deep-validate the assembled bytes and label them.
-fn judge(ctx: &ReassembleCtx<'_>, job: &Assembled<'_>) -> Option<CarvedData> {
+/// Deep-validate the assembled bytes and label them. `Err` means that
+/// `--max-work-per-candidate` ended the check (D-302).
+fn judge(
+    ctx: &ReassembleCtx<'_>,
+    job: &Assembled<'_>,
+) -> Result<Option<CarvedData>, WorkExhausted> {
     let opts = ctx.opts;
     let kind = job.cand.kind;
     let limits = ValidationLimits::new(opts.max_validator_memory.min(ctx.budget.limit()));
-    let Need::Analyzed(mut analysis) =
-        analyze_with_limits_meter(kind, job.bytes, true, opts.pdf_eof, limits, None)
-    else {
-        return None;
+    // D-302: one per-candidate meter covers the analysis, the decode check
+    // and the SQLite junction rule, like a contiguous carve's.
+    let meter = WorkMeter::new(effective_max_work(opts));
+    meter.charge_len(job.bytes.len())?;
+    let mut analysis = match analyze_with_limits_meter(
+        kind,
+        job.bytes,
+        true,
+        opts.pdf_eof,
+        limits,
+        Some(&meter),
+    ) {
+        Need::Analyzed(analysis) => analysis,
+        Need::WorkLimit => return Err(WorkExhausted),
+        _ => return Ok(None),
     };
     if !analysis.complete || analysis.end != job.bytes.len() || analysis.score < opts.min_score {
-        return None;
+        return Ok(None);
     }
-    let detail = validate_deep_detail_meter(kind, job.bytes, &analysis, limits, None).ok()?;
+    let detail = validate_deep_detail_meter(kind, job.bytes, &analysis, limits, Some(&meter))?;
     let status = analysis.status(false);
     let validation = detail.validation;
     let mut validity = Validity::from_legacy(validation, status);
@@ -401,7 +426,7 @@ fn judge(ctx: &ReassembleCtx<'_>, job: &Assembled<'_>) -> Option<CarvedData> {
         Validity::Verified
     };
     if validity != wanted {
-        return None;
+        return Ok(None);
     }
     let mut notes = vec![format!(
         "index-guided reassembly placed {} fragments by {}; {} index checkpoints passed",
@@ -421,7 +446,7 @@ fn judge(ctx: &ReassembleCtx<'_>, job: &Assembled<'_>) -> Option<CarvedData> {
             job.placed.bridged
         ));
     }
-    if kind == FileType::Sqlite && !sqlite_junctions_proven(job, limits) {
+    if kind == FileType::Sqlite && !sqlite_junctions_proven(job, limits, &meter)? {
         validity = Validity::Suspect;
         notes.push(
             "a junction lies next to a cluster whose place nothing proves: only freelist \
@@ -435,15 +460,20 @@ fn judge(ctx: &ReassembleCtx<'_>, job: &Assembled<'_>) -> Option<CarvedData> {
         notes.push("more than one placement explains the index; labelled suspect".into());
     }
     analysis.notes.extend(notes);
-    Some(carved(job, analysis, detail, validation, status, validity))
+    Ok(Some(carved(
+        job, analysis, detail, validation, status, validity,
+    )))
 }
 
 /// D-156's junction rule (D-152's, by cluster, with followed overflow links
 /// as proof) at every junction of a reassembled database.
-fn sqlite_junctions_proven(job: &Assembled<'_>, limits: ValidationLimits) -> bool {
+fn sqlite_junctions_proven(
+    job: &Assembled<'_>,
+    limits: ValidationLimits,
+    meter: &WorkMeter,
+) -> Result<bool, WorkExhausted> {
     let cuts: Vec<u64> = job.runs.iter().skip(1).map(|run| run.fc * job.cs).collect();
-    crate::signatures::sqlite::index_junctions_proven(job.bytes, &cuts, job.cs, limits, None)
-        .unwrap_or(false)
+    crate::signatures::sqlite::index_junctions_proven(job.bytes, &cuts, job.cs, limits, Some(meter))
 }
 
 fn carved(
@@ -545,11 +575,26 @@ fn reassemble_in_memory_with(
     heads: &[(u64, FileType)],
     max_memory: u64,
 ) -> (Vec<CarvedData>, Vec<InternalError>) {
+    let (rows, errors, _) =
+        reassemble_in_memory_limits(data, cluster_size, heads, max_memory, 64 * 1024 * 1024);
+    (rows, errors)
+}
+
+/// [`reassemble_in_memory_with`] that also takes `--max-work-per-candidate`
+/// and returns the stage's warnings.
+#[cfg(any(test, feature = "fuzzing"))]
+fn reassemble_in_memory_limits(
+    data: &[u8],
+    cluster_size: u64,
+    heads: &[(u64, FileType)],
+    max_memory: u64,
+    max_work: u64,
+) -> (Vec<CarvedData>, Vec<InternalError>, Vec<Warning>) {
     use crate::image::fuzz_support::MemSource;
 
     let len = data.len() as u64 / cluster_size * cluster_size;
     if len == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let source = MemSource::new(data.to_vec());
     let fs = FsInfo {
@@ -584,7 +629,7 @@ fn reassemble_in_memory_with(
         types: FileType::all().to_vec(),
         index_reassembly: true,
         max_size: len,
-        max_work_per_candidate: 64 * 1024 * 1024,
+        max_work_per_candidate: max_work,
         max_memory,
         ..ScanOptions::default()
     };
@@ -602,7 +647,7 @@ fn reassemble_in_memory_with(
     let mut internal_errors = Vec::new();
     let (rows, _) = reassemble_by_index(&ctx, Vec::new(), &mut warnings, &mut internal_errors)
         .unwrap_or_default();
-    (rows, internal_errors)
+    (rows, internal_errors, warnings)
 }
 
 #[cfg(test)]

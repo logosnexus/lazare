@@ -1094,6 +1094,7 @@ fn volume_ctx<'a>(
         reads: MetadataReads {
             regions: Some(regions),
             on_read_error: OnReadError::ZeroFill,
+            ..MetadataReads::default()
         },
         fat: None,
     }
@@ -1125,6 +1126,7 @@ fn direct_metadata_pass(
         known: &mut known,
         initial_output_bytes: 0,
         reads: lazare::fs::MetadataReads::default(),
+        interrupt: None,
     })
     .unwrap()
 }
@@ -1232,7 +1234,9 @@ fn unreadable_ntfs_bitmap_is_allocation_unknown_in_the_report() {
         reads: MetadataReads {
             regions: Some(&log),
             on_read_error: OnReadError::ZeroFill,
+            ..MetadataReads::default()
         },
+        interrupt: None,
     })
     .unwrap();
     let row = results
@@ -2084,6 +2088,7 @@ proptest! {
                 known: &mut known,
                 initial_output_bytes: 0,
                 reads: lazare::fs::MetadataReads::default(),
+                interrupt: None,
             });
         }
     }

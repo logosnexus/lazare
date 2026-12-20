@@ -262,6 +262,10 @@ impl PngDecoder {
         if !is_idat && len > MAX_ANCILLARY {
             return Err(());
         }
+        // D-277: one IHDR, first. A later one would reinitialise the rows.
+        if self.chunks > 0 && &ctype == b"IHDR" {
+            return Err(());
+        }
         if is_idat {
             if self.ihdr.is_none() || self.idat_closed {
                 return Err(());
@@ -454,5 +458,36 @@ impl super::ClusterDecoder for PngDecoder {
             Ok(None) => Step::More(self.score()),
             Err(()) => Step::Invalid,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::scan::prob_images::ClusterDecoder;
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = Hasher::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.finalize().to_be_bytes());
+        out
+    }
+
+    /// D-277: a second IHDR, even an empty one, is not part of a PNG.
+    #[test]
+    fn d277_second_ihdr_is_invalid() {
+        let mut ihdr = 1u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(chunk(b"IHDR", &ihdr));
+        let mut decoder = PngDecoder::new(1 << 20);
+        assert!(matches!(decoder.feed(&data), Step::More(_)));
+        assert!(matches!(decoder.feed(&chunk(b"IHDR", &[])), Step::Invalid));
     }
 }

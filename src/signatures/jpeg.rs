@@ -95,6 +95,24 @@ fn apply_sof(
     if seg_len < 8 {
         return Err(Need::Reject("SOF segment too short".into()));
     }
+    // D-278: a hierarchical file has one frame per resolution, the later ones
+    // differential (SOF5-7, SOF13-15); any other second frame header is not
+    // part of this image. The first frame names the image's size.
+    let differential = matches!(marker, 0xC5..=0xC7 | 0xCD..=0xCF);
+    if progress.sof {
+        return if differential {
+            Ok(())
+        } else {
+            Err(Need::Reject("JPEG has a second frame header".into()))
+        };
+    }
+    // D-278: the frame header names 1 to 4 components of 3 bytes each.
+    let components = data.get(pos + 7).copied().map_or(0, usize::from);
+    if !(1..=4).contains(&components) || seg_len < 8 + 3 * components {
+        return Err(Need::Reject(format!(
+            "JPEG SOF names {components} component(s) in a {seg_len}-byte segment"
+        )));
+    }
     let (Some(h), Some(w)) = (be16(data, pos + 3), be16(data, pos + 5)) else {
         return Err(progress.truncated(data.len(), at_limit, "truncated SOF dimensions"));
     };
@@ -1392,6 +1410,31 @@ fn decode_symbol(reader: &mut BitReader<'_>, table: &HuffmanTable) -> Result<u8,
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn sof(len: u16, components: u8) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xC0];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&[8, 0, 1, 0, 1, components]);
+        out.extend(std::iter::repeat_n(
+            0x11,
+            usize::from(len).saturating_sub(8),
+        ));
+        out
+    }
+
+    /// D-278 (T4): a frame header must hold the components it names, and a
+    /// second non-differential frame header is refused instead of replacing
+    /// the first one's size.
+    #[test]
+    fn d278_frame_header_is_checked_once() {
+        let soi = [0xFFu8, 0xD8];
+        for header in [sof(8, 1), sof(11, 0), sof(11, 5), sof(11, 2)] {
+            let data = [soi.as_slice(), &header, &[0u8; 64]].concat();
+            assert!(matches!(analyze(&data, true), Need::Reject(_)));
+        }
+        let data = [soi.as_slice(), &sof(11, 1), &sof(11, 1), &[0u8; 64]].concat();
+        assert!(matches!(analyze(&data, true), Need::Reject(r) if r.contains("second frame")));
+    }
 
     /// D-183 (M10): a flat picture with one hard edge on a band boundary is
     /// content, not a DC shift.

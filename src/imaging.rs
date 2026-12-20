@@ -180,17 +180,42 @@ pub fn refuse_same_file(others: &[PathBuf], destination: &Path, label: &str) -> 
 }
 
 /// A comparable absolute form of `path`, even when it does not exist yet.
-fn resolve_for_compare(path: &Path) -> PathBuf {
+///
+/// D-296: the longest leading part of the path that exists is canonicalized,
+/// and `.` and `..` in the rest are removed by name, so `sf/../sf/r.json`
+/// and `sf/r.json` compare equal while `sf` does not exist yet.
+pub(crate) fn resolve_for_compare(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = parent.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let base = dir.canonicalize().unwrap_or(dir);
-    match path.file_name() {
-        Some(name) => base.join(name),
-        None => base,
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let components: Vec<std::path::Component<'_>> = absolute.components().collect();
+    // The longest prefix that canonicalizes; the root always does.
+    let mut split = components.len();
+    let mut base = None;
+    while split > 0 {
+        let prefix: PathBuf = components.iter().take(split).collect();
+        if let Ok(real) = prefix.canonicalize() {
+            base = Some(real);
+            break;
+        }
+        split -= 1;
     }
+    let mut out = base.unwrap_or_default();
+    for component in components.iter().skip(split) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(unix)]

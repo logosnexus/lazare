@@ -1149,7 +1149,9 @@ pub fn deleted_entries(
     let mut work = 0u64;
 
     while let Some((cluster, depth, deleted_chain)) = state.queue.pop_front() {
-        if fat32_queue_done(depth, state.out.len(), state.queue.len(), limits) {
+        if ctx.reads.stop.reached()
+            || fat32_queue_done(depth, state.out.len(), state.queue.len(), limits)
+        {
             break;
         }
         if cluster < 2
@@ -1399,6 +1401,59 @@ mod tests {
             buf[..n].copy_from_slice(&self.data[start..start + n]);
             Ok(n)
         }
+    }
+
+    #[test]
+    fn d290_the_walk_stops_at_an_interrupt() {
+        let mut img = vec![0u8; 16 * 512];
+        img[..512].copy_from_slice(&boot());
+        let fat = 512usize;
+        img[fat..fat + 4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+        img[fat + 4..fat + 8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        img[fat + 8..fat + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        // A deleted 600-byte file at cluster 3 in the root directory.
+        let entry = 1024usize;
+        img[entry] = 0xE5;
+        img[entry + 1..entry + 11].copy_from_slice(b"ILE    PNG");
+        img[entry + 11] = 0x20;
+        img[entry + 26..entry + 28].copy_from_slice(&3u16.to_le_bytes());
+        img[entry + 28..entry + 32].copy_from_slice(&600u32.to_le_bytes());
+        img[1536..1544].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let src = MemSource::new(img);
+        let interrupt = crate::scan::Interrupt::new();
+        let ctx = |stop| VolumeCtx {
+            source: &src,
+            offset: 0,
+            max_len: 16 * 512,
+            partition_index: None,
+            partition_type: None,
+            reads: crate::fs::MetadataReads {
+                stop,
+                ..Default::default()
+            },
+            fat: None,
+        };
+        let watching = crate::fs::MetadataStop {
+            deadline: None,
+            interrupt: Some(&interrupt),
+        };
+        let found = deleted_entries(&ctx(watching), &boot(), &DEFAULT_METADATA_LIMITS).unwrap();
+        assert_eq!(found.len(), 1, "the deleted entry is found without a stop");
+        let expired = crate::fs::MetadataStop {
+            deadline: Some(std::time::Instant::now()),
+            interrupt: None,
+        };
+        assert!(
+            deleted_entries(&ctx(expired), &boot(), &DEFAULT_METADATA_LIMITS)
+                .unwrap()
+                .is_empty()
+        );
+        interrupt.request();
+        assert!(
+            deleted_entries(&ctx(watching), &boot(), &DEFAULT_METADATA_LIMITS)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

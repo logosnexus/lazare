@@ -103,7 +103,10 @@ pub fn fuzz_fragment_footers(data: &[u8]) {
         &FileType::all(),
         &opts,
         &budget,
-        len,
+        &FooterBounds {
+            windows: &[(0, len)],
+            deadline: None,
+        },
         None,
     );
     let offsets = [0, pick];
@@ -335,7 +338,7 @@ pub(super) struct FragmentScanState {
 }
 
 impl FragmentScanState {
-    fn new(
+    pub(super) fn new(
         started: Instant,
         kept: &[CarvedData],
         opts: &ScanOptions,
@@ -584,7 +587,7 @@ fn scan_fragment_footers(
     heads: &[(&Candidate, &FsInfo)],
     kinds: &[FileType],
     opts: &ScanOptions,
-    (budget, stop): (&MemoryBudget, &Stop),
+    (budget, stop, deadline): (&MemoryBudget, &Stop, Instant),
     warnings: &mut Vec<Warning>,
 ) -> (HashMap<FileType, Vec<u64>>, bool) {
     let mut found: HashMap<FileType, Vec<u64>> =
@@ -594,23 +597,30 @@ fn scan_fragment_footers(
     // A footer farther than `head + 2*max_size + max_gap*cluster` can never be
     // joined to any head (see `has_plausible_footer`), so limiting the scan
     // there preserves exactly the usable footer set.
-    let scan_end = heads
-        .iter()
-        .filter_map(|(cand, fs)| {
-            if fs.cluster_size == 0 {
-                return None;
-            }
-            Some(
-                cand.offset
-                    .saturating_add(opts.max_size.saturating_mul(2))
-                    .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size))
-                    .saturating_add(64),
-            )
-        })
-        .max()
-        .unwrap_or(0);
+    // D-291: the union of the windows, not one range up to the farthest end,
+    // so a head high in a large extent does not make the scan read every
+    // byte before it.
+    let windows = merge_windows(
+        heads
+            .iter()
+            .filter(|(_, fs)| fs.cluster_size != 0)
+            .map(|(cand, fs)| {
+                (
+                    cand.offset,
+                    cand.offset
+                        .saturating_add(opts.max_size.saturating_mul(2))
+                        .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size))
+                        .saturating_add(64),
+                )
+            })
+            .collect(),
+    );
+    let bounds = FooterBounds {
+        windows: &windows,
+        deadline: Some(deadline),
+    };
     if !kinds.is_empty() {
-        match find_footers(source, extents, kinds, opts, budget, scan_end, Some(stop)) {
+        match find_footers(source, extents, kinds, opts, budget, &bounds, Some(stop)) {
             Ok(footers) => found = footers,
             Err(e) => {
                 warnings.push(Warning::new(
@@ -1159,7 +1169,7 @@ pub(super) fn recover_fragments(
         &heads,
         &kinds,
         opts,
-        (budget, stop),
+        (budget, stop, state.deadline(opts)),
         warnings,
     );
 

@@ -320,6 +320,12 @@ fn parse_descriptor(text: &str) -> Result<Vec<ExtentLine>> {
         if !in_extents || line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // D-288: a NOACCESS extent is part of the disk's address space; ending
+        // the list there would silently shorten the disk and drop every
+        // extent after it.
+        if line.starts_with("NOACCESS") {
+            bail!("VMDK NOACCESS extents are not supported: {line}");
+        }
         if !line.starts_with("RW") && !line.starts_with("RDONLY") {
             break;
         }
@@ -717,5 +723,14 @@ mod tests {
     fn descriptor_tokens_respect_quotes() {
         let tokens = tokenize("RW 1024 SPARSE \"my disk-s001.vmdk\" 0").unwrap();
         assert_eq!(tokens, ["RW", "1024", "SPARSE", "my disk-s001.vmdk", "0"]);
+    }
+
+    /// D-288: a NOACCESS extent line is refused instead of ending the list.
+    #[test]
+    fn d288_noaccess_extent_is_refused() {
+        let text =
+            "# Extent description\nRW 8 FLAT \"a.img\" 0\nNOACCESS 8 ZERO\nRW 8 FLAT \"b.img\" 0\n";
+        let err = parse_descriptor(text).unwrap_err();
+        assert!(err.to_string().contains("NOACCESS"), "{err}");
     }
 }

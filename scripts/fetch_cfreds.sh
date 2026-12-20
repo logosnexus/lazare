@@ -6,8 +6,9 @@
 #
 # Default destination: ~/cfreds-data
 # The archive is ~219 MB; the extracted DD image is 4 GB. Ensure enough free
-# space before running. NIST publishes a SHA-1 value for the archive; it is
-# verified after download when sha1sum is available.
+# space before running. NIST publishes SHA-1 values for the archive and the
+# image; both are verified, with sha1sum or `shasum -a 1`, and the script stops
+# when neither tool is installed (D-300).
 
 set -euo pipefail
 
@@ -17,6 +18,15 @@ ARCHIVE="$DEST/cfreds_2015_data_leakage_rm2.7z"
 EXPECTED_ARCHIVE_SHA1="DDFE97AA3D8D0B33CC6092123090A8154945F38E"
 DD_NAME="cfreds_2015_data_leakage_rm#2.dd"
 EXPECTED_DD_SHA1="048961A85CA3ECED8CC73F1517442D31D4DCA0A3"
+
+if command -v sha1sum >/dev/null 2>&1; then
+  sha1() { sha1sum "$1" | awk '{print toupper($1)}'; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha1() { shasum -a 1 "$1" | awk '{print toupper($1)}'; }
+else
+  echo "[!] sha1sum or shasum is required to verify the download" >&2
+  exit 1
+fi
 
 mkdir -p "$DEST"
 
@@ -28,19 +38,15 @@ else
   echo "[*] Archive already exists: $ARCHIVE"
 fi
 
-if command -v sha1sum >/dev/null 2>&1; then
-  echo "[*] Verifying archive SHA-1"
-  actual="$(sha1sum "$ARCHIVE" | awk '{print toupper($1)}')"
-  if [[ "$actual" != "$EXPECTED_ARCHIVE_SHA1" ]]; then
-    echo "[!] Archive SHA-1 mismatch" >&2
-    echo "    expected: $EXPECTED_ARCHIVE_SHA1" >&2
-    echo "    actual  : $actual" >&2
-    exit 1
-  fi
-  echo "[+] Archive SHA-1 OK"
-else
-  echo "[!] sha1sum not found; skipping integrity check" >&2
+echo "[*] Verifying archive SHA-1"
+actual="$(sha1 "$ARCHIVE")"
+if [[ "$actual" != "$EXPECTED_ARCHIVE_SHA1" ]]; then
+  echo "[!] Archive SHA-1 mismatch" >&2
+  echo "    expected: $EXPECTED_ARCHIVE_SHA1" >&2
+  echo "    actual  : $actual" >&2
+  exit 1
 fi
+echo "[+] Archive SHA-1 OK"
 
 if ! command -v 7z >/dev/null 2>&1; then
   echo "[!] 7z is required to extract the archive" >&2
@@ -63,17 +69,15 @@ if [[ -z "${IMAGE:-}" || ! -f "$IMAGE" ]]; then
 fi
 echo "[+] Image: $IMAGE ($(stat -c%s "$IMAGE") bytes)"
 
-if command -v sha1sum >/dev/null 2>&1; then
-  echo "[*] Verifying DD image SHA-1 from NIST answer document"
-  actual="$(sha1sum "$IMAGE" | awk '{print toupper($1)}')"
-  if [[ "$actual" != "$EXPECTED_DD_SHA1" ]]; then
-    echo "[!] DD SHA-1 mismatch" >&2
-    echo "    expected: $EXPECTED_DD_SHA1" >&2
-    echo "    actual  : $actual" >&2
-    exit 1
-  fi
-  echo "[+] DD SHA-1 OK"
+echo "[*] Verifying DD image SHA-1 from NIST answer document"
+actual="$(sha1 "$IMAGE")"
+if [[ "$actual" != "$EXPECTED_DD_SHA1" ]]; then
+  echo "[!] DD SHA-1 mismatch" >&2
+  echo "    expected: $EXPECTED_DD_SHA1" >&2
+  echo "    actual  : $actual" >&2
+  exit 1
 fi
+echo "[+] DD SHA-1 OK"
 
 cat <<EOF
 

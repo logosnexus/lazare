@@ -138,15 +138,19 @@ pub(super) fn history_entries(
                 .insert((record, previous_sequence(current.seq)));
         }
     }
-    if sources.logfile {
+    // D-290: each source is skipped once the pass's deadline or interrupt is
+    // reached; the snapshot walks poll it per store and per record batch.
+    let stop = scan.ctx.reads.stop;
+    if sources.logfile && !stop.reached() {
         logfile_entries(scan, &mut found, stats)?;
     }
-    if sources.vss {
+    if sources.vss && !stop.reached() {
         vss_entries(scan, &mut found, stats)?;
     }
-    if sources.usn {
+    if sources.usn && !stop.reached() {
         usn_pass(scan, &mut found, stats);
     }
+    stats.limited |= stop.reached();
     stats.logfile_entries = found
         .entries
         .iter()
@@ -314,7 +318,7 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
     stats.limited |= vss_stats.limited;
     // Newest snapshot first: it is the likeliest to hold a recent deletion.
     for index in (0..stores.len()).rev() {
-        if found.full() {
+        if found.full() || scan.ctx.reads.stop.reached() {
             stats.limited = true;
             break;
         }
@@ -349,7 +353,7 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
         snap.bitmap = None;
         stats.limited |= records < snap.total_records;
         for record in FIRST_USER_RECORD..records {
-            if found.full() {
+            if found.full() || (record % 256 == 0 && scan.ctx.reads.stop.reached()) {
                 stats.limited = true;
                 break;
             }

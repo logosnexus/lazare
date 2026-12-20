@@ -49,10 +49,12 @@ struct Entry {
 }
 
 pub(super) struct ZipPlan {
-    entries: Vec<Entry>,
+    /// D-281: shared with the index's directory, not copied out of the
+    /// bytes it charged.
+    entries: Arc<[Entry]>,
     cd_offset: u64,
     /// Directory and end record, and the image byte they start at.
-    tail: Vec<u8>,
+    tail: Arc<[u8]>,
     tail_image: u64,
     pub(super) ambiguous_index: bool,
 }
@@ -75,7 +77,7 @@ impl Plan for ZipPlan {
     fn check(&self, i: usize, read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>) -> Option<u64> {
         let Some(entry) = self.entries.get(i) else {
             let bytes = read(self.cd_offset, self.tail.len())?;
-            return (bytes == self.tail).then(|| self.len());
+            return (bytes.as_slice() == &*self.tail).then(|| self.len());
         };
         let region = read(entry.local, usize::try_from(entry.end - entry.local).ok()?)?;
         entry_ok(entry, &region).then_some(entry.end)
@@ -622,9 +624,9 @@ fn data_ok(entry: &Entry, data: &[u8]) -> bool {
 /// One end record found in free space, with the directory before it.
 struct Directory {
     image: u64,
-    tail: Vec<u8>,
+    tail: Arc<[u8]>,
     cd_offset: u64,
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
 }
 
 /// Parse the directory and end record that `tail` holds.
@@ -691,6 +693,10 @@ fn directories(
 ) -> Vec<Directory> {
     let mut out = Vec::new();
     for image in space.find_all(EOCD_SIG, MAX_EOCDS, deadline) {
+        // D-281: reading and parsing each directory is work of its own.
+        if Instant::now() >= deadline {
+            break;
+        }
         let Some(record) = space.read(image, EOCD_LEN as usize) else {
             continue;
         };
@@ -741,9 +747,9 @@ fn directories(
         *held = held.saturating_add(charge);
         out.push(Directory {
             image: start,
-            tail,
+            tail: tail.into(),
             cd_offset,
-            entries,
+            entries: entries.into(),
         });
     }
     out
@@ -778,11 +784,22 @@ impl ZipIndex {
     /// first entries the head holds. D-260: a package longer than
     /// `max_size` is never kept, so its entries are not read; each entry read
     /// is charged to `--max-memory` while it is checked.
-    pub(super) fn plan(&self, space: &Space<'_>, head: u64, max_size: u64) -> Option<ZipPlan> {
+    pub(super) fn plan(
+        &self,
+        space: &Space<'_>,
+        head: u64,
+        max_size: u64,
+        deadline: Instant,
+    ) -> Option<ZipPlan> {
         let extent = space.extent_of(head)?;
         let room = extent.end() - head;
         let mut best: Vec<(usize, &Directory)> = Vec::new();
         for dir in &self.dirs {
+            // D-281: matching a head against every directory reads entries;
+            // the reassembly deadline bounds it.
+            if Instant::now() >= deadline {
+                break;
+            }
             let total = dir.cd_offset.saturating_add(dir.tail.len() as u64);
             if dir.entries.iter().any(|e| e.csize > MAX_ENTRY) || total > max_size {
                 continue;
@@ -826,14 +843,14 @@ impl ZipIndex {
             best.push((score, dir));
         }
         let ambiguous_index = {
-            let distinct: HashSet<&[u8]> = best.iter().map(|b| b.1.tail.as_slice()).collect();
+            let distinct: HashSet<&[u8]> = best.iter().map(|b| &*b.1.tail).collect();
             distinct.len() > 1
         };
         let (_, dir) = best.into_iter().next()?;
         Some(ZipPlan {
-            entries: dir.entries.clone(),
+            entries: Arc::clone(&dir.entries),
             cd_offset: dir.cd_offset,
-            tail: dir.tail.clone(),
+            tail: Arc::clone(&dir.tail),
             tail_image: dir.image,
             ambiguous_index,
         })

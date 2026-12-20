@@ -382,6 +382,14 @@ fn info(args: InfoArgs) -> Result<i32> {
     }
 
     let set = fs::detect_all_guarded(source, len)?;
+    // D-295: a recognised volume that failed to parse is reported as `scan`
+    // reports it, and makes the command exit 3 instead of hiding it.
+    for error in &set.errors {
+        ui::warn(format_args!(
+            "warning[VOLUME_PARSE_FAILED]: partition {} at byte {} could not be parsed: {}",
+            error.partition_index, error.offset, error.reason
+        ));
+    }
     let largest = fs::select_volumes(&set, PartitionSel::Largest)?;
     let selected = fs::select_volumes(&set, PartitionSel::All)?;
     // Keep the largest volume as the `filesystem` summary; `volumes[]` and
@@ -403,7 +411,12 @@ fn info(args: InfoArgs) -> Result<i32> {
         .collect();
     let (whole, free, alloc, gaps) = default_scan_flags();
     let regions = set.regions(&selected, whole, free, alloc, gaps);
-    print_info(&args, len, primary, volumes, regions)
+    let code = print_info(&args, len, primary, volumes, regions)?;
+    Ok(if set.errors.is_empty() {
+        code
+    } else {
+        code.max(3)
+    })
 }
 
 fn announce_fs(f: &FsInfo) {
@@ -520,7 +533,82 @@ fn refuse_scan_outputs_over_backing_files(
         .as_ref()
         .map(|identity| identity.files().iter().map(|f| f.path.clone()).collect())
         .unwrap_or_default();
-    refuse_scan_outputs_over(args, &backing)
+    refuse_scan_outputs_over(args, &backing)?;
+    refuse_scan_outputs_as_segments(args, image.format, &backing)
+}
+
+/// D-293: whether a file with extension `ext` beside the opened set would be
+/// read as one more segment of it: the EWF segment after the last one (either
+/// case), or a split segment numbered just past the last one or below the
+/// first, where the next open would start the image.
+fn extends_segment_set(format: crate::io::InputFormat, backing: &[PathBuf], ext: &str) -> bool {
+    match format {
+        crate::io::InputFormat::E01 => backing
+            .last()
+            .and_then(|last| crate::image::e01::next_segment_extension(last))
+            .is_some_and(|next| next.eq_ignore_ascii_case(ext)),
+        crate::io::InputFormat::Split => {
+            let number = |e: &str| {
+                (!e.is_empty() && e.len() <= 6 && e.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| e.parse::<u64>().ok())
+                    .flatten()
+            };
+            let numbers: Vec<u64> = backing
+                .iter()
+                .filter_map(|p| p.extension().and_then(|e| e.to_str()).and_then(number))
+                .collect();
+            match (number(ext), numbers.iter().min(), numbers.iter().max()) {
+                (Some(n), Some(&first), Some(&last)) => n < first || Some(n) == last.checked_add(1),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// D-293: refuse a report, session or log path that the next open of the
+/// image would read as one more segment (`disk.E02` beside `disk.E01`,
+/// `t.003` beside `t.001` and `t.002`): it would be added to the evidence, or
+/// make the set fail to open.
+fn refuse_scan_outputs_as_segments(
+    args: &ScanArgs,
+    format: crate::io::InputFormat,
+    backing: &[PathBuf],
+) -> Result<()> {
+    if !matches!(
+        format,
+        crate::io::InputFormat::E01 | crate::io::InputFormat::Split
+    ) {
+        return Ok(());
+    }
+    let segments: Vec<PathBuf> = backing
+        .iter()
+        .map(|path| imaging::resolve_for_compare(path))
+        .collect();
+    for (flag, path) in scan_file_paths(args) {
+        if flag == "--resume" {
+            continue;
+        }
+        let target = imaging::resolve_for_compare(path);
+        let Some(ext) = target.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        if !extends_segment_set(format, backing, ext) {
+            continue;
+        }
+        let beside = segments.iter().find(|segment| {
+            segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
+        });
+        if let Some(segment) = beside {
+            bail!(
+                "{flag} '{}' would be read as a segment of the image '{}' the next time it \
+                 is opened; choose another name",
+                path.display(),
+                segment.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
@@ -936,7 +1024,7 @@ fn build_scan_options(
         index_reassembly: args.index_reassembly,
     };
     let ctx = ScanContext {
-        argv: std::env::args().collect(),
+        argv: std::env::args_os().map(|arg| argv_text(&arg)).collect(),
         case_id: args.case_id.clone(),
         examiner: args.examiner.clone(),
         image_sha256,
@@ -1075,7 +1163,15 @@ fn write_abort_partial_report(spec: AbortReportSpec<'_, '_>) -> Result<()> {
     let mut partial = scan::partial_report(input, opts, ctx, warnings);
     partial.volumes = volume_rows;
     partial.regions = regions;
-    write_reports(&partial, args)
+    write_reports(&partial, args)?;
+    // D-297: `--json` gets the partial report's lines too, as it gets the
+    // final report's, so an aborted run still prints its summary line.
+    if args.json {
+        for line in report::ndjson_lines(&partial) {
+            ui::out_line(format_args!("{line}"));
+        }
+    }
+    Ok(())
 }
 
 fn finish_scan_report(
@@ -1437,6 +1533,9 @@ fn merge_metadata_report(
             }
         }
     }
+    // D-290: a Ctrl-C that stopped the metadata pass makes the run
+    // interrupted, as one that stopped the scan does.
+    report.interrupted |= stats.interrupted;
     report.stats.candidates = report.stats.candidates.saturating_add(stats.candidates);
     report.stats.carved = report.stats.carved.saturating_add(stats.added);
     report.stats.bytes_written = report.stats.bytes_written.saturating_add(added_bytes);
@@ -1583,8 +1682,8 @@ fn apply_metadata_pass(
     volumes: &[FsInfo],
     opts: &ScanOptions,
     out_dir: &Path,
-    unreadable_regions: &crate::io::RegionLog,
-    on_read_error: OnReadError,
+    reads: crate::fs::MetadataReads<'_>,
+    interrupt: &scan::Interrupt,
 ) -> Result<()> {
     if volumes.is_empty() {
         bail!("--recover metadata requires at least one selected volume");
@@ -1605,10 +1704,8 @@ fn apply_metadata_pass(
         start_seq,
         known: &mut known,
         initial_output_bytes,
-        reads: crate::fs::MetadataReads {
-            regions: Some(unreadable_regions),
-            on_read_error,
-        },
+        reads,
+        interrupt: Some(interrupt),
     })?;
     merge_metadata_report(report, results, stats, metadata_warnings);
     if opts.manifest {
@@ -1776,7 +1873,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
     );
     // H-55: opening counts against --time-budget; a scan that starts after the
     // deadline stops on its first check instead of inheriting a fresh budget.
-    remaining_time_budget(&mut opts, &args, open_started);
+    remaining_time_budget(&mut opts, args.time_budget, open_started);
     // D-255: a post-pass that cannot run is refused before the scan writes
     // anything, not after it.
     if args.free_stream && selection.volumes.len() != 1 {
@@ -1835,7 +1932,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
     if args.free_stream && !forced {
         // D-254: each post-pass gets what is left of --time-budget now, not
         // what was left when the scan started.
-        remaining_time_budget(&mut opts, &args, open_started);
+        remaining_time_budget(&mut opts, args.time_budget, open_started);
         apply_free_stream_pass(
             &mut report,
             FreeStreamRunSpec {
@@ -1850,15 +1947,19 @@ fn scan(args: ScanArgs) -> Result<i32> {
         )?;
     }
     if args.metadata && !forced {
-        remaining_time_budget(&mut opts, &args, open_started);
+        remaining_time_budget(&mut opts, args.time_budget, open_started);
         apply_metadata_pass(
             &mut report,
             source,
             &selection.volumes,
             &opts,
             &args.output,
-            &image.unreadable_regions,
-            args.on_read_error,
+            crate::fs::MetadataReads {
+                regions: Some(&image.unreadable_regions),
+                on_read_error: args.on_read_error,
+                ..crate::fs::MetadataReads::default()
+            },
+            &interrupt,
         )?;
     }
     // D-193 (B8): output writing and both post-passes read the image again,
@@ -1874,16 +1975,43 @@ fn scan(args: ScanArgs) -> Result<i32> {
     )
 }
 
+/// D-292: one command-line argument as report text. A valid UTF-8 argument
+/// is kept as typed; elsewhere each byte that is not UTF-8 becomes `\xNN` on
+/// Unix, and an unpaired UTF-16 unit becomes U+FFFD on Windows, so a file
+/// name that is not UTF-8 no longer panics the scan.
+fn argv_text(arg: &std::ffi::OsStr) -> String {
+    if let Some(text) = arg.to_str() {
+        return text.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for chunk in arg.as_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                let _ = write!(out, "\\x{byte:02x}");
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned()
+    }
+}
+
 /// What is left of `--time-budget`, counted from the start of opening. An
 /// expired budget becomes 1 ns, so the next pass stops on its first check
 /// instead of reading 0 as no limit.
 fn remaining_time_budget(
     opts: &mut ScanOptions,
-    args: &ScanArgs,
+    time_budget_secs: u64,
     open_started: std::time::Instant,
 ) {
-    if args.time_budget > 0 {
-        let total = std::time::Duration::from_secs(args.time_budget);
+    if time_budget_secs > 0 {
+        let total = std::time::Duration::from_secs(time_budget_secs);
         let remaining = total.saturating_sub(open_started.elapsed());
         opts.time_budget = if remaining.is_zero() {
             std::time::Duration::from_nanos(1)
@@ -1896,6 +2024,58 @@ fn remaining_time_budget(
 #[cfg(test)]
 mod exit_code_tests {
     use super::*;
+
+    /// D-254 (tested by D-304): a post-pass gets what is left of
+    /// `--time-budget` when it starts; a spent budget is 1 ns, never 0, which
+    /// would mean no limit.
+    #[test]
+    fn d254_each_post_pass_gets_what_is_left_of_the_time_budget() {
+        use std::time::{Duration, Instant};
+        // A clock that cannot go back five seconds has nothing to test.
+        let Some(opened) = Instant::now().checked_sub(Duration::from_secs(5)) else {
+            return;
+        };
+        let mut opts = ScanOptions {
+            time_budget: Duration::from_secs(10),
+            ..ScanOptions::default()
+        };
+        remaining_time_budget(&mut opts, 10, opened);
+        assert!(opts.time_budget <= Duration::from_secs(5));
+        assert!(opts.time_budget > Duration::from_secs(4));
+        remaining_time_budget(&mut opts, 2, opened);
+        assert_eq!(opts.time_budget, Duration::from_nanos(1));
+        opts.time_budget = Duration::ZERO;
+        remaining_time_budget(&mut opts, 0, opened);
+        assert_eq!(opts.time_budget, Duration::ZERO);
+    }
+
+    #[test]
+    fn d293_only_the_next_segment_name_is_refused() {
+        use crate::io::InputFormat;
+        let ewf = [PathBuf::from("/x/disk.E01"), PathBuf::from("/x/disk.E02")];
+        assert!(extends_segment_set(InputFormat::E01, &ewf, "E03"));
+        assert!(extends_segment_set(InputFormat::E01, &ewf, "e03"));
+        for ext in ["E05", "csv", "json", "E01"] {
+            assert!(!extends_segment_set(InputFormat::E01, &ewf, ext), "{ext}");
+        }
+        let last = [PathBuf::from("/x/disk.E99")];
+        assert!(extends_segment_set(InputFormat::E01, &last, "EAA"));
+        let split = [PathBuf::from("/x/t.002"), PathBuf::from("/x/t.003")];
+        assert!(extends_segment_set(InputFormat::Split, &split, "004"));
+        assert!(extends_segment_set(InputFormat::Split, &split, "001"));
+        assert!(!extends_segment_set(InputFormat::Split, &split, "009"));
+        assert!(!extends_segment_set(InputFormat::Split, &split, "json"));
+        assert!(!extends_segment_set(InputFormat::Raw, &split, "004"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d292_argv_that_is_not_utf8_is_escaped() {
+        use std::os::unix::ffi::OsStrExt;
+        let arg = std::ffi::OsStr::from_bytes(b"r\xff.json");
+        assert_eq!(argv_text(arg), "r\\xff.json");
+        assert_eq!(argv_text(std::ffi::OsStr::new("caf\u{e9}")), "caf\u{e9}");
+    }
 
     #[test]
     fn exit_status_follows_the_documented_precedence() {

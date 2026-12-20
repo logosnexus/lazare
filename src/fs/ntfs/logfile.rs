@@ -851,6 +851,13 @@ fn replay_forward(trusted: &[&MftOp], geom: &LogGeometry, record_size: usize, ou
 /// Take each deallocation image back through the earlier operations on its
 /// record with their undo data.
 fn replay_backward(trusted: &[&MftOp], geom: &LogGeometry, record_size: usize, out: &mut Images) {
+    // D-286: each record's operations, by position, so a deallocation walks
+    // back through its own record's history only, not through every
+    // operation before it.
+    let mut by_record: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (at, o) in trusted.iter().enumerate() {
+        by_record.entry(o.record).or_default().push(at);
+    }
     for (at, start) in trusted.iter().enumerate() {
         if !is_dealloc_image(start) {
             continue;
@@ -867,10 +874,11 @@ fn replay_backward(trusted: &[&MftOp], geom: &LogGeometry, record_size: usize, o
         };
         tracked.consider(geom.cluster_size);
         let initial = tracked.best_coverage;
-        for o in trusted.iter().take(at).rev() {
-            if o.record != start.record {
-                continue;
-            }
+        let earlier = by_record
+            .get(&start.record)
+            .and_then(|list| list.get(..list.partition_point(|&i| i < at)))
+            .unwrap_or(&[]);
+        for o in earlier.iter().rev().filter_map(|&i| trusted.get(i)) {
             if matches!(o.redo_op, op::INIT_FILE_RECORD | op::DEALLOC_FILE_RECORD) {
                 break;
             }

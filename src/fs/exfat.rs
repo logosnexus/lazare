@@ -669,7 +669,8 @@ impl Walker<'_, '_> {
 
     fn run(&mut self) -> Result<()> {
         while let Some(dir) = self.queue.pop_front() {
-            if self.out.len() >= self.limits.max_entries
+            if self.ctx.reads.stop.reached()
+                || self.out.len() >= self.limits.max_entries
                 || self.work >= self.limits.max_work_bytes
                 || dir.depth > self.limits.max_depth
             {

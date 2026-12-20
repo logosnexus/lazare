@@ -280,7 +280,9 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         if bitmap_data_size > 512 * 1024 * 1024 {
             bail!("NTFS: $Bitmap larger than 512 MiB is not supported");
         }
-        ntfs.read_logical(&bitmap_attr.runs, 0, bitmap_data_size)?
+        // D-283: only the bytes that cover the volume's clusters are used.
+        let needed = geom.total_clusters.div_ceil(8);
+        ntfs.read_logical(&bitmap_attr.runs, 0, bitmap_data_size.min(needed))?
     };
     let needed_bitmap = geom.total_clusters.div_ceil(8) as usize;
     if bitmap.len() < needed_bitmap {
@@ -605,10 +607,29 @@ impl NtfsCtx<'_> {
         if len > 512 * 1024 * 1024 {
             bail!("NTFS: logical read larger than 512 MiB is not supported");
         }
-        let mut out: Vec<u8> = Vec::with_capacity(len as usize);
         let end = byte_off
             .checked_add(len)
             .context("NTFS: logical read overflow")?;
+        // D-283: refuse a read the runlist cannot cover before holding its
+        // buffer, and allocate it fallibly.
+        let covered = runs
+            .iter()
+            .filter_map(|run| {
+                run.vcn
+                    .checked_add(run.clusters)?
+                    .checked_mul(self.cluster_size)
+            })
+            .max()
+            .unwrap_or(0);
+        if covered < end {
+            bail!(
+                "NTFS: runlist does not cover requested range ({} of {len} bytes)",
+                covered.saturating_sub(byte_off).min(len)
+            );
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
+            .context("NTFS: cannot allocate a metadata read")?;
         let mut cur = byte_off;
         for run in runs {
             let run_start = run
@@ -1151,6 +1172,11 @@ fn ntfs_nonresident_pieces(
     let mut head_unreadable = false;
     let mut bad_run = false;
     let mut clipped = false;
+    // D-284: the pieces are written one after another, so the runs must
+    // cover the file from VCN 0 without a gap. An extent that starts later
+    // (its base record's runs are missing) would shift every byte.
+    let mut next_vcn = 0u64;
+    let mut not_from_start = false;
     if spec.bitmap.is_none() {
         entry.allocation_unknown = true;
         entry.notes.push("allocation_state_unknown".to_string());
@@ -1163,6 +1189,11 @@ fn ntfs_nonresident_pieces(
         if offset >= data.data_size {
             break;
         }
+        if run.vcn != next_vcn {
+            not_from_start = true;
+            break;
+        }
+        next_vcn = run.vcn.saturating_add(run.clusters);
         let raw_len = run.clusters.saturating_mul(spec.ntfs.cluster_size);
         let declared = raw_len.min(data.data_size.saturating_sub(offset));
         if declared == 0 {
@@ -1236,6 +1267,12 @@ fn ntfs_nonresident_pieces(
     }
     if bad_run {
         entry.notes.push("runlist_out_of_bounds".to_string());
+        entry.unsupported = true;
+        entry.pieces.clear();
+    } else if not_from_start {
+        entry
+            .notes
+            .push("runlist_not_contiguous_from_start".to_string());
         entry.unsupported = true;
         entry.pieces.clear();
     }
@@ -1631,6 +1668,14 @@ pub fn deleted_entries(
     };
     let mut out = Vec::new();
     for index in 0..scan_records {
+        // D-290: the walk polls the pass's deadline and interrupt; the
+        // records it leaves are counted as unscanned.
+        if index % 256 == 0 && ctx.reads.stop.reached() {
+            scan.mft_unscanned = scan
+                .mft_unscanned
+                .saturating_add(scan_records.saturating_sub(index));
+            break;
+        }
         if out.len() >= limits.max_entries {
             // D-210 (Low 5): the records left at the entry limit are
             // unscanned too, so the run warns instead of stopping silently.
@@ -1646,7 +1691,7 @@ pub fn deleted_entries(
             RecordOutcome::Entry(entry) => out.push(*entry),
         }
     }
-    if limits.history.any() {
+    if limits.history.any() && !ctx.reads.stop.reached() {
         let room = limits.max_entries.saturating_sub(out.len());
         let found = history::history_entries(&record_scan, &out, room, &mut scan.history)?;
         out.extend(found);
@@ -1879,5 +1924,42 @@ mod tests {
             }
             let _ = history_parsers_fuzz(&data);
         }
+    }
+
+    struct Zeros(u64);
+
+    impl ImageSource for Zeros {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.saturating_sub(offset) as usize);
+            buf[..n].fill(0);
+            Ok(n)
+        }
+    }
+
+    /// D-283: a logical read the runlist cannot cover is refused before its
+    /// buffer is held; a covered one still reads.
+    #[test]
+    fn d283_uncovered_logical_read_is_refused_first() {
+        let source = Zeros(1 << 20);
+        let ntfs = NtfsCtx {
+            source: &source,
+            volume_offset: 0,
+            volume_len: 1 << 20,
+            cluster_size: 4096,
+            bytes_per_sector: 512,
+            reads: MetadataReads::default(),
+        };
+        let runs = [Run {
+            vcn: 0,
+            lcn: Some(1),
+            clusters: 2,
+        }];
+        let err = ntfs.read_logical(&runs, 0, 400 << 20).unwrap_err();
+        assert!(err.to_string().contains("does not cover"), "{err}");
+        assert_eq!(ntfs.read_logical(&runs, 0, 8192).unwrap().len(), 8192);
     }
 }

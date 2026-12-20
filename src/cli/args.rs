@@ -730,6 +730,14 @@ impl ScanArgs {
                 ),
             ));
         }
+        // D-298: a usage error (exit 2) before anything is opened, as
+        // `docs/USAGE.md` promises for contradictions.
+        if self.no_fs && matches!(self.mode, ScanMode::Unallocated | ScanMode::Allocated) {
+            return Err((
+                ArgumentConflict,
+                "--no-fs is incompatible with --mode unallocated/allocated".to_string(),
+            ));
+        }
         for method in &self.recover {
             if self.no_fs && method.needs_filesystem() {
                 return Err((

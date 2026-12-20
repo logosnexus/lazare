@@ -32,7 +32,6 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench", "perf")
 THRESHOLDS = os.path.join(BENCH, "thresholds_o.toml")
-BASELINE = os.path.join(BENCH, "baseline-8d98a3c-deletedimage.json")
 E01_SHA = "8b6f9937118e52edf4f49b422d4c1f7cb795d5fb259a69f1cdf400e1d56c0aa5"
 RAW_SHA = "9a416974637b00dc0163b868a83b4651eb07f0f083e4584a325cb9c5ae84199b"
 

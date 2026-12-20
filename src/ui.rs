@@ -743,8 +743,19 @@ pub fn out_text(text: &str) {
 }
 
 /// Write one line to stdout, like `println!`.
+///
+/// D-294: control characters are written as `\xNN`, as `docs/UI.md` promises
+/// for image text, so a volume label or file name cannot drive the terminal.
+/// Line breaks inside the text are kept.
 pub fn out_line(args: fmt::Arguments<'_>) {
-    let mut text = fmt::format(args);
+    let raw = fmt::format(args);
+    let mut text = String::with_capacity(raw.len() + 1);
+    for (index, line) in raw.split('\n').enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(&term::sanitize(line));
+    }
     text.push('\n');
     out_text(&text);
 }

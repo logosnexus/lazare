@@ -64,8 +64,8 @@ SCENARIOS = {
 
 
 def load_baseline(path: Path) -> dict:
-    if not path.is_file():
-        return {}
+    # D-300: a missing baseline is an error, not an empty one that turns the
+    # relative checks off.
     data = json.loads(path.read_text())
     return data.get('scenarios', {})
 
@@ -80,15 +80,19 @@ def main():
                     help='fail when a scenario exceeds its committed relative baseline ratio')
     args = ap.parse_args()
     lazare = args.lazare.resolve()
+    # D-300: a missing binary, thresholds file or baseline stops the gate
+    # (exit 2) instead of printing PERF GREEN with checks left out.
     if not lazare.is_file():
-        print(f'SKIPPED perf (lazare missing: {lazare})')
-        return 0
-    cfg = {}
-    if args.thresholds.exists():
-        if tomllib is None:
-            print('ERROR perf: reading the thresholds file needs Python 3.11 or newer (tomllib)')
+        print(f'ERROR perf: lazare binary not found: {lazare}')
+        return 2
+    for label, path in (('thresholds file', args.thresholds), ('baseline', args.baseline)):
+        if not path.is_file():
+            print(f'ERROR perf: {label} not found: {path}')
             return 2
-        cfg = tomllib.loads(args.thresholds.read_text())
+    if tomllib is None:
+        print('ERROR perf: reading the thresholds file needs Python 3.11 or newer (tomllib)')
+        return 2
+    cfg = tomllib.loads(args.thresholds.read_text())
     scenarios_cfg = cfg.get('scenarios', {})
     baseline = load_baseline(args.baseline)
 
