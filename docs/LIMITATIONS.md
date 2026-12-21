@@ -48,7 +48,9 @@ behind it where one exists.
   ESX/COWD and compressed streamOptimized VMDK are refused with an error. There
   is no decryption, and no claim is made that every encrypted variant is
   detected before parsing. The dynamic VHD reader ignores the per-sector
-  presence bitmap unless `--vhd-sector-bitmap honour` is given.
+  presence bitmap unless `--vhd-sector-bitmap honour` is given. A VMDK
+  descriptor may list at most 4096 extents (8 TiB of the 2 GiB extents of a
+  split image) and be at most 1 MiB long; a larger one is refused.
 - **Container fixtures.** The E01 reader was checked against `ewfacquire`
   output (one segment and a seven-segment set); both read back with the same
   SHA-256 as the source. The VHD and VMDK readers were verified with generated
