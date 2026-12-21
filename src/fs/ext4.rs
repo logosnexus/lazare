@@ -7,7 +7,7 @@
 //! hard caps, and every walk (group table, extent tree, journal, directory
 //! tree) is bounded.
 
-mod crc;
+pub(crate) mod crc;
 mod dir;
 mod groups;
 mod inode;

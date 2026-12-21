@@ -7,8 +7,8 @@ behind it where one exists.
 
 ## Filesystems and containers
 
-- **Filesystems.** Only FAT12, FAT16, FAT32, exFAT, NTFS, ext2, ext3 and ext4
-  allocation metadata is read. APFS, HFS+, XFS, Btrfs and other filesystems
+- **Filesystems.** Only FAT12, FAT16, FAT32, exFAT, NTFS, ext2, ext3, ext4
+  and XFS allocation metadata is read. APFS, HFS+, Btrfs and other filesystems
   are not parsed: such a volume (or one Lazare cannot parse) is scanned raw with the
   warning `FS_DETECTION_FAILED`, which includes live files. An unpartitioned
   volume is recognised as foreign only by its signature (ext2/3/4, XFS,
@@ -27,6 +27,19 @@ behind it where one exists.
   descriptor is the stale backup and says the group was never used counts as
   in use. The readers were checked against volumes made by `mke2fs` 1.47 and
   written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
+- **XFS.** The log is never replayed: a volume that was not cleanly unmounted
+  is read as last written to disk, with a warning, so recent allocations and
+  deletions may be missing. A realtime device is not read, and an allocation
+  group whose header or free-space tree fails its checks is left out of the
+  free map (its space is not scanned and the report says so). The kernel
+  clears a freed inode's size, so a file recovered by `--recover metadata`
+  is rounded up to whole blocks until a validator finds its end. Names come
+  from directory blocks; a freed name in a directory small enough to live
+  inside its inode is not kept, and neither is a name in a directory that
+  has since been reused. A file whose block map tree was overwritten comes
+  back only as far as its map survives. The readers were checked against
+  volumes made by `mkfs.xfs` 6.6 (V4 and V5) and written by the Linux 6.18
+  kernel, with `xfs_db freesp` as the free-space oracle.
 - **Tested writers.** The FAT12/16 and exFAT readers were verified against
   `mkfs.fat`, `fsck.exfat`, `dump.exfat` and Lazare's own fixture writers, and
   NTFS against ntfs-3g volumes; volumes written by other implementations have

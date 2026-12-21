@@ -36,13 +36,13 @@ headers are encrypted (RAR "encrypt file names") cannot be carved at all.
 
 Raw/dd and split raw images, EnCase E01 segment sets, VHD, VMDK, stdin and
 physical devices. It reads the allocation metadata of FAT12, FAT16, FAT32,
-exFAT, NTFS, ext2, ext3 and ext4 inside MBR or GPT partitions; other
-filesystems, such as APFS, XFS, Btrfs and HFS+, are scanned raw. The [user guide](USAGE.md#input-images-and-devices) has the details.
+exFAT, NTFS, ext2, ext3, ext4 and XFS inside MBR or GPT partitions; other
+filesystems, such as APFS, Btrfs and HFS+, are scanned raw. The [user guide](USAGE.md#input-images-and-devices) has the details.
 
 ### How is Lazare different from PhotoRec, Foremost or Scalpel?
 
 All four carve files by signature. Lazare adds two things: on FAT, exFAT,
-NTFS and ext2/3/4 it scans only unallocated space, so live files are not recovered again,
+NTFS, ext2/3/4 and XFS it scans only unallocated space, so live files are not recovered again,
 and it validates each candidate's structure before writing it. It also writes
 a JSON report with a coverage map and per-file validity. PhotoRec supports far
 more file types and filesystems; Lazare focuses on fewer formats with stronger
@@ -73,10 +73,12 @@ verified files. See [status and validity](REPORTS.md#status-and-validity).
 ### Can Lazare recover the original file names?
 
 With `--recover metadata`, Lazare reads deleted FAT, exFAT and NTFS directory entries,
-and deleted ext2/3/4 inodes with the names left in their directories, and
+and deleted ext2/3/4 and XFS inodes with the names left in their directories, and
 reports their names, sizes and times in the JSON report. On ext3 and ext4 the
 kernel clears a deleted file's block map, so the file comes back only while the
-journal still holds an older copy of its inode. Output files are
+journal still holds an older copy of its inode. XFS keeps the map of a freed
+inode but clears its size, so the file comes back rounded up to whole blocks
+and the carver's validator trims it to the end of the file. Output files are
 always named by sequence, type and offset, so a recovered name never decides
 where a file is written.
 

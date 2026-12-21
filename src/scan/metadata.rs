@@ -159,12 +159,16 @@ pub(super) fn metadata_limits(opts: &ScanOptions, held_bytes: u64) -> (MetadataL
 /// D-381: the ext inode-table scan reports through the same warning codes as
 /// the NTFS `$MFT` scan, in its own words, and leaves the `$MFT` counters of
 /// the summary note alone.
-fn push_ext_scan_warnings(scan: &fsx::MetadataScanStats, state: &mut MetadataPassState<'_>) {
+fn push_ext_scan_warnings(
+    fs: &str,
+    scan: &fsx::MetadataScanStats,
+    state: &mut MetadataPassState<'_>,
+) {
     if scan.mft_skipped > 0 {
         state.warnings.push(Warning::new(
             "METADATA_MFT_SKIPPED",
             format!(
-                "ext inode table scan skipped {} inode(s) with a checksum mismatch or read error",
+                "{fs} inode scan skipped {} inode(s) or inode tree(s) with a checksum mismatch or read error",
                 scan.mft_skipped
             ),
         ));
@@ -173,7 +177,7 @@ fn push_ext_scan_warnings(scan: &fsx::MetadataScanStats, state: &mut MetadataPas
         state.warnings.push(Warning::new(
             "METADATA_MFT_LIMIT",
             format!(
-                "ext inode table scan examined {} inode(s) and left {} unscanned at the byte budget, the time budget or the deleted-entry limit",
+                "{fs} inode scan examined {} inode(s) and left {} unscanned at the byte budget, the time budget or the deleted-entry limit",
                 scan.mft_scanned, scan.mft_unscanned
             ),
         ));
@@ -187,6 +191,25 @@ fn metadata_cluster(offset: u64, volume: &FsInfo) -> Option<u64> {
     }
     let index = rel / volume.cluster_size;
     Some(index.saturating_add(volume.kind.first_cluster_number()))
+}
+
+/// D-392, D-393: what was checked for an entry rebuilt from a freed XFS inode.
+fn push_xfs_checks(entry: &fsx::DeletedEntry, checks: &mut Vec<ValidationCheck>) {
+    checks.push(ValidationCheck::new(
+        "inode_checksum",
+        Some(true),
+        "inode and block-map checksums, self-numbers and owners verified on version 5 volumes; mismatching ones skipped",
+    ));
+    checks.push(ValidationCheck::new(
+        "block_map",
+        Some(!entry.notes.iter().any(|n| n == fsx::xfs::NOTE_MAP_INCOMPLETE)),
+        "extent records left in the freed inode checked against the volume geometry and the walk limits",
+    ));
+    checks.push(ValidationCheck::new(
+        "size",
+        None,
+        "the size was cleared when the inode was freed; the content end comes from the file format",
+    ));
 }
 
 fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
@@ -234,6 +257,7 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
                 ));
             }
         }
+        fsx::xfs::SOURCE_INODE => push_xfs_checks(entry, &mut checks),
         crate::fs::exfat::METADATA_SOURCE => {
             let mismatch = entry
                 .notes
@@ -288,6 +312,7 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
         || entry.metadata_source == crate::fs::exfat::METADATA_SOURCE
         || entry.metadata_source == fsx::ext4::SOURCE_INODE
         || entry.metadata_source == fsx::ext4::SOURCE_JOURNAL
+        || entry.metadata_source == fsx::xfs::SOURCE_INODE
     {
         if entry.allocation_unknown {
             checks.push(ValidationCheck::new(
@@ -489,8 +514,9 @@ fn deleted_entries_for_volume(
     match catch_unwind(AssertUnwindSafe(|| {
         fsx::deleted_entries_for(&volume_ctx, volume, ctx.limits)
     })) {
-        Ok(Ok(deleted)) if volume.kind.is_ext() => {
-            push_ext_scan_warnings(&deleted.scan, state);
+        Ok(Ok(deleted)) if volume.kind.is_ext() || volume.kind == crate::fs::FsKind::Xfs => {
+            let fs = if volume.kind.is_ext() { "ext" } else { "XFS" };
+            push_ext_scan_warnings(fs, &deleted.scan, state);
             Some(deleted.entries)
         }
         Ok(Ok(deleted)) => {
@@ -1027,15 +1053,38 @@ fn process_metadata_entry(
         state.stats.unsupported = state.stats.unsupported.saturating_add(1);
     }
     let Materialized {
-        data,
-        fragments,
-        read_failed,
-        clipped,
+        mut data,
+        mut fragments,
+        mut read_failed,
+        mut clipped,
     } = materialize_metadata(ctx.source, entry, ctx.limits);
-    let budget_limited = clipped;
-    let Some((kind, analysis, detail)) = analyze_entry_contained(ctx, state, entry, &data) else {
+    let Some((mut kind, mut analysis, mut detail)) =
+        analyze_entry_contained(ctx, state, entry, &data)
+    else {
         return Ok(true);
     };
+    // D-393: an XFS entry runs to the end of its last block because the
+    // freed inode lost its size; the analyser's end of the content is the
+    // file's end, so the entry is cut there and read again.
+    let trimmed;
+    let entry = if entry.size_from_content() && analysis.end < data.len() {
+        let mut cut = entry.clone();
+        cut.trim_to(analysis.end as u64);
+        let again = materialize_metadata(ctx.source, &cut, ctx.limits);
+        let Some(found) = analyze_entry_contained(ctx, state, &cut, &again.data) else {
+            return Ok(true);
+        };
+        (kind, analysis, detail) = found;
+        data = again.data;
+        fragments = again.fragments;
+        read_failed = again.read_failed;
+        clipped = again.clipped;
+        trimmed = cut;
+        &trimmed
+    } else {
+        entry
+    };
+    let budget_limited = clipped;
     let hash = sha256_hex(&data);
 
     // Resident and sparse bytes have no stable physical start. Never annotate an

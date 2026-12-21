@@ -14,6 +14,8 @@ pub mod ext4;
 pub mod fat32;
 /// NTFS volume parsing and free-space cluster run enumeration.
 pub mod ntfs;
+/// XFS volume parsing (D-384 to D-396).
+pub mod xfs;
 
 use crate::image::record_unreadable_detail;
 use crate::io::{read_vec_at, ImageSource, OnReadError, RegionLog};
@@ -118,6 +120,22 @@ impl DeletedEntry {
     #[must_use]
     pub fn contiguity_assumed(&self) -> bool {
         self.is_fat_source() || self.notes.iter().any(|n| n == exfat::NOTE_CHAIN_ASSUMED)
+    }
+
+    /// True when the filesystem kept no size for the file, so the pieces run
+    /// to the end of its last block and the content's own end is the file's
+    /// end (D-393).
+    #[must_use]
+    pub fn size_from_content(&self) -> bool {
+        self.notes.iter().any(|n| n == xfs::NOTE_SIZE_FROM_EXTENTS)
+    }
+
+    /// Cut the pieces to the first `len` bytes of the file.
+    pub(crate) fn trim_to(&mut self, len: u64) {
+        self.pieces.retain(|p| p.volume_offset < len);
+        if let Some(last) = self.pieces.last_mut() {
+            last.length = last.length.min(len - last.volume_offset);
+        }
     }
 
     /// Sum of all piece lengths.
@@ -356,6 +374,9 @@ pub fn deleted_entries(ctx: &VolumeCtx<'_>, limits: &MetadataLimits) -> Result<D
     if let Some(found) = primary.as_ref().filter(|fs| fs.kind.is_ext()) {
         return ext4::deleted_entries(ctx, found.boot_at, limits);
     }
+    if primary.as_ref().is_some_and(|fs| fs.kind == FsKind::Xfs) {
+        return xfs::deleted_entries(ctx, limits);
+    }
     let boot_at = if primary.is_some() {
         None
     } else {
@@ -385,6 +406,9 @@ pub fn deleted_entries_for(
 ) -> Result<DeletedEntries> {
     if volume.kind.is_ext() {
         return ext4::deleted_entries(ctx, volume.boot_at, limits);
+    }
+    if volume.kind == FsKind::Xfs {
+        return xfs::deleted_entries(ctx, limits);
     }
     deleted_entries_at(ctx, volume.boot_at, limits)
 }
@@ -439,6 +463,8 @@ pub enum FsKind {
     Ext3,
     /// ext4 (D-370).
     Ext4,
+    /// XFS (D-384).
+    Xfs,
 }
 
 impl FsKind {
@@ -447,7 +473,7 @@ impl FsKind {
     #[must_use]
     pub fn first_cluster_number(self) -> u64 {
         match self {
-            FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => 0,
+            FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Xfs => 0,
             FsKind::Fat32 | FsKind::Fat12 | FsKind::Fat16 | FsKind::ExFat => 2,
         }
     }
@@ -470,6 +496,7 @@ impl std::fmt::Display for FsKind {
             FsKind::Ext2 => write!(f, "ext2"),
             FsKind::Ext3 => write!(f, "ext3"),
             FsKind::Ext4 => write!(f, "ext4"),
+            FsKind::Xfs => write!(f, "XFS"),
         }
     }
 }
@@ -1654,20 +1681,19 @@ fn push_free_capped(extents: &mut Vec<Extent>, extent: Extent, cap: usize) -> Re
     Ok(())
 }
 
-const SUPPORTED: &str = "FAT12/16/32, exFAT, NTFS or ext2/3/4";
+const SUPPORTED: &str = "FAT12/16/32, exFAT, NTFS, ext2/3/4 or XFS";
 
 /// The error for an image with no filesystem at offset 0 and no partition table.
 /// The first words are the wording earlier releases used; the parenthesis says
 /// what else was tried.
 const NOT_FOUND_AT_ZERO: &str =
-    "no FAT32/NTFS filesystem found at offset 0 (FAT12/16, exFAT and ext2/3/4 were tried too) \
+    "no FAT32/NTFS filesystem found at offset 0 (FAT12/16, exFAT, ext2/3/4 and XFS were tried too) \
 and no usable MBR/GPT partition table";
 
 /// Signatures of filesystems and encrypted volumes Lazare does not parse, as
 /// `(offset, magic, name)`. A match means the image is a volume whose live
 /// files the raw scan cannot tell apart, so it stays a degraded run (D-168).
 const FOREIGN_SIGNATURES: &[(u64, &[u8], &str)] = &[
-    (0, b"XFSB", "an XFS volume"),
     (0, b"LUKS\xba\xbe", "a LUKS-encrypted volume"),
     (3, b"-FVE-FS-", "a BitLocker-encrypted volume"),
     (3, b"ReFS", "a ReFS volume"),
@@ -1710,7 +1736,7 @@ impl std::error::Error for NoFilesystem {}
 
 /// The error for a partition table none of whose entries holds a volume.
 const NOT_FOUND_IN_TABLE: &str =
-    "no FAT32/NTFS filesystem found in the partition table (FAT12/16, exFAT and ext2/3/4 were tried too)";
+    "no FAT32/NTFS filesystem found in the partition table (FAT12/16, exFAT, ext2/3/4 and XFS were tried too)";
 
 /// Probe one absolute offset. Returns `Ok(None)` if the sector is not FAT12/16/32,
 /// `exFAT` or NTFS.
@@ -1784,6 +1810,14 @@ fn probe_with(
     // to a boot loader, so it is tried after every boot-sector format. A
     // superblock that fails validation is no volume; one that validates but
     // whose group table cannot be read is an error, as for the others.
+    // D-384: the XFS superblock fills the first sector, so its magic cannot
+    // sit beside a boot sector's; a superblock that fails validation is no
+    // volume.
+    if xfs::looks_like(source, offset, image_len) && xfs::superblock_valid(&ctx) {
+        let fs = xfs::parse(&ctx)
+            .with_context(|| format!("XFS superblock at byte {offset} but metadata unreadable"))?;
+        return Ok(Some(fs));
+    }
     if ext4::looks_like(source, offset, image_len) && ext4::superblock_valid(&ctx) {
         let fs = ext4::parse(&ctx).with_context(|| {
             format!(
