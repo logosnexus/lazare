@@ -632,7 +632,7 @@ fn assemble_scan_report(assembly: ScanReportAssembly<'_>) -> ScanReport {
 /// Returns the kept files and whether B-06 stopped nondeterministically.
 fn rejoin_split_files(
     ctx: &FragmentRecoveryCtx<'_>,
-    mut kept: Vec<CarvedData>,
+    (mut kept, records): (Vec<CarvedData>, &mut HeldCharge),
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
     internal_errors: &mut Vec<InternalError>,
@@ -648,6 +648,7 @@ fn rejoin_split_files(
         if opts.verified_only {
             retain_verified(&mut kept, stats, opts.verbose);
         }
+        recharge_records(records, &kept, "fragment recovery", warnings)?;
     }
     if opts.index_reassembly {
         let reassemble_ctx = reassemble::ReassembleCtx {
@@ -667,9 +668,40 @@ fn rejoin_split_files(
         if opts.verified_only {
             retain_verified(&mut kept, stats, opts.verbose);
         }
+        recharge_records(records, &kept, "index-guided reassembly", warnings)?;
     }
-    kept.extend(custom::carve_custom(ctx, stats, warnings)?);
+    kept.extend(custom::carve_custom(ctx, records, stats, warnings)?);
+    recharge_records(records, &kept, "the custom-signature pass", warnings)?;
     Ok((kept, fragment_nondeterministic))
+}
+
+/// D-499: the kept records stay until the write stage, so after each stage
+/// that replaces or adds records the charge follows what is kept. A growth
+/// that no longer fits is reported: the records exist already, and the run
+/// held more than `--max-memory` allows.
+fn recharge_records(
+    records: &mut HeldCharge,
+    kept: &[CarvedData],
+    stage: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
+    let want = kept_record_bytes(kept);
+    let held = records.held();
+    if want <= held {
+        records.shrink_to(want);
+        return Ok(());
+    }
+    if !records.try_grow(want - held, "keeping the recovered files")? {
+        warnings.push(Warning::new(
+            "CANDIDATE_LIMIT",
+            format!(
+                "the files {stage} kept need {} more bytes of results than --max-memory has \
+                 left; raise --max-memory",
+                want - held
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Scan an image and write carved files plus a report.
@@ -752,7 +784,7 @@ pub fn run_scan(
     };
     let (mut kept, fragment_nondeterministic) = rejoin_split_files(
         &fragment_ctx,
-        kept,
+        (kept, &mut records),
         &mut stats,
         &mut warnings,
         &mut internal_errors,

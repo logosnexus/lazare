@@ -55,6 +55,7 @@ struct Buffers {
 /// Run the pass; returns the carves to publish after the built-in ones.
 pub(super) fn carve_custom(
     run: &CustomRun<'_>,
+    records: &mut HeldCharge,
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
 ) -> Result<Vec<CarvedData>> {
@@ -110,12 +111,14 @@ pub(super) fn carve_custom(
         remaining: max.saturating_sub(run.candidates.len()),
         hits: 0,
         limit_hit: false,
+        memory_hit: false,
+        records,
         done: 0,
         out: Vec::new(),
         status: &status,
     };
     for (extent_id, extent) in run.extents.iter().enumerate() {
-        if run.stop.check() || pass.limit_hit {
+        if run.stop.check() || pass.limit_hit || pass.memory_hit {
             break;
         }
         pass.extent(extent_id, extent, &mut buffers, stats)?;
@@ -127,6 +130,16 @@ pub(super) fn carve_custom(
             format!(
                 "the custom-signature pass stopped at the --max-candidates limit ({max} header \
                  candidates in all); raise --max-candidates to search the rest"
+            ),
+        ));
+    }
+    if pass.memory_hit {
+        warnings.push(Warning::new(
+            "CANDIDATE_LIMIT",
+            format!(
+                "--max-memory holds {} custom-signature carve(s); the pass stopped there \
+                 (raise --max-memory to search the rest)",
+                pass.out.len()
             ),
         ));
     }
@@ -145,6 +158,9 @@ struct Pass<'a, 'r> {
     remaining: usize,
     hits: usize,
     limit_hit: bool,
+    /// D-499: a kept record did not fit in `--max-memory`.
+    memory_hit: bool,
+    records: &'a mut HeldCharge,
     done: u64,
     out: Vec<CarvedData>,
     status: &'a crate::ui::StatusHandle,
@@ -161,6 +177,7 @@ impl Pass<'_, '_> {
         let mut cursors = vec![Cursor::default(); self.sigs.defs.len()];
         let end = extent.end();
         let mut pos = extent.offset;
+        let Buffers { scan, work } = buffers;
         while pos < end {
             if self.run.stop.check() || self.limit_hit {
                 return Ok(());
@@ -168,38 +185,49 @@ impl Pass<'_, '_> {
             let left = end - pos;
             let step = usize::try_from(left.min(WINDOW as u64)).unwrap_or(WINDOW);
             let read = usize::try_from(left.min((WINDOW + self.overlap) as u64)).unwrap_or(step);
-            let Some(window) = buffers.scan.get_mut(..read) else {
+            let Some(window) = scan.get_mut(..read) else {
                 bail!("custom-signature scan buffer is too small");
             };
             read_exact_at(self.run.source, window, pos)
                 .with_context(|| format!("cannot read the image at offset {pos}"))?;
+            let window: &[u8] = window;
             for (index, def) in self.sigs.defs.iter().enumerate() {
-                let starts: Vec<usize> = buffers
-                    .scan
-                    .get(..read)
-                    .map(|w| {
-                        memchr::memmem::find_iter(w, &def.anchor)
-                            .take_while(|rel| *rel < step)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for rel in starts {
-                    let header_ok = buffers
-                        .scan
-                        .get(rel..read)
-                        .is_some_and(|bytes| def.header_matches(bytes));
-                    if !header_ok {
+                let Some(cursor) = cursors.get_mut(index) else {
+                    continue;
+                };
+                let finder = memchr::memmem::Finder::new(&def.anchor);
+                // D-498: every anchor is tried, overlapping ones included
+                // (`41 41` occurs at every byte of a run of `41`), and the
+                // hits are walked one by one instead of being collected.
+                let mut from = 0usize;
+                while let Some(rel) = window
+                    .get(from..)
+                    .and_then(|rest| finder.find(rest))
+                    .map(|found| found + from)
+                {
+                    if rel >= step {
+                        break;
+                    }
+                    from = rel + 1;
+                    if !window
+                        .get(rel..)
+                        .is_some_and(|bytes| def.header_matches(bytes))
+                    {
                         continue;
                     }
                     let at = pos + rel as u64;
                     let Some(start) = at.checked_sub(def.header_offset) else {
                         continue;
                     };
-                    let Some(cursor) = cursors.get_mut(index) else {
-                        continue;
-                    };
                     if start < extent.offset || start < cursor.next_free {
                         continue;
+                    }
+                    // D-498: `--align` applies to where a custom file starts.
+                    if !aligned(start, self.run.opts.align, self.run.volumes) {
+                        continue;
+                    }
+                    if self.run.stop.check() {
+                        return Ok(());
                     }
                     if self.remaining == 0 {
                         self.limit_hit = true;
@@ -214,9 +242,14 @@ impl Pass<'_, '_> {
                         extent_id,
                         extent_end: end,
                     };
-                    if let Some(data) = carve_one(self.run, &hit, cursor, &mut buffers.work, stats)?
-                    {
-                        self.out.push(data);
+                    match carve_one(self.run, &hit, cursor, work, stats)? {
+                        Carve::Kept(data) => {
+                            if !self.keep(*data)? {
+                                return Ok(());
+                            }
+                        }
+                        Carve::Dropped => {}
+                        Carve::Stopped => return Ok(()),
                     }
                 }
             }
@@ -226,6 +259,33 @@ impl Pass<'_, '_> {
         }
         Ok(())
     }
+
+    /// D-499: charge one kept carve record to `--max-memory` for the rest of
+    /// the scan, as the built-in carve records are. `false` when it does not
+    /// fit: the pass stops there and says so.
+    fn keep(&mut self, data: CarvedData) -> Result<bool> {
+        let bytes = (std::mem::size_of::<CarvedData>() as u64)
+            .saturating_add(super::carve::record_heap_bytes(&data));
+        if !self
+            .records
+            .try_grow(bytes, "keeping custom-signature carves")?
+        {
+            self.memory_hit = true;
+            return Ok(false);
+        }
+        self.out.push(data);
+        Ok(true)
+    }
+}
+
+/// What [`carve_one`] decided for one header.
+enum Carve {
+    Kept(Box<CarvedData>),
+    /// Not kept: no required footer, too small, `--complete-only`, or a
+    /// size limit shorter than the header.
+    Dropped,
+    /// A Ctrl-C or the time budget ended a footer search or a hash.
+    Stopped,
 }
 
 /// One header match.
@@ -239,24 +299,33 @@ struct Hit<'a> {
     extent_end: u64,
 }
 
-/// Decide the end of one carve and hash it. `None` when the carve is not
-/// kept (no required footer, too small, `--complete-only`).
+/// Decide the end of one carve and hash it.
 fn carve_one(
     run: &CustomRun<'_>,
     hit: &Hit<'_>,
     cursor: &mut Cursor,
     work: &mut [u8],
     stats: &mut ScanStats,
-) -> Result<Option<CarvedData>> {
+) -> Result<Carve> {
     let def = hit.def;
     let opts = run.opts;
     let longest = def.max_size.min(opts.max_size.max(1));
     let limit = hit.start.saturating_add(longest).min(hit.extent_end);
     let header_end = hit.at.saturating_add(def.header.len() as u64);
+    if header_end > limit {
+        // D-498: a size limit (`--max-size`, or the end of the region) that
+        // does not hold the whole header leaves no file to carve.
+        stats.rejected = stats.rejected.saturating_add(1);
+        return Ok(Carve::Dropped);
+    }
     let footer_end = match &def.footer {
         Some(footer) => {
             let from = header_end.max(cursor.footer_clear);
-            let found = find_footer(run.source, footer, from, limit, work)?;
+            let found = match find_footer(run, footer, from, limit, work)? {
+                FooterSearch::Found(at) => Some(at),
+                FooterSearch::Absent => None,
+                FooterSearch::Stopped => return Ok(Carve::Stopped),
+            };
             if found.is_none() {
                 // Every footer start below this point was searched.
                 cursor.footer_clear = limit
@@ -272,14 +341,14 @@ fn carve_one(
         Some(end) => (end, true, "custom_footer_found"),
         None if def.require_footer => {
             stats.rejected = stats.rejected.saturating_add(1);
-            return Ok(None);
+            return Ok(Carve::Dropped);
         }
         None => {
             let cut = hit
                 .start
                 .saturating_add(opts.max_truncated_size.max(1))
                 .min(limit)
-                .max(header_end.min(limit));
+                .max(header_end);
             let reason = if def.footer.is_some() {
                 "custom_footer_not_found"
             } else {
@@ -292,51 +361,77 @@ fn carve_one(
     let len = end.saturating_sub(hit.start);
     if len < opts.min_size {
         stats.below_min_size = stats.below_min_size.saturating_add(1);
-        return Ok(None);
+        return Ok(Carve::Dropped);
     }
     if opts.complete_only && !complete {
         stats.skipped_complete_only = stats.skipped_complete_only.saturating_add(1);
-        return Ok(None);
+        return Ok(Carve::Dropped);
     }
-    let sha256 = hash_range(run.source, hit.start, len, work)?;
-    Ok(Some(carved_data(hit, len, complete, reason, sha256)))
+    let Some(sha256) = hash_range(run, hit.start, len, work)? else {
+        return Ok(Carve::Stopped);
+    };
+    Ok(Carve::Kept(Box::new(carved_data(
+        hit, len, complete, reason, sha256,
+    ))))
+}
+
+/// The outcome of [`find_footer`].
+enum FooterSearch {
+    Found(u64),
+    Absent,
+    /// The run's stop (Ctrl-C or the time budget) ended the search.
+    Stopped,
 }
 
 /// The first footer that starts in `[from, limit - footer.len()]`, read in
-/// windows that overlap by one byte less than the footer.
+/// windows that overlap by one byte less than the footer. D-498: the run's
+/// stop is polled between windows.
 fn find_footer(
-    source: &dyn ImageSource,
+    run: &CustomRun<'_>,
     footer: &[u8],
     from: u64,
     limit: u64,
     work: &mut [u8],
-) -> Result<Option<u64>> {
+) -> Result<FooterSearch> {
     let flen = footer.len() as u64;
     let step = (work.len() as u64).saturating_sub(flen).max(1);
     let mut pos = from;
     while pos.saturating_add(flen) <= limit {
+        if run.stop.check() {
+            return Ok(FooterSearch::Stopped);
+        }
         let read = usize::try_from((limit - pos).min(work.len() as u64)).unwrap_or(0);
         let Some(window) = work.get_mut(..read) else {
             bail!("custom-signature footer buffer is too small");
         };
-        read_exact_at(source, window, pos)
+        read_exact_at(run.source, window, pos)
             .with_context(|| format!("cannot read the image at offset {pos}"))?;
         if let Some(rel) = memchr::memmem::find(window, footer) {
-            return Ok(Some(pos + rel as u64));
+            return Ok(FooterSearch::Found(pos + rel as u64));
         }
         if (read as u64) < work.len() as u64 {
             break;
         }
         pos = pos.saturating_add(step);
     }
-    Ok(None)
+    Ok(FooterSearch::Absent)
 }
 
-fn hash_range(source: &dyn ImageSource, start: u64, len: u64, work: &mut [u8]) -> Result<String> {
+/// SHA-256 of `len` bytes from `start`; `None` when the run's stop ended
+/// the read (D-498).
+fn hash_range(
+    run: &CustomRun<'_>,
+    start: u64,
+    len: u64,
+    work: &mut [u8],
+) -> Result<Option<String>> {
     let mut hasher = sha2::Sha256::new();
     let mut at = start;
     let mut left = len;
     while left > 0 {
+        if run.stop.check() {
+            return Ok(None);
+        }
         let take = usize::try_from(left.min(work.len() as u64)).unwrap_or(work.len());
         let Some(chunk) = work.get_mut(..take) else {
             bail!("custom-signature hash buffer is empty");
@@ -344,13 +439,13 @@ fn hash_range(source: &dyn ImageSource, start: u64, len: u64, work: &mut [u8]) -
         if chunk.is_empty() {
             bail!("custom-signature hash buffer is empty");
         }
-        read_exact_at(source, chunk, at)
+        read_exact_at(run.source, chunk, at)
             .with_context(|| format!("cannot read the image at offset {at}"))?;
         hasher.update(&*chunk);
         at = at.saturating_add(take as u64);
         left -= take as u64;
     }
-    Ok(hex(&hasher.finalize()))
+    Ok(Some(hex(&hasher.finalize())))
 }
 
 fn carved_data(

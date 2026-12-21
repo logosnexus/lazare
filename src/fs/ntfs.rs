@@ -2,8 +2,7 @@
 use super::{
     fat32::SliceSource, read_or_unreadable, sanitize_name, DeletedEntries, DeletedEntry, FsInfo,
     FsKind, MetadataLimits, MetadataPiece, MetadataPieceKind, MetadataReads, MetadataScanStats,
-    MetadataStop,
-    VolumeCtx,
+    MetadataStop, VolumeCtx,
 };
 use crate::fs::push_free;
 use crate::io::{read_vec_at, ImageSource, OnReadError};

@@ -32,8 +32,7 @@ use crate::fs::{HistorySources, PartitionSel};
 use crate::io::{InputFormat, OnReadError, VhdSectorBitmap, DEFAULT_MAX_CONTAINER_SECTIONS};
 use crate::scan::{
     self, AlignMode, ScanMode, SyncMode, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_FRAG_CANDIDATES,
-    DEFAULT_MAX_GAP_CLUSTERS, DEFAULT_MAX_REGIONS,
-    MAX_FRAGMENTS_LIMIT, SCHEMA_VERSION,
+    DEFAULT_MAX_GAP_CLUSTERS, DEFAULT_MAX_REGIONS, MAX_FRAGMENTS_LIMIT, SCHEMA_VERSION,
 };
 use crate::signatures::{FileType, PdfEofMode, ValidationMode, DEFAULT_MAX_VALIDATOR_MEMORY};
 use crate::ui;
