@@ -957,6 +957,59 @@ fn d293_report_named_as_the_next_segment_is_refused() {
     assert!(!report.exists());
 }
 
+/// D-527: `image`'s image, map and log and `info`'s log are held to the same
+/// rule: none may become the next segment of the source set.
+#[test]
+fn d527_image_and_info_outputs_named_as_the_next_segment_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = mixed_raw_image();
+    let half = image.len() / 2;
+    fs::write(dir.path().join("t.001"), &image[..half]).unwrap();
+    fs::write(dir.path().join("t.002"), &image[half..]).unwrap();
+    let first = dir.path().join("t.001");
+    let next = dir.path().join("t.003");
+    let elsewhere = dir.path().join("copy.raw");
+    for args in [
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "-o",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "-o",
+            elsewhere.to_str().unwrap(),
+            "--map",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "--hash-only",
+            "--log-file",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "info",
+            first.to_str().unwrap(),
+            "--log-file",
+            next.to_str().unwrap(),
+        ],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("segment"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(!next.exists(), "{args:?}");
+        assert!(!elsewhere.exists(), "{args:?}");
+    }
+}
+
 /// D-296: two report paths that differ only by `..` through a directory that
 /// does not exist yet are the same file.
 #[test]

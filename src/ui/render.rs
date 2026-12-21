@@ -552,6 +552,9 @@ impl Renderer {
             file: None, path, ..
         } = &self.log
         {
+            if super::held_log_refused() {
+                return;
+            }
             // D-523: through the same opener as a released log (owner-only,
             // no link followed).
             let created = super::open_log_file(path).ok();

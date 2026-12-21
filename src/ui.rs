@@ -354,6 +354,18 @@ struct Sink {
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 static NEXT_PHASE: AtomicU64 = AtomicU64::new(1);
+/// D-527: the held log's path was refused (it would become a segment of the
+/// image), so a run that ends without releasing it does not create it.
+static HELD_LOG_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// D-527: never create the held log (see [`HELD_LOG_REFUSED`]).
+pub fn refuse_held_log() {
+    HELD_LOG_REFUSED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn held_log_refused() -> bool {
+    HELD_LOG_REFUSED.load(Ordering::SeqCst)
+}
 
 /// Events the channel holds before a producer waits for the renderer.
 const QUEUE_DEPTH: usize = 4096;

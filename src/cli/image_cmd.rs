@@ -340,6 +340,13 @@ pub(super) fn image(args: ImageArgs) -> Result<i32> {
         imaging::refuse_same_file(&backing, log, "source")
             .context("--log-file would overwrite the source")?;
     }
+    // D-527: nothing this run writes may become the next segment of the
+    // source set (`-o t.003` beside `t.001` and `t.002`).
+    let mut written = args.written_files();
+    if let Some(log) = &args.display.log_file {
+        written.push(("--log-file", log.as_path()));
+    }
+    super::refuse_outputs_as_segments(&written, source.format, &backing)?;
     crate::ui::release_log()?;
     if args.hash_only {
         return hash_only(&args, &source, &interrupt);
