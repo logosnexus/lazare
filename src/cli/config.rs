@@ -27,6 +27,7 @@ use clap::{Arg, ArgAction, Command};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
+use std::path::Path;
 use toml_edit::{Item, TableLike, Value};
 
 /// Largest config file read; a real one is a few hundred bytes.
@@ -268,7 +269,8 @@ fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
 }
 
 fn read(path: &OsString, shown: &str) -> Result<String, ConfigError> {
-    let file = std::fs::File::open(path).map_err(|err| {
+    // D-525: only a regular file (a FIFO would block the open forever).
+    let file = crate::util::open_regular_file(Path::new(path), true).map_err(|err| {
         ConfigError(
             ErrorKind::Io,
             format!("cannot read config file '{shown}': {err}"),
