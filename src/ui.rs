@@ -420,19 +420,48 @@ fn send(event: Event) {
     }
 }
 
-fn open_log_file(path: &std::path::Path) -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("cannot open log file '{}'", path.display()))
+/// D-523: open the `--log-file` for appending. A new log is created
+/// owner-only (0600 before the umask), like every other output; the log
+/// names the evidence and what was found in it. A symbolic link at the path
+/// is refused rather than followed (on Unix by the open itself), so a link
+/// planted where the log goes cannot redirect it. An existing file keeps its
+/// mode: the user created it and chose who may read it.
+pub(crate) fn open_log_file(path: &std::path::Path) -> Result<std::fs::File> {
+    open_log(path, true)
 }
 
 fn open_existing_log_file(path: &std::path::Path) -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .with_context(|| format!("cannot open log file '{}'", path.display()))
+    open_log(path, false)
+}
+
+fn open_log(path: &std::path::Path, create: bool) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(create).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(crate::util::OUTPUT_FILE_MODE);
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits();
+        options.custom_flags(i32::try_from(nofollow).unwrap_or(0));
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!(
+            "cannot open log file '{}': it is a symbolic link, which is not followed",
+            path.display()
+        );
+    }
+    options.open(path).map_err(|error| {
+        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        if link {
+            anyhow::anyhow!(
+                "cannot open log file '{}': it is a symbolic link, which is not followed",
+                path.display()
+            )
+        } else {
+            anyhow::Error::from(error).context(format!("cannot open log file '{}'", path.display()))
+        }
+    })
 }
 
 /// D-253: write the held log from now on. Call once the log path has been

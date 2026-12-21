@@ -670,7 +670,9 @@ auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
 never what is carved, the reports or the exit status. `lazare info` and
 `lazare image` take `-q`, `-v` and `--log-file` too. A log file is refused when
 it names the source, a file the run writes, or a path on the device being read
-(unless `--allow-same-device`). The banner is drawn with
+(unless `--allow-same-device`). A new log file is created readable by its
+owner only (mode 0600 on Unix); an existing one is appended to and keeps its
+mode; a symbolic link at the path is refused, not followed. The banner is drawn with
 block characters on terminals known to render them and as ASCII elsewhere.
 The full layout is in [Terminal output](UI.md).
 

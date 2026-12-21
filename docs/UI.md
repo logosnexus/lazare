@@ -103,7 +103,7 @@ backtraces:
 | `--no-color` | off | same as `--color never`, and wins over `--color` (all commands) |
 | `--no-banner` | off | omit the logo, tagline and disclaimer (also the way out if the automatic character-set choice is wrong for a console); also on `info` and `image` (D-138) |
 | `--json` | off | NDJSON on stdout: one object per finding, then a summary object |
-| `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); an unwritable path is an error |
+| `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); a new file is owner-only (0600), a symbolic link at the path is refused, an unwritable path is an error |
 
 `scan --help` is grouped into **Input**, **Volumes**, **Find**, **Keep**,
 **Recovery**, **Output**, **Reports**, **Limits**, **Display** and **Misc**
