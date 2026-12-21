@@ -179,6 +179,9 @@ pub struct EwfSummary {
     pub error_entries: usize,
 }
 
+/// D-531: chunks compressed per thread before they are written.
+const CHUNKS_PER_THREAD: usize = 4;
+
 /// The source rounded up to whole sectors: the media length an E01 holds.
 pub fn media_len(len: u64) -> u64 {
     len.div_ceil(BYTES_PER_SECTOR)
@@ -510,8 +513,8 @@ impl<W: Write + Seek> EwfWriter<W> {
             point
                 .open
                 .as_ref()
-                .is_none_or(|group| group.entries.len() < MAX_TABLE_ENTRIES),
-            "the resume state's open E01 group is too large"
+                .is_none_or(|group| open_group_fits(group, point.file_len)),
+            "the resume state's open E01 group is out of place"
         );
         let volume = volume_payload(&spec, media_len, chunks_total)?;
         let level = spec.compression.level();
@@ -519,6 +522,14 @@ impl<W: Write + Seek> EwfWriter<W> {
             Some(level) => Some(compress(&vec![0u8; CHUNK_SIZE], level)?),
             None => None,
         };
+        if let Some(group) = &point.open {
+            // D-530 (P-I4): a crash after this group was closed and before the
+            // next checkpoint left its finished descriptor here; the group is
+            // open again, so its placeholder is restored.
+            out.seek(SeekFrom::Start(group.descriptor))?;
+            out.write_all(&[0u8; DESCRIPTOR_LEN as usize])
+                .context("cannot write the E01 sectors placeholder")?;
+        }
         out.seek(SeekFrom::Start(point.file_len))?;
         Ok(Self {
             out,
@@ -569,14 +580,20 @@ impl<W: Write + Seek> EwfWriter<W> {
     /// `sectors` groups as needed.
     fn put_chunks(&mut self, chunks: &[&[u8]]) -> Result<()> {
         let level = self.level;
-        let zero = self.zero_chunk.as_deref();
-        let stored: Vec<Result<(Vec<u8>, bool)>> = chunks
-            .par_iter()
-            .map(|chunk| encode_chunk(chunk, level, zero))
-            .collect();
-        for item in stored {
-            let (bytes, compressed) = item?;
-            self.put_chunk(&bytes, compressed)?;
+        // D-531 (P-I5): a few chunks per thread at a time, so the compressed
+        // copies held before they are written stay small however large one
+        // write is (`--chunk-size` is charged once, for the read buffer).
+        let batch = rayon::current_num_threads().max(1) * CHUNKS_PER_THREAD;
+        for group in chunks.chunks(batch) {
+            let zero = self.zero_chunk.as_deref();
+            let stored: Vec<Result<(Vec<u8>, bool)>> = group
+                .par_iter()
+                .map(|chunk| encode_chunk(chunk, level, zero))
+                .collect();
+            for item in stored {
+                let (bytes, compressed) = item?;
+                self.put_chunk(&bytes, compressed)?;
+            }
         }
         Ok(())
     }
@@ -593,7 +610,9 @@ impl<W: Write + Seek> EwfWriter<W> {
         }
         let pos = self.pos;
         let group = self.group.as_mut().context("no open E01 sectors group")?;
-        let relative = pos - group.base;
+        let relative = pos
+            .checked_sub(group.base)
+            .context("the open E01 sectors group starts after the write position")?;
         ensure!(
             relative <= MAX_ENTRY_OFFSET,
             "an E01 sectors group grew past 2 GiB"
@@ -703,12 +722,19 @@ fn replay_groups<R: Read + Seek>(
     }
     if let Some(group) = &point.open {
         ensure!(
-            group.descriptor == at && group.entries.len() < MAX_TABLE_ENTRIES,
+            group.descriptor == at && open_group_fits(group, point.file_len),
             "the open E01 group is out of place"
         );
         let placeholder = read_bytes(file, group.descriptor, DESCRIPTOR_LEN)?;
+        // D-530 (P-I4): the group may have been closed after the checkpoint,
+        // and its descriptor written, before a crash; that is the same file.
+        let mut closed_since = || {
+            read_descriptor(file, group.descriptor, "sectors").is_ok_and(|(next, size)| {
+                group.descriptor.checked_add(size) == Some(next) && next >= point.file_len
+            })
+        };
         ensure!(
-            placeholder.iter().all(|&b| b == 0) && group.base == group.descriptor + DESCRIPTOR_LEN,
+            placeholder.iter().all(|&b| b == 0) || closed_since(),
             "the open E01 group's descriptor is not the expected placeholder"
         );
         replay_chunks(file, group.base, &group.entries, point.file_len, feed)
@@ -719,6 +745,16 @@ fn replay_groups<R: Read + Seek>(
         );
         Ok(())
     }
+}
+
+/// D-530 (P-I3): an open group as a checkpoint leaves it: its data right
+/// after its placeholder, at least one chunk (a group opens with its first
+/// chunk and closes when full) and nothing past the checkpoint's end.
+fn open_group_fits(group: &OpenGroup, file_len: u64) -> bool {
+    !group.entries.is_empty()
+        && group.entries.len() < MAX_TABLE_ENTRIES
+        && group.descriptor.checked_add(DESCRIPTOR_LEN) == Some(group.base)
+        && group.base < file_len
 }
 
 fn read_bytes<R: Read + Seek>(file: &mut R, at: u64, len: u64) -> Result<Vec<u8>> {
@@ -963,8 +999,9 @@ fn table_payload(entries: &[u32], base: u64) -> Result<Vec<u8>> {
 }
 
 /// Unreadable byte ranges as `(first sector, sector count)` entries, merged
-/// and clipped to the media. A range that starts past sector 2^32 - 1 cannot
-/// be expressed in `error2` and is left to the map file.
+/// and clipped to the media. D-532: `error2` addresses sectors with 32 bits,
+/// so only the part of a range below sector 2^32 is listed; the rest (on
+/// media over 2 TiB) is left to the map file, which lists every range.
 fn error_entries(unreadable: &[UnreadableRegion], media_len: u64) -> Vec<(u32, u32)> {
     let mut sectors: Vec<(u64, u64)> = unreadable
         .iter()
@@ -987,21 +1024,20 @@ fn error_entries(unreadable: &[UnreadableRegion], media_len: u64) -> Vec<(u32, u
             _ => merged.push((start, end)),
         }
     }
+    const LIMIT: u64 = 1 << 32;
     let mut out = Vec::new();
     for (start, end) in merged {
-        let Ok(first) = u32::try_from(start) else {
-            continue;
-        };
-        let mut left = end - start;
-        let mut at = first;
-        while left > 0 {
-            let count = u32::try_from(left).unwrap_or(u32::MAX);
-            out.push((at, count));
-            left -= u64::from(count);
-            match at.checked_add(count) {
-                Some(next) => at = next,
-                None => break,
-            }
+        let mut at = start;
+        let end = end.min(LIMIT);
+        while at < end {
+            // `at < 2^32` and `end <= 2^32`: every listed sector's number
+            // fits in 32 bits.
+            let count = (end - at).min(u64::from(u32::MAX));
+            let (Ok(first), Ok(n)) = (u32::try_from(at), u32::try_from(count)) else {
+                break;
+            };
+            out.push((first, n));
+            at += count;
         }
     }
     out
@@ -1260,6 +1296,94 @@ mod tests {
             len,
             reason: "test".into(),
             detail: None,
+        }
+    }
+
+    #[test]
+    fn d532_error2_lists_only_sectors_with_32_bit_numbers() {
+        let sector = BYTES_PER_SECTOR;
+        let media = 1u64 << 45; // 64 TiB
+                                // Crosses sector 2^32: listed up to there, never wrapped.
+        let crossing = [region(((1u64 << 32) - 16) * sector, 64 * sector)];
+        assert_eq!(error_entries(&crossing, media), vec![((u32::MAX - 15), 16)]);
+        // Longer than u32::MAX sectors from 0: split, and stops at 2^32.
+        let long = [region(0, (1u64 << 33) * sector)];
+        assert_eq!(
+            error_entries(&long, media),
+            vec![(0, u32::MAX), (u32::MAX, 1)]
+        );
+        // Wholly past 2^32: left to the map file.
+        let past = [region((1u64 << 32) * sector, sector)];
+        assert!(error_entries(&past, media).is_empty());
+    }
+
+    /// A partial E01 of `chunks` chunks with its checkpoint (one open group).
+    fn partial(chunks: usize) -> (Vec<u8>, EwfCheckpoint, Vec<u8>) {
+        let data: Vec<u8> = (0..CHUNK_SIZE * (chunks + 2))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let mut writer = EwfWriter::new(
+            Cursor::new(Vec::new()),
+            spec(data.len() as u64, EwfCompression::Fast),
+        )
+        .unwrap();
+        writer.write(&data[..CHUNK_SIZE * chunks]).unwrap();
+        let point = writer.checkpoint().unwrap();
+        let file = writer.out_mut().get_ref().clone();
+        (file, point, data)
+    }
+
+    #[test]
+    fn d530_a_group_closed_after_the_checkpoint_still_replays() {
+        let (mut file, point, data) = partial(3);
+        let group = point.open.clone().unwrap();
+        // What `close_group` writes in place before a crash: a finished
+        // `sectors` descriptor where the placeholder was.
+        let end = point.file_len + 1000;
+        let at = usize::try_from(group.descriptor).unwrap();
+        file[at..at + DESCRIPTOR_LEN as usize].copy_from_slice(&descriptor(
+            "sectors",
+            end,
+            end - group.descriptor,
+        ));
+        let mut fed = Vec::new();
+        let replayed = replay(&mut Cursor::new(file.clone()), &point, &mut |d: &[u8]| {
+            fed.extend_from_slice(d);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fed, &data[..CHUNK_SIZE * 3]);
+        // The resumed writer restores the placeholder.
+        let writer =
+            EwfWriter::resume(Cursor::new(file), &point, data.len() as u64, replayed).unwrap();
+        let file = writer.out.into_inner();
+        assert!(file[at..at + DESCRIPTOR_LEN as usize]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn d530_an_empty_or_misplaced_open_group_is_refused() {
+        let (file, point, data) = partial(2);
+        let mut empty = point.clone();
+        if let Some(group) = &mut empty.open {
+            group.entries.clear();
+        }
+        let mut beyond = point.clone();
+        if let Some(group) = &mut beyond.open {
+            beyond.file_len = group.base;
+        }
+        for bad in [empty, beyond] {
+            assert!(replay(&mut Cursor::new(file.clone()), &bad, &mut |_: &[u8]| Ok(())).is_err());
+            let media = Replayed {
+                bytes: bad.chunks * CHUNK_SIZE as u64,
+                md5: Md5::new(),
+                sha1: Sha1::new(),
+            };
+            assert!(
+                EwfWriter::resume(Cursor::new(file.clone()), &bad, data.len() as u64, media)
+                    .is_err()
+            );
         }
     }
 
