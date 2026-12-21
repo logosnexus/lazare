@@ -236,6 +236,164 @@ fn d416_manual_pages() {
         scan.contains("\\-\\-signatures"),
         "the scan page lists every option"
     );
+    #[cfg(unix)]
+    {
+        // D-524: manual pages are for every user of the system.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.path().join("lazare.1"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "{mode:o}");
+    }
     let missing = run(&["man", "--output", dir.path().join("nope").to_str().unwrap()]);
     assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn d520_lists_that_name_nothing_fail_and_bad_lines_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, _) = scan_dir(dir.path());
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    // An empty or comment-only manifest names nothing: exit 1.
+    for text in ["", "# only a comment\n\n"] {
+        fs::write(out.join("SHA256SUMS"), text).unwrap();
+        let result = run(&["verify", out.to_str().unwrap()]);
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "{text:?}: {}",
+            stdout(&result)
+        );
+        assert!(
+            stderr(&result).contains("lists no file"),
+            "{}",
+            stderr(&result)
+        );
+    }
+    // So does a report whose files[] is empty.
+    let empty = dir.path().join("empty.json");
+    fs::write(&empty, r#"{"files":[]}"#).unwrap();
+    let result = run(&[
+        "verify",
+        out.to_str().unwrap(),
+        "--report",
+        empty.to_str().unwrap(),
+        "--no-manifest",
+    ]);
+    assert_eq!(result.status.code(), Some(1), "{}", stdout(&result));
+    // A manifest of malformed lines only is reported line by line: exit 5.
+    fs::write(out.join("SHA256SUMS"), "not a manifest line\n").unwrap();
+    for json in [false, true] {
+        let mut args = vec!["verify", out.to_str().unwrap()];
+        if json {
+            args.push("--json");
+        }
+        let result = run(&args);
+        assert_eq!(result.status.code(), Some(5), "{}", stdout(&result));
+        assert!(
+            stdout(&result).contains("SHA256SUMS line 1"),
+            "{}",
+            stdout(&result)
+        );
+    }
+    // An overlong line is one bad line; the other lines are still checked.
+    let good = format!(
+        "{}  00001_jpg_0000000000000000.jpg\n",
+        sha256(b"first file")
+    );
+    let long = format!("{}  {}\n", sha256(b"x"), "a".repeat(20_000));
+    fs::write(out.join("SHA256SUMS"), format!("{long}{good}")).unwrap();
+    let result = run(&["verify", out.to_str().unwrap(), "-v"]);
+    assert_eq!(result.status.code(), Some(5), "{}", stdout(&result));
+    let text = stdout(&result);
+    assert!(
+        text.contains("ERROR: SHA256SUMS line 1 (longer than"),
+        "{text}"
+    );
+    assert!(
+        text.contains("OK: 00001_jpg_0000000000000000.jpg"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d520_a_list_that_is_not_a_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, _) = scan_dir(dir.path());
+    fs::remove_file(out.join("SHA256SUMS")).unwrap();
+    let fifo = out.join("SHA256SUMS");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let started = std::time::Instant::now();
+    let result = run(&["verify", out.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the FIFO blocked"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    // The manifest inside DIR is not followed through a link.
+    fs::remove_file(&fifo).unwrap();
+    let real = dir.path().join("elsewhere.sums");
+    fs::write(
+        &real,
+        format!(
+            "{}  00001_jpg_0000000000000000.jpg\n",
+            sha256(b"first file")
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real, &fifo).unwrap();
+    let result = run(&["verify", out.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(1));
+    // A directory named through a link is accepted.
+    fs::remove_file(&fifo).unwrap();
+    fs::rename(&real, &fifo).unwrap();
+    let link = dir.path().join("out-link");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let result = run(&["verify", link.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(0), "{}", stdout(&result));
+}
+
+#[test]
+fn d521_dot_paths_match_under_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, _) = scan_dir(dir.path());
+    let manifest = fs::read_to_string(out.join("SHA256SUMS"))
+        .unwrap()
+        .replace("  00001_jpg", "  ./00001_jpg")
+        .replace("  part1/", "  ./part1/./");
+    fs::write(out.join("SHA256SUMS"), manifest).unwrap();
+    let result = run(&["verify", out.to_str().unwrap(), "--strict"]);
+    assert_eq!(result.status.code(), Some(0), "{}", stdout(&result));
+}
+
+#[cfg(unix)]
+#[test]
+fn d521_sha256sum_escaped_and_raw_byte_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("back\\slash.txt"), b"one").unwrap();
+    fs::write(out.join("line\nbreak.txt"), b"two").unwrap();
+    let raw = std::ffi::OsStr::from_bytes(b"raw\xffname.bin");
+    fs::write(out.join(raw), b"three").unwrap();
+    let mut manifest = format!("\\{}  back\\\\slash.txt\n", sha256(b"one"));
+    manifest.push_str(&format!("\\{}  line\\nbreak.txt\n", sha256(b"two")));
+    let mut bytes = manifest.into_bytes();
+    bytes.extend_from_slice(format!("{}  raw", sha256(b"three")).as_bytes());
+    bytes.extend_from_slice(b"\xffname.bin\n");
+    fs::write(out.join("SHA256SUMS"), bytes).unwrap();
+    let result = run(&["verify", out.to_str().unwrap(), "--strict", "-v"]);
+    assert_eq!(result.status.code(), Some(0), "{}", stdout(&result));
+    let text = stdout(&result);
+    assert!(text.contains("every file matches: 3 ok"), "{text}");
+    assert!(text.contains("OK: line\\nbreak.txt"), "{text}");
 }
