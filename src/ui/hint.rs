@@ -19,7 +19,7 @@ const BY_MESSAGE: [(&str, &str); 7] = [
     ),
     (
         "filesystem detection failed",
-        "the image may hold no supported volume (FAT12/16/32, exFAT, NTFS, ext2/3/4); try --mode raw --no-fs, or inspect it \
+        "the image may hold no supported volume (FAT12/16/32, exFAT, NTFS, ext2/3/4, XFS); try --mode raw --no-fs, or inspect it \
          with `lazare info <image>`",
     ),
     (

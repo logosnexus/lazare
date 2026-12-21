@@ -230,7 +230,7 @@ pub fn plan_extents(
         ScanMode::Unallocated => {
             if volumes.is_empty() {
                 bail!(
-                    "--mode unallocated requires a supported filesystem (FAT12/16/32, exFAT, NTFS or ext2/3/4) \
+                    "--mode unallocated requires a supported filesystem (FAT12/16/32, exFAT, NTFS, ext2/3/4 or XFS) \
                      (use --mode raw to force)"
                 );
             }
@@ -244,7 +244,7 @@ pub fn plan_extents(
         ScanMode::Allocated => {
             if volumes.is_empty() {
                 bail!(
-                    "--mode allocated requires a supported filesystem (FAT12/16/32, exFAT, NTFS or ext2/3/4) \
+                    "--mode allocated requires a supported filesystem (FAT12/16/32, exFAT, NTFS, ext2/3/4 or XFS) \
                      (use --mode raw to force)"
                 );
             }

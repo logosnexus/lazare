@@ -47,14 +47,14 @@ use std::path::PathBuf;
 #[command(
     name = "lazare",
     version,
-    about = "Multi-format header/footer file carver for JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR with FAT, exFAT, NTFS and ext2/3/4 awareness",
+    about = "Multi-format header/footer file carver for JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR with FAT, exFAT, NTFS, ext2/3/4 and XFS awareness",
     long_about = "Lazare recovers deleted JPEG, PNG, PDF, Word DOCX, Excel XLSX,\n\
 PowerPoint PPTX, SQLite, MP4, ZIP and RAR files from raw disk images. All\n\
 supported signatures are scanned by default; --types narrows the set. It\n\
 combines signature carving (header/footer) with structural validation and,\n\
-for FAT12/16/32, exFAT, NTFS and ext2/3/4, restricts scanning to unallocated\n\
-clusters reported by the filesystem allocation metadata (FAT, exFAT bitmap,\n\
-$Bitmap or the ext block bitmaps).",
+for FAT12/16/32, exFAT, NTFS, ext2/3/4 and XFS, restricts scanning to\n\
+unallocated clusters reported by the filesystem allocation metadata (FAT,\n\
+exFAT bitmap, $Bitmap, the ext block bitmaps or the XFS free-space trees).",
     override_usage = "lazare [OPTIONS] <COMMAND>",
     styles = HELP_STYLES,
     disable_help_flag = true,
@@ -263,7 +263,7 @@ fn parse_partition_sel(s: &str) -> Result<PartitionSel, String> {
 /// An opt-in recovery method of `scan --recover` (D-157).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub(super) enum RecoverMethod {
-    /// Deleted FAT, exFAT and NTFS directory entries and MFT records, and ext inodes (journal copies included), with names and times
+    /// Deleted FAT, exFAT and NTFS directory entries and MFT records, ext inodes (journal copies included) and XFS inodes, with names and times
     Metadata,
     /// Also NTFS history: old MFT records in `$LogFile` and shadow copies, deletions in `$UsnJrnl` (implies metadata)
     NtfsHistory,

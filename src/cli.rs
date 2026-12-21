@@ -425,7 +425,7 @@ fn info(args: InfoArgs) -> Result<i32> {
     let primary = largest
         .first()
         .or_else(|| selected.first())
-        .context("no supported filesystem (FAT12/16/32, exFAT, NTFS or ext2/3/4) found")?;
+        .context("no supported filesystem (FAT12/16/32, exFAT, NTFS, ext2/3/4 or XFS) found")?;
     let volumes: Vec<VolumeSummary> = set
         .volumes
         .iter()
@@ -798,7 +798,7 @@ fn append_not_scanned_warnings(
             "VOLUME_UNSUPPORTED",
             format!(
                 "partition {} (type {}, byte {}) was not scanned: \
-             no supported FAT12/16/32, exFAT, NTFS or ext2/3/4 filesystem{}; \
+             no supported FAT12/16/32, exFAT, NTFS, ext2/3/4 or XFS filesystem{}; \
              drop --no-gaps to scan it raw",
                 p.index,
                 p.type_name,
