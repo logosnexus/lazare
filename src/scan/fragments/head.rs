@@ -180,8 +180,11 @@ pub(super) fn deep_validate_head(
     };
     let mut bytes = Vec::new();
     let len = usize::try_from(buf_len).unwrap_or(usize::MAX);
+    // D-346 (review R4): the permit is held, so a failed allocation is the
+    // system running out of memory below --max-memory. It ends the scan
+    // (D-186) instead of passing the head over without a word.
     if bytes.try_reserve_exact(len).is_err() {
-        return Ok(head_probe_miss());
+        return Err(AllocationFailed("cannot allocate a fragment head buffer".into()).into());
     }
     bytes.resize(len, 0u8);
 
@@ -251,7 +254,9 @@ pub(super) fn deep_validate_head(
                 bytes = Vec::new();
                 let next_len = usize::try_from(next).unwrap_or(usize::MAX);
                 if bytes.try_reserve_exact(next_len).is_err() {
-                    return Ok(head_probe_miss());
+                    return Err(
+                        AllocationFailed("cannot grow a fragment head buffer".into()).into(),
+                    );
                 }
                 bytes.resize(next_len, 0u8);
                 buf_len = next;
@@ -417,20 +422,18 @@ fn reserve_stitch<'a>(
     stop: Option<&Stop>,
 ) -> Result<std::result::Result<BudgetGuard<'a>, JoinAttempt>> {
     const WHAT: &str = "allocating a fragment stitch buffer";
-    let guard = match stop {
-        Some(stop) => match BudgetGuard::reserve_interruptible(budget, total, WHAT, stop) {
+    // D-340: with no scan stop (the fuzz entry), the wait still goes through
+    // the interruptible path, with a stop that never fires.
+    let never = Stop::never();
+    let guard =
+        match BudgetGuard::reserve_interruptible(budget, total, WHAT, stop.unwrap_or(&never)) {
             Ok(guard) => guard,
             Err(BudgetWaitError::Interrupted) => return Ok(Err(join_none())),
             Err(BudgetWaitError::TooLarge(_)) => {
                 return Ok(Err(join_skipped_budget(cand.offset, total)));
             }
             Err(error) => return Err(error.into()),
-        },
-        None => match BudgetGuard::reserve(budget, total, WHAT) {
-            Ok(guard) => guard,
-            Err(_) => return Ok(Err(join_skipped_budget(cand.offset, total))),
-        },
-    };
+        };
     Ok(Ok(guard))
 }
 

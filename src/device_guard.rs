@@ -116,15 +116,44 @@ fn is_device(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        path.to_str().is_some_and(|text| {
-            let lower = text.to_ascii_lowercase();
-            lower.starts_with(r"\\.\") || lower.starts_with(r"\\?\")
-        })
+        path.to_str()
+            .is_some_and(|text| windows_device_name(text).is_some())
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false
+    }
+}
+
+/// D-344 (review R8): the `\\.\NAME` or `\\?\NAME` spelling of a Windows
+/// device source, or `None` for a path to a file. Forward slashes count as
+/// backslashes, as they do for Windows itself; a bare drive letter (`D:`,
+/// `D:\`) names that volume; `GLOBALROOT` paths are devices whose layout
+/// cannot be looked up, so they get the unchecked notice. A path below a
+/// volume (`\\?\D:\images\disk.img`) is a file.
+#[cfg(any(windows, test))]
+fn windows_device_name(text: &str) -> Option<String> {
+    let unified = text.replace('/', "\\");
+    let prefix = unified.get(..4).map(str::to_ascii_lowercase);
+    if let Some(prefix @ (r"\\.\" | r"\\?\")) = prefix.as_deref() {
+        let rest = unified.get(4..)?.trim_end_matches('\\');
+        if rest.is_empty() {
+            return None;
+        }
+        let globalroot = rest
+            .get(..11)
+            .is_some_and(|start| start.eq_ignore_ascii_case(r"globalroot\"));
+        if rest.contains('\\') && !globalroot {
+            return None;
+        }
+        return Some(format!("{prefix}{rest}"));
+    }
+    match unified.trim_end_matches('\\').as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => {
+            Some(format!(r"\\.\{}:", char::from(*letter)))
+        }
+        _ => None,
     }
 }
 
@@ -345,7 +374,9 @@ mod windows {
     }
 
     pub(super) fn source_spans(source: &Path) -> Option<Vec<Span>> {
-        let text = source.to_str()?;
+        // D-344: every spelling `is_device` accepts, in one form.
+        let name = super::windows_device_name(source.to_str()?)?;
+        let text = name.as_str();
         let lower = text.to_ascii_lowercase();
         let device = lower
             .strip_prefix(r"\\.\")
@@ -413,6 +444,38 @@ mod tests {
     use super::{spans_overlap, Span};
     #[cfg(unix)]
     use std::path::Path;
+
+    /// D-344 (review R8): the spellings Windows accepts for a disk or volume
+    /// all reach the check, and a file path below a volume does not.
+    #[test]
+    fn d344_windows_device_spellings_are_recognised() {
+        use super::windows_device_name as name;
+        for (text, want) in [
+            (r"\\.\PhysicalDrive2", r"\\.\PhysicalDrive2"),
+            ("//./PhysicalDrive2", r"\\.\PhysicalDrive2"),
+            (r"\\.\E:\", r"\\.\E:"),
+            ("//?/Volume{1234}/", r"\\?\Volume{1234}"),
+            ("D:", r"\\.\D:"),
+            (r"d:\", r"\\.\d:"),
+            ("D:/", r"\\.\D:"),
+            (
+                r"\\?\GLOBALROOT\Device\Harddisk0\Partition1",
+                r"\\?\GLOBALROOT\Device\Harddisk0\Partition1",
+            ),
+        ] {
+            assert_eq!(name(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            r"\\?\D:\images\disk.img",
+            "D:/images/disk.img",
+            "disk.img",
+            r"\\.\",
+            "",
+            "DD:",
+        ] {
+            assert_eq!(name(text), None, "{text}");
+        }
+    }
 
     fn span(disk: &str, start: u64, end: u64) -> Span {
         Span {

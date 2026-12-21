@@ -38,6 +38,25 @@ const FINGERPRINT_BLOCK: u64 = 4096;
 const FINGERPRINT_EDGE_BLOCKS: u64 = 16;
 const FINGERPRINT_SPREAD_BLOCKS: u64 = 64;
 
+/// D-341: the run was stopped (Ctrl-C or `--time-budget`) while a session
+/// was written or checked. The image reads of a large session take time, so
+/// both loops poll the caller's stop between candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStopped;
+
+impl std::fmt::Display for SessionStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the run was stopped before the session was finished")
+    }
+}
+
+impl std::error::Error for SessionStopped {}
+
+/// D-341: a stop that never fires, for callers without a scan.
+fn never() -> bool {
+    false
+}
+
 /// What a run does with a session file.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSpec {
@@ -227,6 +246,15 @@ fn hex_prefix(bytes: &[u8]) -> String {
 /// Fingerprint of an image: its length and the content of its first and last
 /// 64 KiB plus 64 blocks spread evenly in between.
 pub fn fingerprint(source: &dyn ImageSource, len: u64) -> Result<String> {
+    fingerprint_stoppable(source, len, &never)
+}
+
+/// [`fingerprint`] that polls `stop` before each block (D-341).
+fn fingerprint_stoppable(
+    source: &dyn ImageSource,
+    len: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<String> {
     let blocks = len.div_ceil(FINGERPRINT_BLOCK);
     let mut offsets: Vec<u64> = (0..FINGERPRINT_EDGE_BLOCKS.min(blocks)).collect();
     offsets.extend(
@@ -241,6 +269,9 @@ pub fn fingerprint(source: &dyn ImageSource, len: u64) -> Result<String> {
     offsets.dedup();
     let mut material = len.to_le_bytes().to_vec();
     for block in offsets {
+        if stop() {
+            return Err(SessionStopped.into());
+        }
         let offset = block.saturating_mul(FINGERPRINT_BLOCK);
         let want = usize::try_from(len.saturating_sub(offset).min(FINGERPRINT_BLOCK))
             .context("fingerprint block")?;
@@ -273,6 +304,25 @@ pub fn save(
     candidates: &[SessionCandidate],
     candidate_limit_hit: bool,
 ) -> Result<()> {
+    save_stoppable(
+        path,
+        source,
+        image_len,
+        (discovery, candidates, candidate_limit_hit),
+        &never,
+    )
+}
+
+/// [`save`] that ends with [`SessionStopped`], writing nothing, once `stop`
+/// returns true (D-341). It is polled before each candidate's read and each
+/// fingerprint block.
+pub fn save_stoppable(
+    path: &Path,
+    source: &dyn ImageSource,
+    image_len: u64,
+    (discovery, candidates, candidate_limit_hit): (&Discovery, &[SessionCandidate], bool),
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         // D-205: owner-only, like every other directory a run creates.
         crate::util::create_output_dir_all(parent)
@@ -280,6 +330,9 @@ pub fn save(
     }
     let mut entries = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        if stop() {
+            return Err(SessionStopped.into());
+        }
         entries.push((
             candidate.offset,
             candidate.extent_end,
@@ -293,7 +346,7 @@ pub fn save(
         version: SESSION_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         image_len,
-        fingerprint: fingerprint(source, image_len)?,
+        fingerprint: fingerprint_stoppable(source, image_len, stop)?,
         discovery: discovery.clone(),
         candidate_limit_hit,
         candidates: entries,
@@ -379,6 +432,18 @@ pub fn load(
     image_len: u64,
     current: &Discovery,
 ) -> Result<Loaded> {
+    load_stoppable(path, source, image_len, current, &never)
+}
+
+/// [`load`] that ends with [`SessionStopped`] once `stop` returns true
+/// (D-341), polled before the fingerprint blocks and each candidate's read.
+pub fn load_stoppable(
+    path: &Path,
+    source: &dyn ImageSource,
+    image_len: u64,
+    current: &Discovery,
+    stop: &dyn Fn() -> bool,
+) -> Result<Loaded> {
     let file =
         File::open(path).with_context(|| format!("cannot open session '{}'", path.display()))?;
     let size = file.metadata().map_or(0, |m| m.len());
@@ -387,7 +452,13 @@ pub fn load(
         "session '{}' is {size} bytes; the limit is {MAX_SESSION_BYTES}",
         path.display()
     );
-    load_from_reader(BufReader::new(file), path, source, image_len, current)
+    load_checked(
+        BufReader::new(file),
+        path,
+        (source, image_len),
+        current,
+        stop,
+    )
 }
 
 /// [`load`] for a session already open as `reader`; `path` only names it in
@@ -399,6 +470,16 @@ pub fn load_from_reader(
     source: &dyn ImageSource,
     image_len: u64,
     current: &Discovery,
+) -> Result<Loaded> {
+    load_checked(reader, path, (source, image_len), current, &never)
+}
+
+fn load_checked(
+    reader: impl Read,
+    path: &Path,
+    (source, image_len): (&dyn ImageSource, u64),
+    current: &Discovery,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Loaded> {
     let refuse = |reason: String| -> anyhow::Error {
         anyhow::anyhow!("cannot resume from '{}': {reason}", path.display())
@@ -443,7 +524,7 @@ pub fn load_from_reader(
             session.image_len
         )));
     }
-    if session.fingerprint != fingerprint(source, image_len)? {
+    if session.fingerprint != fingerprint_stoppable(source, image_len, stop)? {
         return Err(refuse(
             "the image content no longer matches its fingerprint".into(),
         ));
@@ -468,6 +549,9 @@ pub fn load_from_reader(
     }
     let mut candidates = Vec::with_capacity(kept.len());
     for (offset, extent_end, extent_id, kind, prefix) in &kept {
+        if stop() {
+            return Err(SessionStopped.into());
+        }
         let kind =
             kind_from_name(kind).ok_or_else(|| refuse(format!("unknown file type '{kind}'")))?;
         if !current.types.contains(&kind_name(kind)) {
@@ -800,5 +884,34 @@ mod tests {
         assert!(kept.0.iter().all(|e| e.3 == "jpeg"));
         assert_eq!((filter.listed, filter.requested), (10, 5));
         assert!(filter.over_limit);
+    }
+
+    /// D-341: a stop polled by save and load ends each with `SessionStopped`;
+    /// a stopped save leaves no file behind.
+    #[test]
+    fn d341_save_and_load_end_at_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stopped.json");
+        let calls = std::cell::Cell::new(0u32);
+        let stop_after_one = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let types = discovery(&["jpeg", "png"]);
+        let error = save_stoppable(
+            &path,
+            &image(),
+            len(),
+            (&types, &candidates(), false),
+            &stop_after_one,
+        )
+        .unwrap_err();
+        assert!(error.is::<SessionStopped>(), "{error:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let path = saved(dir.path());
+        let error = load_stoppable(&path, &image(), len(), &types, &|| true).unwrap_err();
+        assert!(error.is::<SessionStopped>(), "{error:#}");
+        assert!(load_stoppable(&path, &image(), len(), &types, &|| false).is_ok());
     }
 }

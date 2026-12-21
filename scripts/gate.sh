@@ -156,6 +156,9 @@ fi
 echo "== review repro runner tests =="
 python3 scripts/test_review_repro.py
 
+echo "== install.sh checks (D-345) =="
+bash scripts/test_install.sh
+
 echo "== review repro =="
 NTFS_IMG=bench/images/all-deleted_ntfs.img
 FAT32_IMG=bench/images/all-deleted_fat32.img

@@ -642,7 +642,17 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     // confused (A-07 `--partition all`).
     let multi = volumes.len() > 1;
     let write_buf_len = 64 * 1024u64;
-    let _write_guard = BudgetGuard::reserve(budget, write_buf_len, "allocating the write buffer")?;
+    // D-340: a stop while waiting for the buffer ends the stage before its
+    // first file, as the stop check at the top of the loop would.
+    let Some(_write_guard) =
+        BudgetGuard::reserve_or_stop(budget, write_buf_len, "allocating the write buffer", stop)?
+    else {
+        return Ok(WriteOutcome {
+            files: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+        });
+    };
     let mut scratch = vec![0u8; write_buf_len as usize];
     let mut records = Vec::with_capacity(files.len());
     let mut warnings = Vec::new();

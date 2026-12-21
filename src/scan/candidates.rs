@@ -74,10 +74,30 @@ pub(super) fn discover_candidates(
     let discovery = session_discovery(opts, input.volumes, plan);
     let resumed = ctx.session.resume.is_some();
     let (candidates, progress, candidate_limit_hit) = if let Some(path) = &ctx.session.resume {
-        let loaded = crate::session::load(path, input.source, input.image_len, &discovery)?;
-        let candidates = resumed_candidates(path, &loaded.candidates);
-        warnings.push(resumed_warning(path, candidates.len(), plan));
-        (candidates, None, loaded.candidate_limit_hit)
+        let check = || stop.check();
+        match crate::session::load_stoppable(
+            path,
+            input.source,
+            input.image_len,
+            &discovery,
+            &check,
+        ) {
+            Ok(loaded) => {
+                let candidates = resumed_candidates(path, &loaded.candidates);
+                warnings.push(resumed_warning(path, candidates.len(), plan));
+                (candidates, None, loaded.candidate_limit_hit)
+            }
+            // D-341: a stop while the session is checked ends discovery with
+            // no candidates; the report then says why the scan stopped.
+            Err(error) if is_session_stopped(&error) => {
+                crate::ui::info(format_args!(
+                    "stopped while checking the session {}; no candidates were loaded",
+                    path.display()
+                ));
+                (Vec::new(), None, false)
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         let (candidates, progress, hit) =
             find_scan_candidates(input.source, plan, opts, input.volumes, pool, stop, budget)?;
@@ -97,6 +117,7 @@ pub(super) fn discover_candidates(
                 candidate_limit_hit,
                 complete: !stop.check(),
             },
+            stop,
         ));
     }
     Ok((candidates, progress))
@@ -146,7 +167,15 @@ struct SessionSave<'a> {
 
 /// Write the session file; a failure or an unfinished discovery is reported
 /// as a warning rather than discarding the scan that already ran.
-fn save_session(path: &Path, save: SessionSave<'_>) -> Option<Warning> {
+fn is_session_stopped(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::session::SessionStopped>()
+            .is_some()
+    })
+}
+
+fn save_session(path: &Path, save: SessionSave<'_>, stop: &Stop) -> Option<Warning> {
     if !save.complete {
         return Some(Warning::new(
             "SESSION_NOT_SAVED",
@@ -163,13 +192,13 @@ fn save_session(path: &Path, save: SessionSave<'_>) -> Option<Warning> {
             kind: c.kind,
         })
         .collect();
-    match crate::session::save(
+    let check = || stop.check();
+    match crate::session::save_stoppable(
         path,
         save.source,
         save.image_len,
-        save.discovery,
-        &entries,
-        save.candidate_limit_hit,
+        (save.discovery, &entries, save.candidate_limit_hit),
+        &check,
     ) {
         Ok(()) => {
             crate::ui::info(format_args!(
@@ -179,6 +208,14 @@ fn save_session(path: &Path, save: SessionSave<'_>) -> Option<Warning> {
             ));
             None
         }
+        // D-341: a stop while the session is written leaves no file.
+        Err(error) if is_session_stopped(&error) => Some(Warning::new(
+            "SESSION_NOT_SAVED",
+            format!(
+                "the run was stopped while the session was being written, so {} was not saved",
+                path.display()
+            ),
+        )),
         Err(error) => Some(Warning::new(
             "SESSION_NOT_SAVED",
             format!("cannot write the session to {}: {error:#}", path.display()),
@@ -221,7 +258,12 @@ fn find_scan_candidates(
     // carving starts).
     let hits_reserve =
         (SCAN_TASK_BATCH * SCAN_HITS_PER_TASK * std::mem::size_of::<Candidate>()) as u64;
-    let _hits_guard = BudgetGuard::reserve(budget, hits_reserve, "buffering candidate hit lists")?;
+    // D-340: a stop while waiting ends discovery with no candidates.
+    let Some(_hits_guard) =
+        BudgetGuard::reserve_or_stop(budget, hits_reserve, "buffering candidate hit lists", stop)?
+    else {
+        return Ok((Vec::new(), scan_progress, false));
+    };
     let (mut candidates, candidate_limit_hit) =
         find_candidates(&find_ctx, task_plan, &scan_progress, pool)?;
     candidates.sort_by_key(|c| (c.offset, c.kind as u8));

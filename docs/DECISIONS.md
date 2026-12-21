@@ -7275,6 +7275,71 @@ mix would let a forged segment skip the checks it zeroes. The rule stays, and
 LIMITATIONS.md names it. A sample from another writer would be added to the
 corpus if one appears.
 
+## D-340. Every budget wait honours the run's stop (2026-12-20)
+
+Review (2026-12-20), R3: `MemoryBudget::reserve` waited with no stop, so a
+writer, the footer scan or a stitch could sit on a full pool after Ctrl-C or
+the time limit. Production code reserves through `reserve_interruptible` or
+`reserve_or_stop`, which treats a stop as "nothing to do" and leaves no
+permit held. `reserve` stays for tests only; `Stop::never()` stands in where
+a caller has no stop.
+
+## D-341. Session save and load stop on Ctrl-C (2026-12-20)
+
+Review (2026-12-20), R3: the session fingerprint, the per-candidate prefix
+checks on load and the write on save ran to the end after a stop. They poll
+the stop before each block and each candidate. A stopped load loads no
+candidates; a stopped save writes no session file and says so, because a
+half-written session cannot be resumed.
+
+## D-342. Display events never block the scan (2026-12-20)
+
+Review (2026-12-20), R3: a blocking send on the 4096-event UI queue let a
+slow terminal or log hold the scan. Display events are offered for up to
+250 ms; while the queue stays full they are dropped and counted, and the
+renderer says how many lines were dropped once it has caught up. A dropped
+finding is not marked shown, and the closing list, sent after the scan
+with a blocking send, prints it, so the findings still equal the report. A
+dropped phase end is still applied. Output data (`--output -`) and the log release
+keep a blocking send, because dropping them would lose content.
+
+## D-343. Check the VMDK extent that was opened, not its name (2026-12-20)
+
+Review (2026-12-20), R7: an extent was canonicalized, checked against the
+descriptor directory and then opened by path, so a symlink swapped in
+between could open a file outside it. The extent is opened first and the
+opened handle's own path is checked (`/proc/self/fd` on Linux, `F_GETPATH`
+on macOS, `GetFinalPathNameByHandleW` on Windows). Elsewhere on Unix the
+handle must be the same file (device and inode) as the checked path. A
+mismatch refuses the image.
+
+## D-344. Normalise Windows device spellings in the same-device guard (2026-12-20)
+
+Review (2026-12-20), R8: `\\?\C:`, `//./PhysicalDrive0`, `C:` and `C:\` were
+not seen as the device behind `\\.\C:`, so an output there could pass the
+guard. Forward slashes become backslashes, the `\\?\` and `\\.\` prefixes are
+treated alike, and a bare drive letter or drive root means the volume.
+
+## D-345. install.sh checks the attestation whenever it can (2026-12-20)
+
+Review (2026-12-20), R9: SHA256SUMS comes from the same release as the
+archive, so it only catches a damaged download. `LAZARE_VERIFY_ATTESTATION`
+now defaults to `auto`: when the GitHub CLI is installed and signed in, the
+attestation is verified and a failure stops the install. `1` requires it,
+`0` skips it. `LAZARE_SHA256` pins the archive's checksum from a source the
+user trusts. With neither, the installer says that only the release's own
+checksum was checked. `scripts/test_install.sh` runs the cases against a
+local fake release in CI and the gate.
+
+## D-346. A failed fragment head allocation ends the scan (2026-12-20)
+
+Review (2026-12-20), R4: in `fragments/head.rs` a failed `try_reserve_exact`
+under a held permit returned a probe miss, so the candidate was passed over
+without a word. It returns `AllocationFailed`, which ends the scan as D-186
+does elsewhere. The `Option` paths in `joins.rs` and `gap.rs` keep their
+miss: changing them touches the memory accounting being reworked under
+D-306 to D-339.
+
 ## D-440. Resume an interrupted `lazare image` copy (2026-12-20)
 
 An interrupted copy used to be thrown away, so a multi-hour acquisition

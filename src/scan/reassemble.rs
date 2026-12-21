@@ -324,9 +324,17 @@ fn follow_head(
     }
     tally.placed += 1;
     const WHAT: &str = "allocating an index-guided reassembly buffer";
-    let Ok(_guard) = BudgetGuard::reserve(ctx.budget, len, WHAT) else {
-        tally.miss("over --max-memory");
-        return Ok(None);
+    // D-340: the wait for the buffer ends at Ctrl-C or --time-budget.
+    let _guard = match BudgetGuard::reserve_interruptible(ctx.budget, len, WHAT, ctx.stop) {
+        Ok(guard) => guard,
+        Err(BudgetWaitError::Interrupted) => {
+            tally.miss("stopped");
+            return Ok(None);
+        }
+        Err(_) => {
+            tally.miss("over --max-memory");
+            return Ok(None);
+        }
     };
     let Some(bytes) = usize::try_from(len)
         .ok()

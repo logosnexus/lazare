@@ -6,15 +6,22 @@
 #   LAZARE_VERSION=0.1.0 ./install.sh
 #   LAZARE_LIBC=gnu ./install.sh          # Linux x86_64 only; glibc 2.28+
 #   LAZARE_INSTALL_DIR="$HOME/bin" ./install.sh
+#   LAZARE_SHA256=<sha256 of the archive> ./install.sh
 #
 # Release assets are verified against the published SHA256SUMS before the
-# binary is installed. Windows users should download the .zip release archive.
+# binary is installed. That file comes from the same place as the archive, so
+# it only catches a damaged download. D-345: the GitHub build attestation is
+# also checked whenever the GitHub CLI is installed and signed in
+# (LAZARE_VERIFY_ATTESTATION=auto, the default; 1 requires it, 0 skips it),
+# and LAZARE_SHA256 checks the archive against a checksum taken from another
+# source. Windows users should download the .zip release archive.
 set -euo pipefail
 
 REPO="${LAZARE_REPO:-logosnexus/lazare}"
 VERSION="${LAZARE_VERSION:-}"
 INSTALL_DIR="${LAZARE_INSTALL_DIR:-$HOME/.local/bin}"
-VERIFY_ATTESTATION="${LAZARE_VERIFY_ATTESTATION:-0}"
+VERIFY_ATTESTATION="${LAZARE_VERIFY_ATTESTATION:-auto}"
+PINNED_SHA256="${LAZARE_SHA256:-}"
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -34,6 +41,18 @@ sha256_file() {
         die "sha256sum or shasum is required to verify the download"
     fi
 }
+
+case "$VERIFY_ATTESTATION" in
+    auto|0|1) ;;
+    *) die "LAZARE_VERIFY_ATTESTATION must be auto, 1 or 0, got: $VERIFY_ATTESTATION" ;;
+esac
+if [ -n "$PINNED_SHA256" ]; then
+    PINNED_SHA256="$(printf '%s' "$PINNED_SHA256" | tr 'A-F' 'a-f')"
+    case "$PINNED_SHA256" in
+        *[!0-9a-f]*) die "LAZARE_SHA256 must be 64 hexadecimal digits" ;;
+    esac
+    [ "${#PINNED_SHA256}" -eq 64 ] || die "LAZARE_SHA256 must be 64 hexadecimal digits"
+fi
 
 need curl
 need tar
@@ -107,10 +126,36 @@ expected="$(awk -v file="$archive" '$2 == file { print $1; exit }' "$tmp/SHA256S
 [ -n "$expected" ] || die "SHA256SUMS has no entry for $archive"
 actual="$(sha256_file "$tmp/$archive")"
 [ "$expected" = "$actual" ] || die "checksum mismatch for $archive"
+if [ -n "$PINNED_SHA256" ]; then
+    [ "$PINNED_SHA256" = "$actual" ] || die "$archive does not match LAZARE_SHA256"
+fi
 
-if [ "$VERIFY_ATTESTATION" = "1" ]; then
-    need gh
-    gh attestation verify "$tmp/$archive" --repo "$REPO"
+# D-345: check where the archive was built, unless told not to. In auto mode
+# a missing or signed-out GitHub CLI is said plainly instead of passed over.
+attested=0
+case "$VERIFY_ATTESTATION" in
+    1)
+        need gh
+        gh auth status >/dev/null 2>&1 \
+            || die "LAZARE_VERIFY_ATTESTATION=1 needs the GitHub CLI signed in (gh auth login)"
+        gh attestation verify "$tmp/$archive" --repo "$REPO" \
+            || die "the build attestation of $archive could not be verified"
+        attested=1
+        ;;
+    auto)
+        if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+            gh attestation verify "$tmp/$archive" --repo "$REPO" \
+                || die "the build attestation of $archive could not be verified (set LAZARE_VERIFY_ATTESTATION=0 to skip it)"
+            attested=1
+        fi
+        ;;
+esac
+if [ "$attested" = 0 ] && [ -z "$PINNED_SHA256" ]; then
+    printf '%s\n' \
+        "install.sh: note: only the release's own SHA256SUMS was checked; it catches a damaged" \
+        "  download, not a release changed at its source. To check more, sign in to the GitHub" \
+        "  CLI (gh) so the build attestation is verified, or set LAZARE_SHA256 to the archive's" \
+        "  checksum from another source." >&2
 fi
 
 mkdir "$tmp/extract"

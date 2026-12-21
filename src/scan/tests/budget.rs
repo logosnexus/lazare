@@ -333,3 +333,39 @@ fn d188_exit_three_set() {
     }
     assert!(!Warning::new("OUTPUT_CLEANUP_FAILED", "x").incomplete());
 }
+
+/// D-340: the reservation that production code uses ends at a stop and
+/// reports it as `None`, holding nothing; a request that can never fit stays
+/// an error.
+#[test]
+fn d340_reserve_or_stop_ends_at_a_stop_holding_nothing() {
+    use std::sync::mpsc;
+
+    let budget = Arc::new(MemoryBudget::new(100));
+    let held = BudgetGuard::reserve(&budget, 100, "held").unwrap();
+    let interrupt = Interrupt::new();
+    let stop = Stop::new(Instant::now(), Duration::ZERO, Some(interrupt.clone()));
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker_budget = Arc::clone(&budget);
+        let stop = &stop;
+        scope.spawn(move || {
+            let result = BudgetGuard::reserve_or_stop(&worker_budget, 50, "blocked", stop)
+                .map(|guard| guard.is_none());
+            done_tx.send(result.unwrap()).unwrap();
+        });
+        wait_for_waiters(&budget, 1);
+        interrupt.request();
+        let stopped = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop must wake the waiter");
+        assert!(stopped, "a stopped wait must return no guard");
+    });
+    drop(held);
+    assert_eq!(*budget.used.lock().unwrap(), 0, "permits leaked");
+    let never = Stop::never();
+    assert!(BudgetGuard::reserve_or_stop(&budget, 101, "too big", &never).is_err());
+    assert!(BudgetGuard::reserve_or_stop(&budget, 60, "fits", &never)
+        .unwrap()
+        .is_some());
+}

@@ -180,6 +180,10 @@ lazare-winio = { version = "0.1.0", path = "crates/winio" }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+# D-343: the path of an opened VMDK extent (`F_GETPATH`), already in the tree.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 # The musl allocator was measurably slower for multi-threaded carving than the
 # glibc default (R2-02; the dist/README.md measurement was removed by D-146
 # and purged from history by D-148). Use mimalloc only for musl release
