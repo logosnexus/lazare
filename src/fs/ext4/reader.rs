@@ -23,6 +23,13 @@ pub struct JournalCopy {
 #[derive(Debug, Default, Clone)]
 pub struct Overlay {
     pub blocks: BTreeMap<u64, JournalCopy>,
+    /// D-476: replay stopped before the end of the log, at the read budget,
+    /// the transaction cap, the deadline or an interrupt, so later
+    /// transactions a mount would apply are missing.
+    pub capped: bool,
+    /// D-476: copies left out because their tag checksum failed (a mount
+    /// refuses such a journal).
+    pub bad_tags: u64,
 }
 
 /// Reads whole file-system blocks of one volume.

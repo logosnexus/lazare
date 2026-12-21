@@ -23,7 +23,7 @@ pub const INCOMPAT_META_BG: u32 = 0x10;
 pub const INCOMPAT_EXTENTS: u32 = 0x40;
 pub const INCOMPAT_64BIT: u32 = 0x80;
 const INCOMPAT_MMP: u32 = 0x100;
-const INCOMPAT_FLEX_BG: u32 = 0x200;
+pub const INCOMPAT_FLEX_BG: u32 = 0x200;
 const INCOMPAT_EA_INODE: u32 = 0x400;
 const INCOMPAT_DIRDATA: u32 = 0x1000;
 pub const INCOMPAT_CSUM_SEED: u32 = 0x2000;
@@ -351,6 +351,13 @@ impl Superblock {
 
     pub fn descs_per_block(&self) -> u64 {
         (self.block_size / self.desc_size).max(1)
+    }
+
+    /// Blocks of one group's inode table.
+    pub fn inode_table_blocks(&self) -> u64 {
+        self.inodes_per_group
+            .saturating_mul(self.inode_size)
+            .div_ceil(self.block_size)
     }
 
     /// Blocks of the group descriptor table.

@@ -19,7 +19,7 @@ mod superblock;
 use super::{FsInfo, FsKind, VolumeCtx};
 use crate::io::read_vec_at;
 use anyhow::{bail, Context, Result};
-use groups::GroupDesc;
+use groups::{GroupDesc, MetaIndex};
 use inode::Inode;
 use reader::Blocks;
 use std::collections::BTreeMap;
@@ -97,7 +97,13 @@ pub(crate) fn superblock_valid(ctx: &VolumeCtx<'_>) -> bool {
 enum JournalState {
     None,
     Clean,
-    Replayed(usize),
+    /// Blocks taken from the journal; whether replay stopped early (D-476);
+    /// copies left out for a bad tag checksum.
+    Replayed {
+        blocks: usize,
+        capped: bool,
+        bad_tags: u64,
+    },
     External,
     Unreadable(String),
 }
@@ -106,6 +112,8 @@ enum JournalState {
 pub(crate) struct Volume<'a, 'b> {
     pub blocks: Blocks<'a, 'b>,
     pub groups: Vec<GroupDesc>,
+    /// Where every usable descriptor's metadata lies (D-471).
+    pub meta: MetaIndex,
     journal: JournalState,
 }
 
@@ -147,6 +155,7 @@ impl<'a, 'b> Volume<'a, 'b> {
                     overlay: None,
                 },
                 groups: groups.clone(),
+                meta: MetaIndex::default(),
                 journal: JournalState::None,
             };
             match probe
@@ -154,17 +163,23 @@ impl<'a, 'b> Volume<'a, 'b> {
                 .map(|j| journal::replay_overlay(&probe.blocks, &j, MAX_REPLAY_BYTES))
             {
                 Ok(overlay) => {
-                    let count = overlay.blocks.len();
+                    let state = JournalState::Replayed {
+                        blocks: overlay.blocks.len(),
+                        capped: overlay.capped,
+                        bad_tags: overlay.bad_tags,
+                    };
                     blocks.overlay = Some(overlay);
                     groups = groups::read_groups(&blocks)?;
-                    JournalState::Replayed(count)
+                    state
                 }
                 Err(err) => JournalState::Unreadable(format!("{err:#}")),
             }
         };
+        let meta = MetaIndex::new(sb, &groups);
         Ok(Self {
             blocks,
             groups,
+            meta,
             journal,
         })
     }
@@ -187,6 +202,11 @@ impl<'a, 'b> Volume<'a, 'b> {
         let group = (number - 1) / sb.inodes_per_group;
         let index = (number - 1) % sb.inodes_per_group;
         let desc = self.groups.get(usize::try_from(group).ok()?)?;
+        // D-471: a descriptor whose checksum failed or whose pointers are not
+        // its own metadata drives no inode read.
+        if !desc.usable() {
+            return None;
+        }
         if sb.group_csum()
             && (desc.inode_uninit()
                 || index >= sb.inodes_per_group.saturating_sub(desc.itable_unused))
@@ -272,7 +292,24 @@ fn details(
     let journal = match &volume.journal {
         JournalState::None => "none".to_string(),
         JournalState::Clean => "internal, empty".to_string(),
-        JournalState::Replayed(n) => format!("internal, {n} block(s) replayed from it"),
+        JournalState::Replayed {
+            blocks,
+            capped,
+            bad_tags,
+        } => {
+            let mut text = format!("internal, {blocks} block(s) replayed from it");
+            if *capped {
+                text.push_str(
+                    "; replay stopped before the end of the log, so later changes are missing",
+                );
+            }
+            if *bad_tags > 0 {
+                text.push_str(&format!(
+                    "; {bad_tags} block copy(ies) with a bad checksum left out"
+                ));
+            }
+            text
+        }
         JournalState::External => {
             "external device, not read; free space is as last written".to_string()
         }
@@ -288,6 +325,18 @@ fn details(
         );
     }
     let mut warnings = Vec::new();
+    if let JournalState::Replayed {
+        capped, bad_tags, ..
+    } = &volume.journal
+    {
+        if *capped || *bad_tags > 0 {
+            warnings.push(
+                "the journal was only partly replayed: free space and deleted files may be \
+                 as last written to disk"
+                    .to_string(),
+            );
+        }
+    }
     if stats.groups_unreadable > 0 {
         warnings.push(format!(
             "{} group(s) with a bad descriptor or unreadable bitmap counted as in use",
@@ -298,6 +347,12 @@ fn details(
         warnings.push(format!(
             "{} group(s) with a block bitmap checksum mismatch counted as in use",
             stats.bitmap_csum_errors
+        ));
+    }
+    if stats.bitmap_inconsistent > 0 {
+        warnings.push(format!(
+            "{} group(s) whose block bitmap does not mark its own metadata in use counted as in use",
+            stats.bitmap_inconsistent
         ));
     }
     if stats.free_count_mismatch > 0 {
@@ -316,14 +371,18 @@ fn details(
 pub(crate) fn parse_at(ctx: &VolumeCtx<'_>, at: SuperblockAt) -> Result<FsInfo> {
     let sb = read_superblock(ctx, at)?;
     let volume = Volume::open(ctx, &sb)?;
-    let (free_extents, stats) = groups::free_extents(&volume.blocks, &volume.groups)?;
+    let (free_extents, stats) = groups::free_extents(&volume.blocks, &volume.groups, &volume.meta)?;
     let declared = sb.blocks_count.saturating_mul(sb.block_size);
     let mut details = details(&sb, &volume, &stats, at);
     if declared > ctx.max_len {
-        details.insert(
-            "volume_clamped".into(),
-            format!("declared {declared} bytes, image holds {}", ctx.max_len),
-        );
+        let mut text = format!("declared {declared} bytes, image holds {}", ctx.max_len);
+        if stats.groups_past_end > 0 {
+            text.push_str(&format!(
+                "; {} group(s) past the end of the image counted as in use",
+                stats.groups_past_end
+            ));
+        }
+        details.insert("volume_clamped".into(), text);
     }
     let label = String::from_utf8_lossy(&sb.label);
     Ok(FsInfo {

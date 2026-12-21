@@ -127,6 +127,9 @@ pub struct BlockMap {
     /// A node lay outside the volume, could not be read, or a cap was hit;
     /// the map is incomplete.
     pub incomplete: bool,
+    /// Tree or indirect blocks the walk read, for the caller's work budget
+    /// (D-473).
+    pub nodes_read: usize,
 }
 
 /// Reads tree and indirect blocks, the journal copy first when the caller
@@ -149,6 +152,8 @@ struct Walk<'s, S: NodeSource> {
     /// The most logical blocks the map can need.
     want_blocks: u64,
     max_runs: usize,
+    /// The most nodes this walk may read: [`MAX_MAP_NODES`] or less (D-473).
+    max_nodes: usize,
     nodes: usize,
     map: BlockMap,
 }
@@ -181,7 +186,7 @@ impl<S: NodeSource> Walk<'_, S> {
     }
 
     fn read_node(&mut self, block: u64) -> Option<Vec<u8>> {
-        if self.nodes >= MAX_MAP_NODES {
+        if self.nodes >= self.max_nodes {
             self.map.incomplete = true;
             return None;
         }
@@ -245,7 +250,7 @@ impl<S: NodeSource> Walk<'_, S> {
                     self.extent_node(&child_node, depth - 1, true);
                 }
             }
-            if self.map.incomplete && self.nodes >= MAX_MAP_NODES {
+            if self.map.incomplete && self.nodes >= self.max_nodes {
                 return;
             }
         }
@@ -292,13 +297,15 @@ pub fn inode_seed(sb: &Superblock, inode: &Inode) -> u32 {
 }
 
 /// Map the first `want_bytes` of `inode` to runs. At most `max_runs` runs are
-/// kept; the walk reads no more than [`MAX_MAP_NODES`] blocks.
+/// kept; the walk reads no more than `max_nodes` blocks, and never more than
+/// [`MAX_MAP_NODES`] (D-473: the caller passes what its work budget leaves).
 pub fn block_map<S: NodeSource>(
     src: &S,
     sb: &Superblock,
     inode: &Inode,
     want_bytes: u64,
     max_runs: usize,
+    max_nodes: usize,
 ) -> Result<BlockMap> {
     if inode.flags & FL_INLINE_DATA != 0 {
         bail!("ext: inline data has no block map");
@@ -309,6 +316,7 @@ pub fn block_map<S: NodeSource>(
         seed: inode_seed(sb, inode),
         want_blocks: want_bytes.div_ceil(sb.block_size),
         max_runs: max_runs.max(1),
+        max_nodes: max_nodes.min(MAX_MAP_NODES),
         nodes: 0,
         map: BlockMap::default(),
     };
@@ -338,6 +346,7 @@ pub fn block_map<S: NodeSource>(
         }
     }
     walk.map.runs.sort_by_key(|run| run.logical);
+    walk.map.nodes_read = walk.nodes;
     Ok(walk.map)
 }
 
@@ -426,7 +435,15 @@ mod tests {
             root.extend_from_slice(&0u16.to_le_bytes());
             root.extend_from_slice(&start.to_le_bytes());
         }
-        let map = block_map(&NoNodes, &sb(), &extent_inode(&root), 5 * 1024, 16).unwrap();
+        let map = block_map(
+            &NoNodes,
+            &sb(),
+            &extent_inode(&root),
+            5 * 1024,
+            16,
+            MAX_MAP_NODES,
+        )
+        .unwrap();
         assert_eq!(map.runs.len(), 2);
         assert_eq!(map.runs[0].physical, 100);
         assert!(map.runs[1].unwritten);
@@ -445,7 +462,15 @@ mod tests {
         root.extend_from_slice(&0u32.to_le_bytes());
         root.extend_from_slice(&7u32.to_le_bytes());
         root.extend_from_slice(&[0u8; 6]);
-        let map = block_map(&Loop(node), &sb(), &extent_inode(&root), 1 << 20, 16).unwrap();
+        let map = block_map(
+            &Loop(node),
+            &sb(),
+            &extent_inode(&root),
+            1 << 20,
+            16,
+            MAX_MAP_NODES,
+        )
+        .unwrap();
         assert!(map.runs.is_empty());
         assert!(map.incomplete);
     }
@@ -457,7 +482,15 @@ mod tests {
         root.extend_from_slice(&8u16.to_le_bytes());
         root.extend_from_slice(&0u16.to_le_bytes());
         root.extend_from_slice(&8190u32.to_le_bytes());
-        let map = block_map(&NoNodes, &sb(), &extent_inode(&root), 8 * 1024, 16).unwrap();
+        let map = block_map(
+            &NoNodes,
+            &sb(),
+            &extent_inode(&root),
+            8 * 1024,
+            16,
+            MAX_MAP_NODES,
+        )
+        .unwrap();
         assert!(map.runs.is_empty());
         assert!(map.incomplete);
     }

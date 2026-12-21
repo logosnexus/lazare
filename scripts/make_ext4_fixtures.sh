@@ -139,6 +139,10 @@ DEBUGFS
 
 debugfs_volume ext2_debugfs 2M -t ext2 -b 1024
 debugfs_volume ext4_debugfs 4M -t ext4 -b 4096 -O ^has_journal
+# Entries without a file type (classic ext2), and 64 KiB blocks, whose
+# directory blocks end with a record length of 0xFFFF.
+debugfs_volume ext2_nofiletype 2M -t ext2 -b 1024 -O ^filetype
+debugfs_volume ext4_64k 16M -t ext4 -b 65536 -O ^has_journal
 
 # A volume copied while still mounted: its journal holds committed blocks the
 # kernel has not written back yet, so the on-disk bitmaps are out of date.

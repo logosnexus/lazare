@@ -29,6 +29,13 @@ use crate::signatures::FileType;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// D-475: the cached block bitmaps, evicted oldest first.
+#[derive(Default)]
+struct BitmapCache {
+    by_group: BTreeMap<u64, Option<Vec<u8>>>,
+    order: VecDeque<u64>,
+}
+
 /// Source of an entry rebuilt from a deleted inode still holding its map.
 pub const SOURCE_INODE: &str = "ext4_inode";
 /// Source of an entry rebuilt from an inode copy kept in the journal.
@@ -47,6 +54,15 @@ const FIRST_INO: u64 = 11;
 const MAX_CACHED_BITMAPS: usize = 64;
 /// Moment of an observation on disk, newer than every journal copy.
 const NOW: u64 = u64::MAX;
+
+/// What a live directory entry says its inode is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildKind {
+    Dir,
+    Other,
+    /// No file type in the entry: only the inode can tell.
+    Unknown,
+}
 
 /// One inode found deleted, with the moment it was seen live.
 struct Candidate {
@@ -100,9 +116,12 @@ impl NodeSource for AsOf<'_, '_, '_> {
                 .filter(|c| u64::from(c.sequence) <= self.sequence)
                 .max_by_key(|c| c.sequence)
         });
+        // D-477: with no copy old enough, the block comes from its home
+        // location, not from the replayed overlay, which holds only copies
+        // newer than the inode copy being mapped.
         match copy {
             Some(copy) => self.blocks.read_copy(*copy).ok(),
-            None => self.blocks.read(block).ok(),
+            None => self.blocks.read_disk(block).ok(),
         }
     }
 }
@@ -112,7 +131,7 @@ struct Recovery<'v, 'a, 'b> {
     limits: &'v MetadataLimits,
     names: Names,
     work: u64,
-    bitmaps: BTreeMap<u64, Option<Vec<u8>>>,
+    bitmaps: BitmapCache,
     stats: MetadataScanStats,
     out: Vec<DeletedEntry>,
     emitted: BTreeSet<(u64, u32)>,
@@ -133,66 +152,115 @@ impl Recovery<'_, '_, '_> {
         self.sb().has(INCOMPAT_FILETYPE)
     }
 
+    /// Tree or indirect blocks a map may still read, from the work budget
+    /// (D-473).
+    fn node_allowance(&self) -> usize {
+        let left = self.limits.max_work_bytes.saturating_sub(self.work);
+        usize::try_from(left / self.sb().block_size.max(1)).unwrap_or(usize::MAX)
+    }
+
+    /// Charge `blocks` block reads to the work budget.
+    fn charge(&mut self, blocks: u64) {
+        self.work = self
+            .work
+            .saturating_add(blocks.saturating_mul(self.sb().block_size));
+    }
+
+    /// Read inode `number` now, charging the block read (D-474).
+    fn read_inode(&mut self, number: u64) -> Option<Inode> {
+        self.charge(1);
+        self.volume.inode(number).map(|(inode, _)| inode)
+    }
+
     /// Names from the live directory tree, the slack of each block included.
+    ///
+    /// D-474: every inode and directory block read is charged to the work
+    /// budget, the queue and the visited set hold at most `max_candidates`
+    /// directories, and a volume without file types in its entries (classic
+    /// ext2) is descended through each live child's own inode.
     fn walk_directories(&mut self) {
         let mut queue = VecDeque::from([(2u64, 0usize)]);
         let mut visited = BTreeSet::from([2u64]);
-        let inodes = self.sb().inodes_count;
+        let cap = self.limits.max_candidates_usize();
         while let Some((number, depth)) = queue.pop_front() {
             if self.stop() {
                 return;
             }
-            let Some((dir_inode, _)) = self.volume.inode(number) else {
+            let Some(dir_inode) = self.read_inode(number) else {
                 continue;
             };
             if !dir_inode.is_dir() || dir_inode.flags & (FL_INLINE_DATA | FL_ENCRYPT) != 0 {
                 continue;
             }
-            let want = dir_inode.size.min(self.limits.max_work_bytes);
-            let Ok(map) = inode::block_map(
-                &self.volume.blocks,
-                self.sb(),
-                &dir_inode,
-                want,
-                self.limits.max_runlist_entries,
-            ) else {
-                continue;
-            };
-            for run in map.runs.iter().filter(|r| !r.unwritten) {
-                for block in run.physical..run.physical + run.len {
-                    if self.stop() {
-                        return;
-                    }
-                    self.work = self.work.saturating_add(self.sb().block_size);
-                    let Ok(bytes) = self.volume.blocks.read(block) else {
-                        continue;
+            for (child, name) in self.directory_names(&dir_inode) {
+                let descend = depth < self.limits.max_depth
+                    && visited.len() < cap
+                    && !visited.contains(&child)
+                    && match name {
+                        ChildKind::Dir => true,
+                        ChildKind::Unknown => self.read_inode(child).is_some_and(|i| i.is_dir()),
+                        ChildKind::Other => false,
                     };
-                    let Some(found) = dir::names(&bytes, self.filetype(), inodes) else {
-                        continue;
-                    };
-                    for name in found {
-                        let child = u64::from(name.inode);
-                        if !name.deleted
-                            && name.file_type == 2
-                            && depth < self.limits.max_depth
-                            && name.name != b"."
-                            && name.name != b".."
-                            && visited.insert(child)
-                        {
-                            queue.push_back((child, depth + 1));
-                        }
-                        if name.name != b"." && name.name != b".." {
-                            self.names.add(
-                                name.inode,
-                                NOW,
-                                name.name,
-                                self.limits.max_candidates_usize(),
-                            );
-                        }
-                    }
+                if descend && visited.insert(child) {
+                    queue.push_back((child, depth + 1));
                 }
             }
         }
+    }
+
+    /// The names in the blocks of one directory, recorded in [`Names`], and
+    /// the live children that may be directories.
+    fn directory_names(&mut self, dir_inode: &Inode) -> Vec<(u64, ChildKind)> {
+        let inodes = self.sb().inodes_count;
+        let want = dir_inode.size.min(self.limits.max_work_bytes);
+        let Ok(map) = inode::block_map(
+            &self.volume.blocks,
+            self.sb(),
+            dir_inode,
+            want,
+            self.limits.max_runlist_entries,
+            self.node_allowance(),
+        ) else {
+            return Vec::new();
+        };
+        self.charge(map.nodes_read as u64);
+        let mut children = Vec::new();
+        for run in map.runs.iter().filter(|r| !r.unwritten) {
+            for block in run.physical..run.physical + run.len {
+                if self.stop() {
+                    return children;
+                }
+                self.charge(1);
+                let Ok(bytes) = self.volume.blocks.read(block) else {
+                    continue;
+                };
+                let Some(found) = dir::names(&bytes, self.filetype(), inodes) else {
+                    continue;
+                };
+                for name in found {
+                    if name.name == b"." || name.name == b".." {
+                        continue;
+                    }
+                    if !name.deleted {
+                        let kind = match (self.filetype(), name.file_type) {
+                            (false, _) => ChildKind::Unknown,
+                            (true, 2) => ChildKind::Dir,
+                            _ => ChildKind::Other,
+                        };
+                        if kind != ChildKind::Other {
+                            children.push((u64::from(name.inode), kind));
+                        }
+                    }
+                    self.names.add(
+                        name.inode,
+                        NOW,
+                        name.name,
+                        self.limits.max_candidates_usize(),
+                    );
+                }
+            }
+        }
+        children
     }
 
     /// True when inode `number` with `generation` is a live file now.
@@ -203,22 +271,36 @@ impl Recovery<'_, '_, '_> {
     }
 
     /// Deleted inodes in the current tables whose map survived.
+    ///
+    /// D-472: a slot that holds no inode (its group is uninitialised, past
+    /// the used part of its table, or has no usable descriptor) skips the
+    /// rest of its group at once, so the loop costs one step per group plus
+    /// one per inode read, whatever the declared inode count.
     fn scan_current(&mut self) -> Vec<Candidate> {
         let sb = self.volume.blocks.sb;
         let per_inode = sb.inode_size;
         let budget = self.limits.max_mft_scan_bytes / per_inode.max(1);
         let mut found = Vec::new();
         let mut scanned = 0u64;
-        for number in FIRST_INO..=sb.inodes_count {
+        let mut number = FIRST_INO;
+        while number <= sb.inodes_count {
             if scanned >= budget || self.stop() {
                 self.stats.mft_unscanned = sb.inodes_count + 1 - number;
                 break;
             }
             if self.volume.inode_offset(number).is_none() {
+                let group = (number - 1) / sb.inodes_per_group;
+                number = (group + 1)
+                    .saturating_mul(sb.inodes_per_group)
+                    .saturating_add(1)
+                    .max(number + 1);
                 continue;
             }
             scanned += 1;
-            let Some((inode, _)) = self.volume.inode(number) else {
+            let current = number;
+            number += 1;
+            // The table scan has its own budget, `max_mft_scan_bytes`.
+            let Some((inode, _)) = self.volume.inode(current) else {
                 self.stats.mft_skipped += 1;
                 continue;
             };
@@ -316,20 +398,33 @@ impl Recovery<'_, '_, '_> {
             .collect()
     }
 
+    /// D-475: each bitmap read is charged to the work budget, and a full
+    /// cache drops its oldest bitmap only, so runs that alternate between
+    /// many groups do not read every bitmap again.
     fn bitmap_used(&mut self, block: u64) -> Option<bool> {
         let sb = self.volume.blocks.sb;
         let rel = block.checked_sub(sb.first_data_block)?;
         let group = rel / sb.blocks_per_group;
-        if !self.bitmaps.contains_key(&group) {
-            if self.bitmaps.len() >= MAX_CACHED_BITMAPS {
-                self.bitmaps.clear();
+        if !self.bitmaps.by_group.contains_key(&group) {
+            if self.bitmaps.order.len() >= MAX_CACHED_BITMAPS {
+                if let Some(old) = self.bitmaps.order.pop_front() {
+                    self.bitmaps.by_group.remove(&old);
+                }
             }
             let desc = self.volume.groups.get(usize::try_from(group).ok()?)?;
             let mut stats = super::groups::FreeStats::default();
-            let bitmap = super::groups::group_bitmap(&self.volume.blocks, group, desc, &mut stats);
-            self.bitmaps.insert(group, bitmap);
+            self.charge(1);
+            let bitmap = super::groups::group_bitmap(
+                &self.volume.blocks,
+                &self.volume.meta,
+                group,
+                desc,
+                &mut stats,
+            );
+            self.bitmaps.by_group.insert(group, bitmap);
+            self.bitmaps.order.push_back(group);
         }
-        let bitmap = self.bitmaps.get(&group)?.as_deref()?;
+        let bitmap = self.bitmaps.by_group.get(&group)?.as_deref()?;
         let cluster = (block - sb.group_first_block(group)) / sb.blocks_per_cluster;
         Some(super::groups::bit_set(bitmap, cluster))
     }
@@ -362,26 +457,23 @@ impl Recovery<'_, '_, '_> {
                 resident_bytes: Some(bytes),
             });
         } else {
+            // D-473: the tree walk may read what the work budget leaves, and
+            // every node it read is charged.
+            let nodes = self.node_allowance();
+            let runs = self.limits.max_runlist_entries;
             let map = if cand.seen == NOW {
-                inode::block_map(
-                    &self.volume.blocks,
-                    sb,
-                    inode,
-                    want,
-                    self.limits.max_runlist_entries,
-                )
+                inode::block_map(&self.volume.blocks, sb, inode, want, runs, nodes)
             } else {
                 let source = AsOf {
                     blocks: &self.volume.blocks,
                     copies,
                     sequence: cand.seen,
                 };
-                inode::block_map(&source, sb, inode, want, self.limits.max_runlist_entries)
+                inode::block_map(&source, sb, inode, want, runs, nodes)
             }
             .ok()?;
-            self.work = self
-                .work
-                .saturating_add(sb.block_size.saturating_mul(map.runs.len() as u64));
+            self.charge(map.nodes_read as u64);
+            self.charge(map.runs.len() as u64);
             if !self.pieces(&mut entry, &map, inode.size)? {
                 return None;
             }
@@ -556,13 +648,11 @@ fn has_map(inode: &Inode) -> bool {
 /// `(first block, block count, first inode number)` of each inode table.
 fn inode_tables(volume: &Volume<'_, '_>) -> Vec<(u64, u64, u64)> {
     let sb = volume.blocks.sb;
-    let len = sb
-        .inodes_per_group
-        .saturating_mul(sb.inode_size)
-        .div_ceil(sb.block_size);
+    let len = sb.inode_table_blocks();
+    // D-471: only a usable descriptor says where an inode table is.
     let mut tables: Vec<_> = (0u64..)
         .zip(&volume.groups)
-        .filter(|(_, d)| d.inode_table != 0)
+        .filter(|(_, d)| d.usable())
         .map(|(g, d)| (d.inode_table, len, g * sb.inodes_per_group + 1))
         .collect();
     tables.sort_unstable();
@@ -597,7 +687,7 @@ pub fn deleted_entries(
         limits,
         names: Names::default(),
         work: 0,
-        bitmaps: BTreeMap::new(),
+        bitmaps: BitmapCache::default(),
         stats: MetadataScanStats::default(),
         out: Vec::new(),
         emitted: BTreeSet::new(),
@@ -619,8 +709,12 @@ pub fn deleted_entries(
         candidates.extend(recovery.scan_journal(journal, copies));
     }
     let copies = copies.as_ref().map_or(&empty, |(_, c)| c);
-    for cand in &candidates {
-        if recovery.out.len() >= limits.max_entries || volume.blocks.ctx.reads.stop.reached() {
+    for (index, cand) in candidates.iter().enumerate() {
+        // D-473: the work budget, the deadline and the entry limit all end
+        // the loop, and the candidates left are reported as not examined.
+        if recovery.stop() {
+            let left = (candidates.len() - index) as u64;
+            recovery.stats.mft_unscanned = recovery.stats.mft_unscanned.saturating_add(left);
             break;
         }
         let key = (cand.inode.number, cand.inode.generation);
@@ -654,4 +748,72 @@ pub fn deleted_entries_fuzz(image: &[u8], limits: &MetadataLimits) -> Vec<Delete
     deleted_entries(&ctx, None, limits)
         .map(|found| found.entries)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn superblock() -> Superblock {
+        let mut buf = vec![0u8; 1024];
+        buf[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        buf[0x00..0x04].copy_from_slice(&128u32.to_le_bytes()); // inodes
+        buf[0x04..0x08].copy_from_slice(&64u32.to_le_bytes()); // blocks
+        buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // first data block
+        buf[0x20..0x24].copy_from_slice(&8192u32.to_le_bytes()); // blocks per group
+        buf[0x24..0x28].copy_from_slice(&8192u32.to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(&128u32.to_le_bytes()); // inodes per group
+        buf[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes()); // rev
+        buf[0x58..0x5A].copy_from_slice(&128u16.to_le_bytes()); // inode size
+        Superblock::parse(&buf).unwrap()
+    }
+
+    #[test]
+    fn d477_a_tree_block_with_no_old_enough_copy_is_read_from_disk() {
+        // Block 10 holds 0xAA on disk; the replayed overlay maps it to a
+        // newer journal copy at block 20 (0xBB). Mapping an inode copy of
+        // sequence 5 must not see that newer copy.
+        let mut image = vec![0u8; 64 * 1024];
+        image[10 * 1024..11 * 1024].fill(0xAA);
+        image[20 * 1024..21 * 1024].fill(0xBB);
+        let source = crate::fs::fat32::SliceSource { data: &image };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: image.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = superblock();
+        let copy = JournalCopy {
+            at: 20 * 1024,
+            escaped: false,
+            sequence: 9,
+        };
+        let mut overlay = super::super::reader::Overlay::default();
+        overlay.blocks.insert(10, copy);
+        let blocks = Blocks {
+            ctx: &ctx,
+            sb: &sb,
+            overlay: Some(overlay),
+        };
+        let copies = BTreeMap::new();
+        let as_of = AsOf {
+            blocks: &blocks,
+            copies: &copies,
+            sequence: 5,
+        };
+        assert_eq!(as_of.node(10).unwrap()[0], 0xAA);
+        let mut copies = BTreeMap::new();
+        copies.insert(10, vec![copy]);
+        let as_of = AsOf {
+            blocks: &blocks,
+            copies: &copies,
+            sequence: 9,
+        };
+        assert_eq!(as_of.node(10).unwrap()[0], 0xBB);
+    }
 }

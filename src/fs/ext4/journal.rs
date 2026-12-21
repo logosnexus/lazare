@@ -99,7 +99,14 @@ impl Journal {
 /// Load the journal superblock through the journal inode.
 pub fn open(blocks: &Blocks<'_, '_>, journal_inode: &Inode) -> Result<Journal> {
     let sb = blocks.sb;
-    let first_block = inode::block_map(blocks, sb, journal_inode, sb.block_size, 1)?;
+    let first_block = inode::block_map(
+        blocks,
+        sb,
+        journal_inode,
+        sb.block_size,
+        1,
+        inode::MAX_MAP_NODES,
+    )?;
     let Some(head) = first_block.runs.first().filter(|run| run.logical == 0) else {
         bail!("ext: the journal inode maps no first block");
     };
@@ -137,8 +144,15 @@ pub fn open(blocks: &Blocks<'_, '_>, journal_inode: &Inode) -> Result<Journal> {
         bail!("ext: the journal superblock geometry is not valid");
     }
     let max_runs = usize::try_from(maxlen).unwrap_or(usize::MAX).min(1 << 16);
-    let map = inode::block_map(blocks, sb, journal_inode, maxlen * sb.block_size, max_runs)
-        .context("ext: journal inode map")?;
+    let map = inode::block_map(
+        blocks,
+        sb,
+        journal_inode,
+        maxlen * sb.block_size,
+        max_runs,
+        inode::MAX_MAP_NODES,
+    )
+    .context("ext: journal inode map")?;
     let uuid = raw.get(0x30..0x40).unwrap_or(&[]);
     Ok(Journal {
         block_size: sb.block_size,
@@ -189,15 +203,20 @@ struct Reader<'a, 'b, 'c> {
     /// Bytes of log read, charged to the caller's work budget.
     read_bytes: u64,
     budget: u64,
+    /// D-476: a read was refused at the budget, the deadline or an interrupt.
+    stopped: bool,
 }
 
 impl Reader<'_, '_, '_> {
     fn read(&mut self, pos: u64) -> Option<(u64, Vec<u8>)> {
-        if self.read_bytes >= self.budget {
+        if self.read_bytes >= self.budget || self.blocks.ctx.reads.stop.reached() {
+            self.stopped = true;
             return None;
         }
-        let fs = self.journal.fs_block(pos)?;
+        // D-472: a position is charged whether or not the journal inode maps
+        // it, so a log full of holes still ends within the budget.
         self.read_bytes += self.journal.block_size;
+        let fs = self.journal.fs_block(pos)?;
         let bytes = self.blocks.read_disk(fs).ok()?;
         Some((fs, bytes))
     }
@@ -362,6 +381,7 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
         journal,
         read_bytes: 0,
         budget,
+        stopped: false,
     };
     let mut out = Scan::default();
     let mut headers: Vec<(u64, u32, u32)> = Vec::new();
@@ -408,6 +428,7 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
             None => out.rejected += 1,
         }
     }
+    out.capped |= reader.stopped;
     out.transactions.sort_by_key(|txn| txn.sequence);
     out.transactions.dedup_by_key(|txn| txn.sequence);
     out
@@ -415,12 +436,17 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
 
 /// The overlay a mount would apply: the transactions from the journal's start
 /// with consecutive sequence numbers, last copy wins, minus revoked copies.
+///
+/// D-476: the replay polls the pass's deadline and interrupt through every
+/// read, and the overlay says when it stopped before the end of the log or
+/// left out copies whose tag checksum failed.
 pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Overlay {
     let mut reader = Reader {
         blocks,
         journal,
         read_bytes: 0,
         budget,
+        stopped: false,
     };
     let mut txns = Vec::new();
     let mut pos = journal.start;
@@ -442,7 +468,11 @@ pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -
             *entry = (*entry).max(txn.sequence);
         }
     }
-    let mut overlay = Overlay::default();
+    let mut overlay = Overlay {
+        capped: reader.stopped || txns.len() >= MAX_TRANSACTIONS,
+        bad_tags: txns.iter().map(|txn| txn.bad_tags).sum(),
+        ..Overlay::default()
+    };
     for txn in &txns {
         for &(target, copy) in &txn.copies {
             if revoked
