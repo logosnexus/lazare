@@ -17,6 +17,7 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 | `flate2` | 1.1.11 | Inflate PNG IDAT and deflated ZIP entries when validating | MIT OR Apache-2.0 |
 | `jpeg-decoder` | 0.3.2 | JPEG decoding when `--validate decode` (not used in the benchmark); see the note below | MIT OR Apache-2.0 |
 | `md-5` | 0.11.0 | MD5 of E01 images written by `lazare image` | MIT OR Apache-2.0 |
+| `sha1` | 0.11.0 | SHA-1 of E01 images: the `digest` section written, and stored hashes checked (D-446, D-447) | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Fast header/footer search on large images | Unlicense OR MIT |
 | `miniz_oxide` | 0.9.1 | Inflater state that can be cloned at a cluster boundary, to follow a deflated ZIP entry through several pieces (`--recover index`, D-156); already in the tree through `flate2` | MIT OR Zlib OR Apache-2.0 |
 | `rayon` | 1.12.0 | Parallel carving by chunk, deterministic results | MIT OR Apache-2.0 |
@@ -26,7 +27,7 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 | `tempfile` | 3.27.0 | Temporary spool for stdin images; temporary directories in integration tests | MIT OR Apache-2.0 |
 | `terminal_size` | 0.4.4 | Console width for the status line and tables on Linux and Windows without `unsafe` in Lazare (D-126) | MIT OR Apache-2.0 |
 | `toml_edit` | 0.25.19 | Reads `--config` files, parse only, with the positions used to name the line of a bad key (D-158); already in the tree through `proc-macro-crate` | MIT OR Apache-2.0 |
-| `rustix` (`fs`) | 1.1.6 | Linux only: `syncfs` of the output file system for `--sync batch` (H-56) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `rustix` (`fs`) | 1.1.6 | Unix: `syncfs` of the output file system for `--sync batch` on Linux (H-56), and `flock` of the `lazare image` lock file (D-443) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `mimalloc` | 0.1.52 | musl targets only: allocator of the static release binaries (R2-02) | MIT |
 | `lazare-winio` | 0.1.0 (path, `crates/winio`) | Windows only: length and logical sector size of a raw disk or volume through `DeviceIoControl` (D-136); the only `unsafe` code of the project, outside the `lazare` crate | MIT |
 | `windows-sys` | 0.101.0 | Windows only, through `lazare-winio`: the `DeviceIoControl` binding and the IOCTL structures (0.61.2 stays in the lock file through other dependencies) | MIT OR Apache-2.0 |
@@ -47,13 +48,13 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 
 ## Transitive
 
-- Runtime on Linux: **66 packages** (including `lazare`), counted with
+- Runtime on Linux: **67 packages** (including `lazare`), counted with
   `cargo tree --locked -e normal -p lazare --prefix none` with duplicates
   removed (`sed 's/ (\*)//' | sort -u`), using cargo 1.100.1 on
-  x86_64-unknown-linux-gnu; 81 with `--target all`. They include the clap/anstyle, ctrlc/nix,
-  rayon/crossbeam, sha2/md-5/digest, serde, flate2/miniz_oxide and
+  x86_64-unknown-linux-gnu; 82 with `--target all`. They include the clap/anstyle, ctrlc/nix,
+  rayon/crossbeam, sha2/md-5/sha1/digest, serde, flate2/miniz_oxide and
   jpeg-decoder groups.
-- Root workspace (runtime, dev and every target): 106 packages in
+- Root workspace (runtime, dev and every target): 107 packages in
   `cargo metadata --locked`. The separate `fuzz/` workspace is not included
   in that count.
 - `ctrlc` is maintained in the `Detegr/rust-ctrlc` repository and declares

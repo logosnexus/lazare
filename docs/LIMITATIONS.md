@@ -28,12 +28,23 @@ behind it where one exists.
   output (one segment and a seven-segment set); both read back with the same
   SHA-256 as the source. The VHD and VMDK readers were verified with generated
   images only, not with `qemu-img` or hypervisor output.
-- **E01 output.** `lazare image` writes one segment file, without the SHA-1
-  `digest` section, EWF2 or passwords. libewf's `ewfverify` accepts these files
-  and matches their MD5. They have not been opened in EnCase or FTK Imager.
-- **E01 input hashes.** The E01 reader checks each chunk's Adler-32 but does
-  not read or verify the MD5 or SHA-1 acquisition hash stored in the image.
-  Verify those with `ewfverify` before you rely on the image.
+- **E01 output.** `lazare image` writes one segment file with MD5 and SHA-1
+  (`hash` and `digest` sections), without EWF2 or passwords. libewf's
+  `ewfverify` accepts these files and matches both hashes, including after a
+  `--resume`. They have not been opened in EnCase or FTK Imager.
+- **E01 input hashes.** `lazare image` (and `--hash-only`) checks the MD5 and
+  SHA-1 an E01 stores in its `hash` and `digest` sections against the data it
+  reads. The XML `xhash` section of EnCase 7 and later is not read, so an image
+  that stores its hashes only there is reported as storing none; `lazare scan`
+  does not check stored hashes.
+- **Imaging resume.** `--resume` continues only a copy that Lazare itself
+  interrupted, to the same output name, from its last checkpoint (every
+  `--checkpoint-every` bytes, 1 GiB by default, at least every two minutes,
+  and at a stop). The default check compares 16 samples of the copied part
+  with the source; a change elsewhere in a source that also kept its size and
+  modification time is only found with `--resume-check full`. A device has no
+  modification time, so only the samples guard it. The case fields of an E01
+  cannot be changed on a resume. Stdin cannot be resumed.
 - **E01 checksums.** A segment either stores every section checksum or none;
   one that mixes stored and empty checksums is refused.
   libewf, EnCase 6 and Lazare's own writer store all of them; an image from a

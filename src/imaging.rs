@@ -8,8 +8,16 @@
 //! dropped; the copy keeps going and says so in its exit status and its map.
 //!
 //! What it is not: a multi-pass recovery tool. There is no reverse or trimming
-//! pass and no resume of an interrupted copy; a second try is a new copy. The
-//! only retry is the reader's own per-sector retry (`--retries`).
+//! pass. The only retry is the reader's own per-sector retry (`--retries`).
+//! A copy that stops can be continued with `--resume` (D-440, see
+//! `imaging::resume`).
+
+mod resume;
+
+pub use resume::{
+    resume_paths, FileStamp, Resume, ResumeCheck, ResumePaths, ResumeSpec, ResumeState,
+    CHECKPOINT_INTERVAL, DEFAULT_CHECKPOINT,
+};
 
 use crate::ewf_write::{self, EwfCompression, EwfMetadata, EwfSpec, EwfSummary, EwfWriter};
 use crate::image::{RegionLog, UnreadableRegion};
@@ -63,6 +71,11 @@ pub struct ImageSpec<'a> {
     pub interrupt: Option<&'a Interrupt>,
     /// Called after every chunk with `(bytes done, bytes unreadable)`.
     pub progress: Option<&'a dyn Fn(u64, u64)>,
+    /// D-440: new copy or continuation, and what the resume state records.
+    pub resume: ResumeSpec<'a>,
+    /// D-447: also compute the MD5 and SHA-1 of the image (to check the
+    /// hashes an E01 source stores, or for `--hash-only`).
+    pub md5_sha1: bool,
 }
 
 /// The container written by [`image_to_file_as`] (D-138).
@@ -100,10 +113,58 @@ pub struct ImageOutcome {
     pub unreadable: Vec<UnreadableRegion>,
     /// A stop request ended the copy; no image was published.
     pub interrupted: bool,
-    /// Wall-clock time of the copy.
+    /// Wall-clock time of the copy, earlier runs of a resumed copy included.
     pub elapsed: Duration,
     /// What the E01 writer reports (D-138); `None` for a raw image.
     pub e01: Option<EwfSummary>,
+    /// D-440: an interrupted copy kept for `--resume`: the media bytes the
+    /// partial file holds. `None` when nothing was kept.
+    pub kept: Option<u64>,
+    /// D-440: where this run started (0 for a new copy).
+    pub resumed_at: u64,
+    /// D-440: how many times the copy was continued.
+    pub resumes: u32,
+    /// D-447: MD5 of the image, when [`ImageSpec::md5_sha1`] asked for it.
+    pub md5: Option<[u8; 16]>,
+    /// D-447: SHA-1 of the image, when [`ImageSpec::md5_sha1`] asked for it.
+    pub sha1: Option<[u8; 20]>,
+}
+
+/// D-447: the hashes the copy loop keeps: SHA-256 always, MD5 and SHA-1
+/// when asked for.
+#[derive(Clone)]
+pub(crate) struct Digests {
+    pub sha256: Sha256,
+    pub md5_sha1: Option<(md5::Md5, sha1::Sha1)>,
+}
+
+impl Digests {
+    pub(crate) fn new(md5_sha1: bool) -> Self {
+        Self {
+            sha256: Sha256::new(),
+            md5_sha1: md5_sha1.then(|| (md5::Md5::new(), sha1::Sha1::new())),
+        }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.sha256.update(data);
+        if let Some((md5, sha1)) = &mut self.md5_sha1 {
+            md5.update(data);
+            sha1.update(data);
+        }
+    }
+
+    fn finish(self) -> (String, Option<[u8; 16]>, Option<[u8; 20]>) {
+        let sha256 = hex(&self.sha256.finalize());
+        match self.md5_sha1 {
+            Some((md5, sha1)) => (
+                sha256,
+                Some(md5.finalize().into()),
+                Some(sha1.finalize().into()),
+            ),
+            None => (sha256, None, None),
+        }
+    }
 }
 
 impl ImageOutcome {
@@ -154,6 +215,68 @@ pub struct ImageMap<'a> {
     pub retries: u32,
     /// Seconds the copy took.
     pub elapsed_secs: f64,
+    /// D-440: how many times the copy was continued with `--resume`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub resumes: u32,
+    /// SHA-1 of the image: the one an E01 output stores in its `digest`
+    /// section (D-446), or the one computed to check an E01 source (D-447).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<&'a str>,
+    /// D-447: the hashes an E01 source stores, checked against its data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_stored_hashes: Option<&'a StoredCheck>,
+}
+
+/// D-447: an E01 source's stored hashes against the data read from it.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct StoredCheck {
+    /// The stored MD5, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// Whether the data read has that MD5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md5_matches: Option<bool>,
+    /// The stored SHA-1, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    /// Whether the data read has that SHA-1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha1_matches: Option<bool>,
+    /// Why a stored hash could not be checked (a damaged hash section).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl StoredCheck {
+    /// Compare what `stored` holds with the hashes of `outcome`; `None` when
+    /// the source stores nothing to check.
+    pub fn of(stored: &crate::image::StoredHashes, outcome: &ImageOutcome) -> Option<Self> {
+        if !stored.any() && stored.problem.is_none() {
+            return None;
+        }
+        Some(Self {
+            md5: stored.md5.map(|v| hex(&v)),
+            md5_matches: stored.md5.zip(outcome.md5).map(|(a, b)| a == b),
+            sha1: stored.sha1.map(|v| hex(&v)),
+            sha1_matches: stored.sha1.zip(outcome.sha1).map(|(a, b)| a == b),
+            problem: stored.problem.clone(),
+        })
+    }
+
+    /// True when a stored hash was compared and differs.
+    pub fn differs(&self) -> bool {
+        self.md5_matches == Some(false) || self.sha1_matches == Some(false)
+    }
+
+    /// True when every stored hash was compared and matches.
+    pub fn verified(&self) -> bool {
+        !self.differs() && (self.md5_matches.is_some() || self.sha1_matches.is_some())
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Refuse a destination that is, or resolves to, one of the `others` (the
@@ -263,14 +386,49 @@ fn snapshot(log: &RegionLog) -> Vec<UnreadableRegion> {
 
 /// Copy the source into `spec.output` as one raw file.
 ///
-/// The image is written to a private temporary file next to the destination
-/// and published only when the copy finished, so a failed or interrupted run
-/// leaves neither a partial image nor a replaced one.
+/// The image is written to `<output>.lazare-partial` and published only when
+/// the copy finished, so a failed or interrupted run never leaves a partial
+/// image under the output name nor replaces one. D-440: once a checkpoint was
+/// saved, a stopped or failed run keeps the partial file and its state for
+/// `--resume`; otherwise it removes them.
 pub fn image_to_file(spec: &ImageSpec<'_>) -> Result<ImageOutcome> {
     image_to_file_as(spec, &OutputFormat::Raw)
 }
 
-/// Copy the source into `spec.output` in `format`, with the same temporary
+/// D-448: read the whole source and hash it (SHA-256, MD5 and SHA-1),
+/// writing nothing: `lazare image --hash-only`. `spec.output`, `force`,
+/// `sparse` and `resume` are not used. A stop request ends it with
+/// [`ImageOutcome::interrupted`] set.
+pub fn hash_source(spec: &ImageSpec<'_>) -> Result<ImageOutcome> {
+    ensure!(
+        (MIN_CHUNK..=MAX_CHUNK).contains(&spec.chunk_size),
+        "the read size must be between {MIN_CHUNK} and {MAX_CHUNK} bytes"
+    );
+    let plan = CopyPlan {
+        offset: 0,
+        hasher: Digests::new(true),
+        elapsed: Duration::ZERO,
+        pad_to: spec.len,
+        align: 1,
+        every: u64::MAX,
+    };
+    let done = copy_chunks(spec, plan, &mut |_| Ok(()), &mut |_, _| Ok(()))?;
+    Ok(ImageOutcome {
+        bytes: done.as_ref().map_or(0, |d| d.bytes),
+        sha256: done.as_ref().map(|d| d.sha256.clone()).unwrap_or_default(),
+        unreadable: snapshot(spec.regions),
+        interrupted: done.is_none(),
+        elapsed: done.as_ref().map_or(Duration::ZERO, |d| d.elapsed),
+        e01: None,
+        kept: None,
+        resumed_at: 0,
+        resumes: 0,
+        md5: done.as_ref().and_then(|d| d.md5),
+        sha1: done.as_ref().and_then(|d| d.sha1),
+    })
+}
+
+/// Copy the source into `spec.output` in `format`, with the same partial
 /// file and publish rules as [`image_to_file`].
 pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<ImageOutcome> {
     ensure!(
@@ -284,90 +442,239 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
     }
     check_destination(spec.output, spec.force)?;
     make_parent(spec.output)?;
-    let (temp, file) = create_private_temp(spec.output)?;
+    let paths = resume_paths(spec.output);
+    let _lock = resume::Lock::acquire(&paths.lock)?;
+    let start = resume::start(spec, format, &paths)?;
+    let resumed_at = start.offset;
+    let resumes = start.resumes;
+    let saver = StateSaver::new(spec, format, &paths, &start);
     let written = match format {
-        OutputFormat::Raw => write_raw(spec, file).map(|done| done.map(|d| (d, None))),
+        OutputFormat::Raw => write_raw(spec, start, &saver),
         OutputFormat::E01 {
             compression,
             metadata,
-        } => write_e01(spec, file, *compression, metadata),
+        } => write_e01(spec, start, &saver, *compression, metadata),
     };
-    let (done, e01) = match written {
-        Ok(Some(done)) => done,
-        Ok(None) => {
-            let _ = std::fs::remove_file(&temp);
-            return Ok(ImageOutcome {
-                bytes: 0,
-                sha256: String::new(),
-                unreadable: snapshot(spec.regions),
-                interrupted: true,
-                elapsed: Duration::ZERO,
-                e01: None,
-            });
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-    };
-    if let Err(error) = publish(&temp, spec.output, spec.force) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    Ok(ImageOutcome {
-        bytes: done.bytes,
-        sha256: done.sha256,
+    let outcome = |done: Option<&Copied>, e01, kept| ImageOutcome {
+        bytes: done.map_or(0, |d| d.bytes),
+        sha256: done.map(|d| d.sha256.clone()).unwrap_or_default(),
         unreadable: snapshot(spec.regions),
-        interrupted: false,
-        elapsed: done.elapsed,
+        interrupted: done.is_none(),
+        elapsed: done.map_or(Duration::ZERO, |d| d.elapsed),
         e01,
-    })
+        kept,
+        resumed_at,
+        resumes,
+        md5: done.and_then(|d| d.md5),
+        sha1: done.and_then(|d| d.sha1),
+    };
+    match written {
+        Ok(Copy::Done(done, e01)) => {
+            publish(&paths.partial, spec.output, spec.force)
+                .inspect_err(|_| saver.discard_if_unsaved())?;
+            let _ = std::fs::remove_file(&paths.state);
+            Ok(outcome(Some(&done), e01, None))
+        }
+        Ok(Copy::Stopped) => Ok(outcome(None, None, saver.keep_or_discard())),
+        Err(error) => match saver.keep_or_discard() {
+            Some(kept) => Err(error.context(format!(
+                "the first {kept} bytes are kept in '{}'; run the same command with --resume \
+                 to continue",
+                paths.partial.display()
+            ))),
+            None => Err(error),
+        },
+    }
 }
 
-/// The raw copy: `Ok(None)` means a stop request ended it.
-fn write_raw(spec: &ImageSpec<'_>, mut file: File) -> Result<Option<Copied>> {
+/// How a copy loop ended.
+enum Copy {
+    /// Finished, with what the E01 writer reports.
+    Done(Copied, Option<EwfSummary>),
+    /// A stop request ended it.
+    Stopped,
+}
+
+/// D-440: saves the resume state at each checkpoint and decides what an
+/// unfinished run leaves behind.
+struct StateSaver<'a> {
+    paths: &'a ResumePaths,
+    base: ResumeState,
+    every: u64,
+    keep: bool,
+    started: Instant,
+    earlier: Duration,
+    /// Media bytes of the last saved state, if any (this run or earlier).
+    saved: std::cell::Cell<Option<u64>>,
+}
+
+impl<'a> StateSaver<'a> {
+    fn new(
+        spec: &ImageSpec<'_>,
+        format: &OutputFormat,
+        paths: &'a ResumePaths,
+        start: &resume::Start,
+    ) -> Self {
+        let base = ResumeState {
+            format: resume::STATE_FORMAT.to_string(),
+            version: resume::STATE_VERSION,
+            tool: format!("lazare {}", env!("CARGO_PKG_VERSION")),
+            source: spec.resume.source_name.to_string(),
+            source_format: spec.resume.source_format.to_string(),
+            size: spec.len,
+            source_files: resume::stamps(spec.resume.source_files),
+            output_format: format.as_str().to_string(),
+            sparse: spec.sparse,
+            done: 0,
+            sha256: String::new(),
+            unreadable: Vec::new(),
+            elapsed_secs: 0.0,
+            resumes: start.resumes,
+            e01: None,
+        };
+        let every = if spec.resume.every == 0 {
+            DEFAULT_CHECKPOINT
+        } else {
+            spec.resume.every
+        };
+        Self {
+            paths,
+            base,
+            every,
+            keep: spec.resume.keep,
+            started: Instant::now(),
+            earlier: start.elapsed,
+            saved: std::cell::Cell::new((start.offset > 0).then_some(start.offset)),
+        }
+    }
+
+    /// Save the state for `done` media bytes, already flushed to disk.
+    fn save(
+        &self,
+        done: u64,
+        hasher: &Sha256,
+        regions: &RegionLog,
+        e01: Option<ewf_write::EwfCheckpoint>,
+    ) -> Result<()> {
+        if !self.keep {
+            return Ok(());
+        }
+        let mut state = self.base.clone();
+        state.done = done;
+        state.sha256 = hex(&hasher.clone().finalize());
+        state.unreadable = snapshot(regions);
+        state.elapsed_secs = (self.earlier + self.started.elapsed()).as_secs_f64();
+        state.e01 = e01;
+        state.save(&self.paths.state)?;
+        self.saved.set(Some(done));
+        Ok(())
+    }
+
+    /// Keep the partial file when a state describes it, else remove it.
+    fn keep_or_discard(&self) -> Option<u64> {
+        let kept = self.saved.get().filter(|_| self.paths.state.exists());
+        if kept.is_none() {
+            let _ = std::fs::remove_file(&self.paths.partial);
+            let _ = std::fs::remove_file(&self.paths.state);
+        }
+        kept
+    }
+
+    fn discard_if_unsaved(&self) {
+        let _ = self.keep_or_discard();
+    }
+}
+
+/// The raw copy (D-132), from `start`.
+fn write_raw(spec: &ImageSpec<'_>, start: resume::Start, saver: &StateSaver<'_>) -> Result<Copy> {
     let sparse = spec.sparse;
-    let copied = copy_chunks(spec, spec.len, &mut |chunk: &[u8]| {
-        write_chunk(&mut file, chunk, sparse).map_err(anyhow::Error::from)
-    })?;
+    let file = std::cell::RefCell::new(start.file);
+    let plan = CopyPlan {
+        offset: start.offset,
+        hasher: start.hasher,
+        elapsed: start.elapsed,
+        pad_to: spec.len,
+        align: 1,
+        every: saver.every,
+    };
+    let copied = copy_chunks(
+        spec,
+        plan,
+        &mut |chunk: &[u8]| {
+            write_chunk(&mut file.borrow_mut(), chunk, sparse).map_err(anyhow::Error::from)
+        },
+        &mut |done: u64, hasher: &Sha256| {
+            finish_file(&mut file.borrow_mut(), spec, done)?;
+            saver.save(done, hasher, spec.regions, None)
+        },
+    )?;
     match copied {
         Some(done) => {
-            finish_file(&mut file, spec, done.bytes)?;
-            Ok(Some(done))
+            finish_file(&mut file.borrow_mut(), spec, done.bytes)?;
+            Ok(Copy::Done(done, None))
         }
-        None => Ok(None),
+        None => Ok(Copy::Stopped),
     }
 }
 
 /// The E01 copy (D-138): the source padded to a whole sector, chunked and
-/// compressed by [`EwfWriter`].
+/// compressed by [`EwfWriter`], from `start`.
 fn write_e01(
     spec: &ImageSpec<'_>,
-    file: File,
+    start: resume::Start,
+    saver: &StateSaver<'_>,
     compression: EwfCompression,
     metadata: &EwfMetadata,
-) -> Result<Option<(Copied, Option<EwfSummary>)>> {
-    let salt = spec.output.as_os_str().as_encoded_bytes();
-    let ewf = EwfSpec {
-        len: spec.len,
-        compression,
-        metadata: metadata.clone(),
-        acquired: crate::util::unix_timestamp(),
-        set_id: ewf_write::set_identifier(salt),
+) -> Result<Copy> {
+    let out = BufWriter::with_capacity(1 << 20, start.file);
+    let writer = match start.e01 {
+        Some((point, replayed)) => EwfWriter::resume(out, &point, spec.len, replayed)?,
+        None => {
+            let salt = spec.output.as_os_str().as_encoded_bytes();
+            let ewf = EwfSpec {
+                len: spec.len,
+                compression,
+                metadata: metadata.clone(),
+                acquired: crate::util::unix_timestamp(),
+                set_id: ewf_write::set_identifier(salt),
+            };
+            EwfWriter::new(out, ewf)?
+        }
     };
-    let mut writer = EwfWriter::new(BufWriter::with_capacity(1 << 20, file), ewf)?;
-    let media = ewf_write::media_len(spec.len);
-    let copied = copy_chunks(spec, media, &mut |chunk: &[u8]| writer.write(chunk))?;
+    let writer = std::cell::RefCell::new(writer);
+    let plan = CopyPlan {
+        offset: start.offset,
+        hasher: start.hasher,
+        elapsed: start.elapsed,
+        pad_to: ewf_write::media_len(spec.len),
+        align: ewf_write::CHUNK_SIZE as u64,
+        every: saver.every,
+    };
+    let copied = copy_chunks(
+        spec,
+        plan,
+        &mut |chunk: &[u8]| writer.borrow_mut().write(chunk),
+        &mut |done: u64, hasher: &Sha256| {
+            let mut writer = writer.borrow_mut();
+            let point = writer.checkpoint()?;
+            writer
+                .out_mut()
+                .get_ref()
+                .sync_data()
+                .context("cannot flush the image to disk")?;
+            saver.save(done, hasher, spec.regions, Some(point))
+        },
+    )?;
     let Some(done) = copied else {
-        return Ok(None);
+        return Ok(Copy::Stopped);
     };
-    let (out, summary) = writer.finish(&snapshot(spec.regions))?;
+    let (out, summary) = writer.into_inner().finish(&snapshot(spec.regions))?;
     let file = out
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)
         .context("cannot flush the E01 image")?;
     file.sync_all().context("cannot flush the image to disk")?;
-    Ok(Some((done, Some(summary))))
+    Ok(Copy::Done(done, Some(summary)))
 }
 
 /// Create the missing directories above `path` (mode 0700, like the scan's
@@ -394,29 +701,65 @@ fn check_destination(output: &Path, force: bool) -> Result<()> {
 struct Copied {
     bytes: u64,
     sha256: String,
+    md5: Option<[u8; 16]>,
+    sha1: Option<[u8; 20]>,
     elapsed: Duration,
 }
 
+/// Where the copy loop starts and how it checkpoints.
+struct CopyPlan {
+    /// Media bytes already done (a resumed copy).
+    offset: u64,
+    /// The hashes of those bytes.
+    hasher: Digests,
+    /// Time spent by earlier runs.
+    elapsed: Duration,
+    /// Zero padding up to here at the end (an E01 holds whole sectors).
+    pad_to: u64,
+    /// A checkpoint or a stop happens only at a multiple of this (an E01
+    /// chunk: the writer keeps a partly filled chunk in memory).
+    align: u64,
+    /// Bytes between checkpoints.
+    every: u64,
+}
+
 /// The copy loop: read the source, hash it and hand every chunk to `sink`,
-/// then add zeroes up to `pad_to` (an E01 holds whole sectors). `Ok(None)`
-/// means a stop request ended it.
+/// save a checkpoint now and then, then add zeroes up to `pad_to`.
+/// `Ok(None)` means a stop request ended it, after a last checkpoint.
 fn copy_chunks(
     spec: &ImageSpec<'_>,
-    pad_to: u64,
+    plan: CopyPlan,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    checkpoint: &mut dyn FnMut(u64, &Sha256) -> Result<()>,
 ) -> Result<Option<Copied>> {
     let started = Instant::now();
-    let mut hasher = Sha256::new();
+    let CopyPlan {
+        mut offset,
+        mut hasher,
+        ..
+    } = plan;
     let mut buf = vec![0u8; spec.chunk_size];
-    let mut offset = 0u64;
     let mut tally = Tally::default();
+    let mut last = (offset, Instant::now());
     while offset < spec.len {
-        if spec.interrupt.is_some_and(Interrupt::requested) {
+        let stop = spec.interrupt.is_some_and(Interrupt::requested);
+        let due = offset - last.0 >= plan.every || last.1.elapsed() >= CHECKPOINT_INTERVAL;
+        let aligned = offset % plan.align == 0;
+        if aligned && (stop || due) && offset > last.0 {
+            checkpoint(offset, &hasher.sha256)?;
+            last = (offset, Instant::now());
+        }
+        if stop && aligned {
             return Ok(None);
         }
-        let want = usize::try_from(spec.len - offset)
+        let mut want = usize::try_from(spec.len - offset)
             .unwrap_or(usize::MAX)
             .min(spec.chunk_size);
+        if (stop || due) && !aligned {
+            // Read only up to the boundary where a checkpoint can be taken.
+            let to_boundary = plan.align - offset % plan.align;
+            want = want.min(usize::try_from(to_boundary).unwrap_or(usize::MAX));
+        }
         let chunk = buf
             .get_mut(..want)
             .context("the read buffer is smaller than the chunk")?;
@@ -429,23 +772,26 @@ fn copy_chunks(
              a single pass, use a dedicated imager such as ddrescue first",
             spec.max_regions
         );
-        hasher.update(&*chunk);
+        hasher.update(chunk);
         sink(chunk).with_context(|| format!("cannot write the image at byte {offset}"))?;
         offset += want as u64;
         if let Some(progress) = spec.progress {
             progress(offset, tally.bytes);
         }
     }
-    if pad_to > offset {
-        let padding = vec![0u8; usize::try_from(pad_to - offset).context("image padding")?];
+    if plan.pad_to > offset {
+        let padding = vec![0u8; usize::try_from(plan.pad_to - offset).context("image padding")?];
         hasher.update(&padding);
         sink(&padding).context("cannot pad the image")?;
-        offset = pad_to;
+        offset = plan.pad_to;
     }
+    let (sha256, md5, sha1) = hasher.finish();
     Ok(Some(Copied {
         bytes: offset,
-        sha256: hex(&hasher.finalize()),
-        elapsed: started.elapsed(),
+        sha256,
+        md5,
+        sha1,
+        elapsed: plan.elapsed + started.elapsed(),
     }))
 }
 
@@ -498,7 +844,7 @@ fn publish(temp: &Path, output: &Path, force: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_parent(path: &Path) -> Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -509,7 +855,7 @@ fn sync_parent(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent(_path: &Path) -> Result<()> {
+pub(crate) fn sync_parent(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -606,6 +952,8 @@ mod tests {
             max_regions: MAX_REGIONS,
             interrupt: None,
             progress: None,
+            resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         }
     }
 

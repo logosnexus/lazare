@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `lazare image --resume` continues an interrupted raw or E01 copy from its
+  last checkpoint, after checking the copied part against its saved hash and
+  the source; the result is the same image as one uninterrupted copy.
+- `lazare image` checks the MD5 and SHA-1 an E01 source stores against the
+  data it reads, and `--hash-only` prints a source's SHA-256, MD5 and SHA-1
+  and checks an E01's stored hashes without writing an image. Exit status 5
+  says the data differs from the stored hash.
+- E01 images written by `lazare image` also store SHA-1 (`digest` section).
+
 ### Fixed
 
 - Ctrl-C and the time limit now stop a run that is waiting for memory, saving
