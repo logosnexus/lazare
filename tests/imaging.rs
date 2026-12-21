@@ -14,7 +14,7 @@
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use lazare::image::RegionLog;
-use lazare::imaging::{image_to_file, ImageSpec, MIN_CHUNK};
+use lazare::imaging::{image_to_file, ImageSpec, ResumeSpec, MIN_CHUNK};
 use lazare::io::ImageSource;
 use lazare::util::sha256_hex;
 use proptest::prelude::*;
@@ -753,6 +753,8 @@ fn an_output_that_appears_during_the_copy_is_never_replaced_without_force() {
             max_regions: lazare::imaging::MAX_REGIONS,
             interrupt: None,
             progress: Some(&intrude),
+            resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         });
         if force {
             result.expect("--force replaces whatever is there");
@@ -815,6 +817,8 @@ proptest! {
             max_regions: lazare::imaging::MAX_REGIONS,
             interrupt: None,
             progress: None,
+            resume: ResumeSpec::fresh(),
+            md5_sha1: false,
         })
         .unwrap();
         prop_assert_eq!(fs::read(&out).unwrap(), data.clone());

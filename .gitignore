@@ -15,6 +15,8 @@
 *.E04
 # H-14: deterministic fuzz seeds are source fixtures, not acquired evidence.
 !fuzz/corpus/**/*.E01
+# D-447: a small ewfacquire output used as a test fixture.
+!tests/fixtures/*.E01
 
 # Temporary output and logs
 /recovered*/

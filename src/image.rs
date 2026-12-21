@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 
 pub(crate) use e01::existing_second_segment;
-pub use e01::{E01Image, MAX_OPEN_SEGMENTS};
+pub use e01::{E01Image, StoredHashes, MAX_OPEN_SEGMENTS};
 pub use free_stream::FreeStreamSource;
 pub use split::SplitRaw;
 pub use vhd::VhdImage;
@@ -103,7 +103,7 @@ impl Default for VhdSectorBitmap {
 }
 
 /// A byte range that could not be read from the source, with the reason.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct UnreadableRegion {
     /// Start offset of the unreadable region.
     pub offset: u64,
@@ -112,7 +112,7 @@ pub struct UnreadableRegion {
     /// Stable failure key, without the request offset (H-36).
     pub reason: String,
     /// First human-readable failure text for this merged region (H-36).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
 }
 
@@ -485,6 +485,9 @@ pub struct OpenedImage {
     pub unreadable_regions: RegionLog,
     /// Container-level warnings raised while opening the image (H-36).
     pub warnings: Vec<OpenWarning>,
+    /// D-447: the MD5/SHA-1 an E01 stores for its media (empty otherwise;
+    /// boxed to keep this struct small).
+    pub stored_hashes: Box<StoredHashes>,
     _temp_guard: Option<NamedTempFile>,
 }
 
@@ -718,6 +721,7 @@ fn open_image_inner(
     };
 
     let regions: RegionLog = Arc::new(Mutex::new(Vec::new()));
+    let mut stored_hashes = Box::<StoredHashes>::default();
     let (source, len, paths): (Box<dyn ImageSource>, u64, Vec<PathBuf>) = match chosen {
         InputFormat::Auto => unreachable!("auto was resolved above"),
         InputFormat::Raw => (
@@ -761,6 +765,7 @@ fn open_image_inner(
             }
             let len = image.len();
             let paths = image.source_paths();
+            stored_hashes = Box::new(image.stored_hashes().clone());
             (Box::new(image), len, paths)
         }
         InputFormat::Vhd => {
@@ -806,6 +811,7 @@ fn open_image_inner(
         format: chosen,
         unreadable_regions: regions,
         warnings: notices,
+        stored_hashes,
         _temp_guard: None,
     })
 }
@@ -854,6 +860,7 @@ fn open_stdin(options: &OpenOptions) -> Result<OpenedImage> {
         format: InputFormat::Stdin,
         unreadable_regions: Arc::new(Mutex::new(Vec::new())),
         warnings: Vec::new(),
+        stored_hashes: Box::default(),
         _temp_guard: Some(temp),
     })
 }

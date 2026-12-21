@@ -215,6 +215,128 @@ pub struct E01Image {
     on_read_error: OnReadError,
     unreadable: RegionLog,
     warnings: Vec<String>,
+    /// D-447: the MD5 and SHA-1 the acquisition stored.
+    stored: StoredHashes,
+}
+
+/// D-447: the hashes an E01 stores for its media, from its `hash` (MD5)
+/// and `digest` (MD5 and SHA-1) sections. A section whose own Adler-32 does
+/// not match leaves its value out and says so in `problem`; the image still
+/// opens, because the media itself is checked chunk by chunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredHashes {
+    /// MD5 of the media, when one is stored.
+    pub md5: Option<[u8; 16]>,
+    /// SHA-1 of the media, when one is stored.
+    pub sha1: Option<[u8; 20]>,
+    /// Why a stored hash could not be used.
+    pub problem: Option<String>,
+}
+
+impl StoredHashes {
+    /// True when at least one hash is stored.
+    pub fn any(&self) -> bool {
+        self.md5.is_some() || self.sha1.is_some()
+    }
+
+    fn note_problem(&mut self, problem: String) {
+        if self.problem.is_none() {
+            self.problem = Some(problem);
+        }
+    }
+
+    /// Keep `value` unless an earlier, different value was found.
+    fn merge<const N: usize>(
+        slot: &mut Option<[u8; N]>,
+        value: Option<[u8; N]>,
+        problem: &mut Option<String>,
+        what: &str,
+    ) {
+        match (*slot, value) {
+            (_, None) => {}
+            (None, Some(value)) => *slot = Some(value),
+            (Some(known), Some(value)) if known == value => {}
+            (Some(_), Some(_)) => {
+                *slot = None;
+                problem
+                    .get_or_insert_with(|| format!("the E01 stores two different {what} values"));
+            }
+        }
+    }
+
+    fn absorb(&mut self, other: Self) {
+        Self::merge(&mut self.md5, other.md5, &mut self.problem, "MD5");
+        Self::merge(&mut self.sha1, other.sha1, &mut self.problem, "SHA-1");
+        if let Some(problem) = other.problem {
+            self.note_problem(problem);
+        }
+    }
+
+    /// D-447: the `hash` section: MD5[16], 16 unused bytes, Adler-32.
+    fn read_hash(&mut self, file: &RawFile, data_offset: u64, section_end: u64) -> Result<()> {
+        let Some(bytes) = section_payload(file, data_offset, section_end, 36)? else {
+            return Ok(());
+        };
+        if stored_checksum_ok(&bytes, 32) {
+            let md5 = fixed::<16>(&bytes, 0)?;
+            Self::merge(&mut self.md5, md5, &mut self.problem, "MD5");
+        } else {
+            self.note_problem(format!(
+                "the E01 hash section at byte {data_offset} fails its checksum"
+            ));
+        }
+        Ok(())
+    }
+
+    /// D-447: the `digest` section: MD5[16], SHA-1[20], 40 padding bytes,
+    /// Adler-32.
+    fn read_digest(&mut self, file: &RawFile, data_offset: u64, section_end: u64) -> Result<()> {
+        let Some(bytes) = section_payload(file, data_offset, section_end, 80)? else {
+            return Ok(());
+        };
+        if stored_checksum_ok(&bytes, 76) {
+            let md5 = fixed::<16>(&bytes, 0)?;
+            let sha1 = fixed::<20>(&bytes, 16)?;
+            Self::merge(&mut self.md5, md5, &mut self.problem, "MD5");
+            Self::merge(&mut self.sha1, sha1, &mut self.problem, "SHA-1");
+        } else {
+            self.note_problem(format!(
+                "the E01 digest section at byte {data_offset} fails its checksum"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The first `len` payload bytes of a section, or `None` when the section
+/// or the file is too short to hold them (a writer that left it short).
+fn section_payload(
+    file: &RawFile,
+    data_offset: u64,
+    section_end: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>> {
+    let end = data_offset.saturating_add(len as u64);
+    if end > section_end || end > file.len() {
+        return Ok(None);
+    }
+    read_vec_at(file, data_offset, len).map(Some)
+}
+
+/// A stored zero is no checksum (D-182); otherwise it must match.
+fn stored_checksum_ok(bytes: &[u8], at: usize) -> bool {
+    let stored = le_u32(bytes, at, "EWF checksum").unwrap_or(1);
+    stored == 0
+        || bytes
+            .get(..at)
+            .is_some_and(|covered| adler32(covered) == stored)
+}
+
+/// `N` bytes at `at`; all zeroes means the writer stored no value.
+fn fixed<const N: usize>(bytes: &[u8], at: usize) -> Result<Option<[u8; N]>> {
+    let slice = bytes.get(at..at + N).context("short EWF hash section")?;
+    let value = <[u8; N]>::try_from(slice)?;
+    Ok(value.iter().any(|&b| b != 0).then_some(value))
 }
 
 impl E01Image {
@@ -287,6 +409,7 @@ impl E01Image {
         let mut chunks = Vec::new();
         let mut chunk_size = 0usize;
         let mut len = 0u64;
+        let mut stored = StoredHashes::default();
         for (segment, item) in opened.into_iter().enumerate() {
             let OpenedSegment {
                 path,
@@ -310,6 +433,7 @@ impl E01Image {
                 }
                 len = info.media_len;
             }
+            stored.absorb(info.stored);
             paths.push(path);
             lens.push(file_len);
             chunks.extend(seg_chunks);
@@ -363,7 +487,13 @@ impl E01Image {
             on_read_error,
             unreadable,
             warnings,
+            stored,
         })
+    }
+
+    /// D-447: the MD5 and SHA-1 the acquisition stored, if any.
+    pub fn stored_hashes(&self) -> &StoredHashes {
+        &self.stored
     }
 
     /// D-140: notes about how the set was opened (a file not named like an
@@ -823,6 +953,8 @@ struct SegmentInfo {
     /// D-140: how the section chain ended: `done` closes the set, `next`
     /// says another segment follows.
     end: SegmentEnd,
+    /// D-447: the `hash` and `digest` sections of this segment.
+    stored: StoredHashes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1039,6 +1171,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
     let mut boundaries = Vec::new();
     let mut end = SegmentEnd::Unknown;
     let mut seen = Checksums::default();
+    let mut stored = StoredHashes::default();
 
     while let Some(descriptor_end) = pos.checked_add(76) {
         if descriptor_end > file_len {
@@ -1069,6 +1202,12 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
         }
         if kind == "error2" {
             check_error2(file, data_offset, section_end, &mut seen)?;
+        }
+        if kind == "hash" {
+            stored.read_hash(file, data_offset, section_end)?;
+        }
+        if kind == "digest" {
+            stored.read_digest(file, data_offset, section_end)?;
         }
 
         if kind == "table" {
@@ -1148,6 +1287,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
         media_len: geometry.media_len,
         set_id: geometry.set_id,
         end,
+        stored,
     })
 }
 

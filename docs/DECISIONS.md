@@ -7274,3 +7274,90 @@ writer store all of them, and no writer that mixes them is known; accepting a
 mix would let a forged segment skip the checks it zeroes. The rule stays, and
 LIMITATIONS.md names it. A sample from another writer would be added to the
 corpus if one appears.
+
+## D-440. Resume an interrupted `lazare image` copy (2026-12-20)
+
+An interrupted copy used to be thrown away, so a multi-hour acquisition
+started over after a Ctrl-C, a crash or a full disk. The copy is now written
+to `FILE.lazare-partial` beside the output, and a state file
+(`FILE.lazare-resume.json`) records how far it got: the media bytes done,
+their SHA-256, the unreadable ranges so far, the elapsed time and the source
+it came from. The state is saved every `--checkpoint-every` bytes (1 GiB by
+default), at least every two minutes, and at a stop, always after the image
+bytes are flushed and synced, with an atomic rename. `--resume` continues from
+the last state; the finished image, its hashes and its map are those of one
+uninterrupted copy (the map adds `resumes`). The hashes are not serialized:
+the copied part is read back on resume, which also proves it is intact. A run
+without `--resume` refuses to start over a kept copy unless `--force`
+discards it; stdin is never kept, because it cannot be read again.
+
+## D-441. Resume an E01 at a chunk boundary (2026-12-20)
+
+The E01 writer keeps a partly filled chunk and the open table in memory, so a
+checkpoint is taken only at a chunk boundary, and the copy loop shortens its
+read to reach one. The checkpoint records the writer's layout (the closed
+section groups, the open group's chunks, the file length, and the length and
+SHA-256 of the header sections, which hold the acquisition time and set
+identifier of the first run). A resume replays the partial file: the header
+must hash to the recorded value, every closed `sectors`/`table`/`table2` group
+must re-encode to the bytes on disk, and every chunk is inflated (or its
+Adler-32 checked) to rebuild the MD5, SHA-1 and SHA-256. The writer then
+continues at the recorded file length; bytes after it (a crash between a write
+and a checkpoint) are cut off. The case fields and compression belong to the
+first run and cannot be given again.
+
+## D-442. A resume state must describe this run (2026-12-20)
+
+A state is used only when its format and version are known and it names the
+same source size, source container format, output format and `--sparse`, and
+the files backing the source still have the size and modification time
+recorded for regular files. Anything else is refused with the reason and the
+advice to start again with `--force`; nothing is changed by a refusal.
+
+## D-443. One run per output (2026-12-20)
+
+Two runs writing the same partial file would corrupt it silently. A lock file
+(`FILE.lazare-lock`) is held for the whole run: `flock` on Unix (with a check
+that the locked file is still the one at that path, so a removed and recreated
+lock is not shared) and an unshared open on Windows. `rustix` is now used on
+every Unix for this, not only on Linux.
+
+## D-444. Compare the copied part with the source before continuing (2026-12-20)
+
+A source with the same size and timestamp can still have changed (a device
+has no timestamp at all). Before a copy continues, 16 windows of 1 MiB spread
+over the copied part (the last one ending at the checkpoint) are read again
+from the source and compared with the partial file; `--resume-check full`
+compares every copied byte. A range recorded as unreadable, or unreadable now,
+is skipped, and a check that compared nothing is refused.
+
+## D-445. Reserved (2026-12-20)
+
+Not used.
+
+## D-446. Write the SHA-1 `digest` section in E01 output (2026-12-20)
+
+E01 output now has a `digest` section (MD5, SHA-1, 40 bytes of padding and an
+Adler-32) before the `hash` section, as libewf writes it. `ewfinfo` and
+`ewfverify` read and match both hashes; the summary and map add the SHA-1.
+
+## D-447. Check the hashes an E01 source stores (2026-12-20)
+
+The E01 reader now reads the MD5 of the `hash` section and the MD5 and SHA-1
+of the `digest` section. `lazare image` hashes the data it reads from such a
+source with MD5 and SHA-1 as well and reports, in the summary and in the map's
+`source_stored_hashes`, whether each stored value matches. A difference is
+exit status 5 with a warning, unless ranges were unreadable (status 3; a
+zero-filled range also changes the hash). A hash section whose own Adler-32
+fails is not used and is reported; it does not stop the image from opening,
+because the media is checked chunk by chunk. Two segments storing different
+values are reported the same way. The EnCase 7 `xhash` section is not read.
+Checked against an `ewfacquire` image in `tests/fixtures`.
+
+## D-448. `lazare image --hash-only` (2026-12-20)
+
+A stored hash is worth checking without writing a copy, as `ewfverify` does.
+`--hash-only` reads the whole source, prints its SHA-256, MD5 and SHA-1, and
+checks an E01's stored hashes, with the same exit statuses; it takes no `-o`
+and writes nothing. It is an option of `lazare image`, not a subcommand, so
+it does not overlap a general `verify` command.

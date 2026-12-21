@@ -5,7 +5,9 @@
 
 use super::args::{ContainerArgs, RunDisplay, SourceArgs};
 use crate::ewf_write::{EwfCompression, EwfMetadata};
-use crate::imaging::{self, ImageMap, ImageOutcome, ImageSpec, OutputFormat};
+use crate::imaging::{
+    self, ImageMap, ImageOutcome, ImageSpec, OutputFormat, Resume, ResumeCheck, ResumeSpec,
+};
 use crate::io::{open_image_with_read_retries, ContainerLimits, OnReadError, OpenOptions};
 use crate::scan::{self, Interrupt};
 use crate::ui;
@@ -36,17 +38,28 @@ pub(super) enum ReadErrorPolicy {
 
 #[derive(Parser)]
 #[command(
-    override_usage = "lazare image <SOURCE> -o <FILE> [--output-format raw|e01] [OPTIONS]",
+    override_usage = "lazare image <SOURCE> -o <FILE> [--output-format raw|e01] [OPTIONS]\n       \
+lazare image <SOURCE> --hash-only [OPTIONS]",
     disable_help_flag = true,
     after_help = "NOTE: this is one pass with a sector retry, not a data-recovery tool. A range \
 that stays unreadable is written as zeroes and listed in the map; for a failing disk use a \
 dedicated imager (for example ddrescue) first.\n\n\
-Exit status: 0 complete, 3 complete but some ranges were unreadable, 4 interrupted (nothing \
-written), 130 after a second interrupt (a third ends the process at once and can leave a \
-*.tmp* file), 1 error.\n\n\
+RESUME: the image is written to FILE.lazare-partial and saved for a resume every \
+--checkpoint-every bytes and when the copy is interrupted. Run the same command with --resume \
+to continue; the copied part is read back and compared with the source first (see \
+--resume-check), and a source that changed is refused.\n\n\
+HASHES: an E01 source's stored MD5 and SHA-1 are checked against the data read from it. \
+--hash-only does that, and prints the SHA-256, MD5 and SHA-1 of any source, without writing \
+an image.\n\n\
+Exit status: 0 complete, 3 complete but some ranges were unreadable, 5 complete but the data \
+differs from the hash the E01 source stores, 4 interrupted (the copy so far is kept for \
+--resume), 130 after a second interrupt (a third ends the process at once; \
+--resume then continues from the last checkpoint), 1 error.\n\n\
 Examples:\n  \
 lazare image /dev/sdb -o disk.raw --map disk.map.json\n  \
 lazare image /dev/sdb -o disk.E01 --case-number 2026-17 --examiner \"J. Doe\"\n  \
+lazare image /dev/sdb -o disk.E01 --resume\n  \
+lazare image evidence.E01 --hash-only\n  \
 lazare image evidence.E01 -o evidence.raw --sparse"
 )]
 pub(super) struct ImageArgs {
@@ -74,9 +87,18 @@ pub(super) struct ImageArgs {
         display_order = 600,
         short = 'o',
         long,
-        value_name = "FILE"
+        value_name = "FILE",
+        required_unless_present = "hash_only"
     )]
-    output: PathBuf,
+    output: Option<PathBuf>,
+    /// Write no image: read the source, print its hashes and check those an E01 stores
+    #[arg(
+        help_heading = "Output",
+        display_order = 602,
+        long,
+        conflicts_with_all = ["output", "output_format", "force", "sparse", "map", "resume"]
+    )]
+    hash_only: bool,
     /// Container to write; auto picks e01 for a name ending in .E01
     #[arg(help_heading = "Output", display_order = 605, long, value_enum, value_name = "FORMAT", default_value_t = OutputFormatArg::Auto)]
     output_format: OutputFormatArg,
@@ -92,6 +114,15 @@ pub(super) struct ImageArgs {
     /// Print the map as JSON on stdout
     #[arg(help_heading = "Output", display_order = 650, long)]
     json: bool,
+    /// Continue an interrupted copy to the same output
+    #[arg(help_heading = "Resume", display_order = 660, long)]
+    resume: bool,
+    /// How much of the copied part --resume compares with the source (ignored without --resume)
+    #[arg(help_heading = "Resume", display_order = 665, long, value_enum, value_name = "HOW", default_value_t = ResumeCheck::Sample)]
+    resume_check: ResumeCheck,
+    /// Bytes copied between two resume checkpoints
+    #[arg(help_heading = "Resume", display_order = 670, long, value_name = "SIZE", value_parser = parse_checkpoint, default_value = "1G")]
+    checkpoint_every: u64,
     /// Write the SHA-256 and the unreadable ranges to this JSON file
     #[arg(
         help_heading = "Reports",
@@ -142,9 +173,20 @@ impl ImageArgs {
         &self.source
     }
 
+    /// The image path; empty with `--hash-only`, which clap requires
+    /// whenever `-o` is absent.
+    fn output(&self) -> &Path {
+        self.output.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
     /// The image and map this run writes, with the option that names each.
     pub(super) fn written_files(&self) -> Vec<(&'static str, &Path)> {
-        let mut files = vec![("--output", self.output.as_path())];
+        let mut files: Vec<(&'static str, &Path)> = self
+            .output
+            .as_deref()
+            .map(|output| ("--output", output))
+            .into_iter()
+            .collect();
         if let Some(map) = &self.map {
             files.push(("--map", map.as_path()));
         }
@@ -157,7 +199,9 @@ impl ImageArgs {
 pub(super) fn device_guard_paths(args: &ImageArgs) -> (&Path, Vec<(&'static str, &Path)>) {
     let mut outputs = Vec::new();
     if !args.allow_same_device {
-        outputs.push(("--output", args.output.as_path()));
+        if let Some(output) = &args.output {
+            outputs.push(("--output", output.as_path()));
+        }
         if let Some(map) = &args.map {
             outputs.push(("--map", map.as_path()));
         }
@@ -166,6 +210,16 @@ pub(super) fn device_guard_paths(args: &ImageArgs) -> (&Path, Vec<(&'static str,
         }
     }
     (args.source.as_path(), outputs)
+}
+
+fn parse_checkpoint(text: &str) -> Result<u64, String> {
+    parse_size(text).and_then(|bytes| {
+        if bytes < 64 * 1024 {
+            Err("must be at least 64K".to_string())
+        } else {
+            Ok(bytes)
+        }
+    })
 }
 
 fn parse_chunk_size(text: &str) -> Result<usize, String> {
@@ -186,7 +240,7 @@ fn parse_chunk_size(text: &str) -> Result<usize, String> {
 /// E01 options are refused for a raw image so they are never silently lost.
 fn output_format(args: &ImageArgs) -> Result<OutputFormat> {
     let named_e01 = args
-        .output
+        .output()
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("e01"));
@@ -203,6 +257,16 @@ fn output_format(args: &ImageArgs) -> Result<OutputFormat> {
         ("--examiner", args.examiner.is_some()),
         ("--notes", args.notes.is_some()),
     ];
+    if e01 && args.resume {
+        // D-442: the headers of the partial E01 already hold the first run's
+        // fields; the continuation keeps them.
+        if let Some((flag, _)) = fields.iter().find(|(_, set)| *set) {
+            anyhow::bail!(
+                "{flag} cannot be given with --resume: the partial E01 keeps the case fields \
+                 and compression of the first run"
+            );
+        }
+    }
     if !e01 {
         if let Some((flag, _)) = fields.iter().find(|(_, set)| *set) {
             anyhow::bail!(
@@ -219,7 +283,7 @@ fn output_format(args: &ImageArgs) -> Result<OutputFormat> {
         notes: args.notes.clone().unwrap_or_default(),
     };
     metadata.validate()?;
-    crate::ewf_write::check_output_name(&args.output)?;
+    crate::ewf_write::check_output_name(args.output())?;
     anyhow::ensure!(!args.sparse, "--sparse applies to a raw image only");
     Ok(OutputFormat::E01 {
         compression: args.compression.unwrap_or(EwfCompression::Fast),
@@ -239,6 +303,10 @@ fn interrupted_status(interrupt: &Interrupt) -> i32 {
 /// Run `lazare image`.
 pub(super) fn image(args: ImageArgs) -> Result<i32> {
     ui::banner();
+    anyhow::ensure!(
+        !(args.resume && args.source == Path::new("-")),
+        "--resume cannot continue a copy of stdin, which cannot be read again"
+    );
     let format = output_format(&args)?;
     let interrupt = scan::install_interrupt_handler()?;
     if let Some(map) = &args.map {
@@ -258,22 +326,27 @@ pub(super) fn image(args: ImageArgs) -> Result<i32> {
         .as_ref()
         .map(|identity| identity.files().iter().map(|f| f.path.clone()).collect())
         .unwrap_or_default();
-    imaging::refuse_same_file(&backing, &args.output, "source")?;
-    if let Some(map) = &args.map {
-        imaging::refuse_same_file(&backing, map, "source")?;
-        imaging::refuse_same_file(std::slice::from_ref(&args.output), map, "image")?;
+    if let Some(output) = &args.output {
+        imaging::refuse_same_file(&backing, output, "source")?;
+        if let Some(map) = &args.map {
+            imaging::refuse_same_file(&backing, map, "source")?;
+            imaging::refuse_same_file(std::slice::from_ref(output), map, "image")?;
+        }
     }
     if let Some(log) = &args.display.log_file {
         imaging::refuse_same_file(&backing, log, "source")
             .context("--log-file would overwrite the source")?;
     }
     crate::ui::release_log()?;
+    if args.hash_only {
+        return hash_only(&args, &source, &interrupt);
+    }
     ui::info(format_args!(
         "Imaging {} ({}, {}) to {}{}",
         args.source.display(),
         source.format.as_str(),
         human_size(source.len),
-        args.output.display(),
+        args.output().display(),
         match &format {
             OutputFormat::Raw => String::new(),
             OutputFormat::E01 { compression, .. } => {
@@ -293,14 +366,176 @@ pub(super) fn image(args: ImageArgs) -> Result<i32> {
         }
     }
 
+    if args.resume {
+        announce_resume(&args, source.len)?;
+    }
     let outcome = copy_with_status(&args, &source, &format, &interrupt)?;
     if outcome.interrupted {
-        ui::warn(format_args!(
-            "interrupted; no image was written (a partial copy is never published)"
-        ));
+        match outcome.kept {
+            Some(kept) => ui::warn(format_args!(
+                "interrupted after {} of {}; the copy so far is kept in '{}'. Run the same \
+                 command with --resume to continue",
+                human_size(kept),
+                human_size(source.len),
+                imaging::resume_paths(args.output()).partial.display()
+            )),
+            None => ui::warn(format_args!(
+                "interrupted; no image was written (a partial copy is never published)"
+            )),
+        }
         return Ok(interrupted_status(&interrupt));
     }
-    report(&args, source.format.as_str(), source.len, &format, &outcome)
+    let stored = imaging::StoredCheck::of(&source.stored_hashes, &outcome);
+    report(
+        &args,
+        source.format.as_str(),
+        source.len,
+        &format,
+        &outcome,
+        stored.as_ref(),
+    )
+}
+
+/// D-448: `--hash-only`: read and hash the source, write nothing.
+fn hash_only(
+    args: &ImageArgs,
+    source: &crate::io::OpenedImage,
+    interrupt: &Interrupt,
+) -> Result<i32> {
+    ui::info(format_args!(
+        "Hashing {} ({}, {}); no image is written",
+        args.source.display(),
+        source.format.as_str(),
+        human_size(source.len)
+    ));
+    let outcome = copy_with_status(args, source, &OutputFormat::Raw, interrupt)?;
+    if outcome.interrupted {
+        ui::warn(format_args!("interrupted; the hashes are incomplete"));
+        return Ok(interrupted_status(interrupt));
+    }
+    let stored = imaging::StoredCheck::of(&source.stored_hashes, &outcome);
+    let mut rows = vec![
+        ("Source".to_string(), args.source.display().to_string()),
+        (
+            "Size".to_string(),
+            format!("{} ({} bytes)", human_size(outcome.bytes), outcome.bytes),
+        ),
+        ("SHA-256".to_string(), outcome.sha256.clone()),
+    ];
+    if let Some(md5) = outcome.md5 {
+        rows.push(("MD5".to_string(), crate::util::hex(&md5)));
+    }
+    if let Some(sha1) = outcome.sha1 {
+        rows.push(("SHA-1".to_string(), crate::util::hex(&sha1)));
+    }
+    stored_rows(&mut rows, stored.as_ref());
+    rows.push(unreadable_row(&outcome));
+    ui::footer(rows);
+    if args.json {
+        let doc = serde_json::json!({
+            "format": "lazare-hash",
+            "version": 1,
+            "tool": format!("lazare {}", env!("CARGO_PKG_VERSION")),
+            "source": args.source.display().to_string(),
+            "source_format": source.format.as_str(),
+            "size": outcome.bytes,
+            "sha256": outcome.sha256,
+            "md5": outcome.md5.map(|v| crate::util::hex(&v)),
+            "sha1": outcome.sha1.map(|v| crate::util::hex(&v)),
+            "source_stored_hashes": stored,
+            "complete": outcome.unreadable.is_empty(),
+            "unreadable_bytes": outcome.unreadable_bytes(),
+            "unreadable_regions": outcome.unreadable,
+        });
+        ui::out_line(format_args!("{}", serde_json::to_string_pretty(&doc)?));
+    }
+    Ok(final_status(&outcome, stored.as_ref()))
+}
+
+/// D-447: the rows that say whether an E01 source's stored hashes match.
+fn stored_rows(rows: &mut Vec<(String, String)>, stored: Option<&imaging::StoredCheck>) {
+    let Some(stored) = stored else {
+        return;
+    };
+    let verdict = |matches: Option<bool>| match matches {
+        Some(true) => "matches the data",
+        Some(false) => "DIFFERS from the data",
+        None => "not checked",
+    };
+    if let Some(md5) = &stored.md5 {
+        rows.push((
+            "Stored MD5".to_string(),
+            format!("{md5} ({})", verdict(stored.md5_matches)),
+        ));
+    }
+    if let Some(sha1) = &stored.sha1 {
+        rows.push((
+            "Stored SHA-1".to_string(),
+            format!("{sha1} ({})", verdict(stored.sha1_matches)),
+        ));
+    }
+}
+
+fn unreadable_row(outcome: &ImageOutcome) -> (String, String) {
+    let value = if outcome.unreadable.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "{} range(s), {} read as zeroes",
+            outcome.unreadable.len(),
+            human_size(outcome.unreadable_bytes())
+        )
+    };
+    ("Unreadable".to_string(), value)
+}
+
+/// D-447: 3 when ranges were unreadable (a zero-filled range also changes
+/// the hash), 5 when the data differs from a stored hash, else 0; with the
+/// warnings that say why.
+fn final_status(outcome: &ImageOutcome, stored: Option<&imaging::StoredCheck>) -> i32 {
+    if let Some(problem) = stored.and_then(|s| s.problem.as_deref()) {
+        ui::warn(format_args!(
+            "warning[E01_STORED_HASH_UNUSABLE]: {problem}; that hash was not checked"
+        ));
+    }
+    let differs = stored.is_some_and(imaging::StoredCheck::differs);
+    if !outcome.unreadable.is_empty() {
+        if differs {
+            ui::warn(format_args!(
+                "warning[E01_STORED_HASH_DIFFERS]: the data differs from the hash the E01 \
+                 stores; the unreadable ranges, read as zeroes, are one cause"
+            ));
+        }
+        return 3;
+    }
+    if differs {
+        ui::warn(format_args!(
+            "warning[E01_STORED_HASH_DIFFERS]: the data read from the E01 differs from the hash \
+             it stores: the evidence changed after acquisition, or the acquisition was damaged"
+        ));
+        return 5;
+    }
+    0
+}
+
+/// D-440: say where the copy continues (the checks run in the copy).
+fn announce_resume(args: &ImageArgs, len: u64) -> Result<()> {
+    let paths = imaging::resume_paths(args.output());
+    if !paths.state.exists() {
+        return Ok(());
+    }
+    let state = imaging::ResumeState::load(&paths.state)?;
+    let percent = state.done.saturating_mul(100) / len.max(1);
+    ui::info(format_args!(
+        "Continuing the interrupted copy at {} ({percent}%) after checking it against the \
+         source ({})",
+        human_size(state.done),
+        match args.resume_check {
+            ResumeCheck::Sample => "16 samples",
+            ResumeCheck::Full => "every copied byte",
+        }
+    ));
+    Ok(())
 }
 
 /// Open the source; `None` means a stop request ended the open.
@@ -345,24 +580,69 @@ fn copy_with_status(
         total: source.len,
         hits_label: Some("bad sectors"),
     });
+    let hook = std::cell::Cell::new(test_stop_at());
     let progress = |done: u64, unreadable: u64| {
         status.update_status(done, unreadable.div_ceil(512));
+        if hook.get().is_some_and(|at| done >= at) {
+            hook.set(None);
+            interrupt.request();
+        }
     };
-    imaging::image_to_file_as(
+    let files = source
+        .identity
+        .as_ref()
+        .map(|identity| identity.files().to_vec())
+        .unwrap_or_default();
+    let name = args.source.display().to_string();
+    let run = |spec: &ImageSpec<'_>, format: &OutputFormat| {
+        if args.hash_only {
+            imaging::hash_source(spec)
+        } else {
+            imaging::image_to_file_as(spec, format)
+        }
+    };
+    run(
         &ImageSpec {
             source: source.source.as_ref(),
             regions: &source.unreadable_regions,
             len: source.len,
-            output: &args.output,
+            output: args.output(),
             force: args.force,
             sparse: args.sparse,
             chunk_size: args.chunk_size,
             max_regions: imaging::MAX_REGIONS,
             interrupt: Some(interrupt),
             progress: Some(&progress),
+            resume: ResumeSpec {
+                mode: if args.resume {
+                    Resume::Continue(args.resume_check)
+                } else {
+                    Resume::Fresh
+                },
+                every: args.checkpoint_every,
+                source_name: &name,
+                source_format: source.format.as_str(),
+                source_files: &files,
+                keep: args.source != Path::new("-"),
+            },
+            md5_sha1: source.stored_hashes.any(),
         },
         format,
     )
+}
+
+/// D-440: `LAZARE_TEST_IMAGE_STOP_AT=N` asks for a stop once N bytes are
+/// copied, as Ctrl-C would (tests of `--resume`; test builds only).
+#[cfg(feature = "test-hooks")]
+fn test_stop_at() -> Option<u64> {
+    std::env::var("LAZARE_TEST_IMAGE_STOP_AT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn test_stop_at() -> Option<u64> {
+    None
 }
 
 /// Write the map, print the summary, and choose the exit status.
@@ -372,15 +652,26 @@ fn report(
     len: u64,
     output_format: &OutputFormat,
     outcome: &ImageOutcome,
+    stored: Option<&imaging::StoredCheck>,
 ) -> Result<i32> {
+    // An E01 output stores MD5 and SHA-1; a raw copy of an E01 source has
+    // them computed to check the source (D-447).
     let md5 = outcome
         .e01
         .as_ref()
-        .map(|summary| crate::util::hex(&summary.md5));
+        .map(|summary| summary.md5)
+        .or(outcome.md5)
+        .map(|v| crate::util::hex(&v));
+    let sha1 = outcome
+        .e01
+        .as_ref()
+        .map(|summary| summary.sha1)
+        .or(outcome.sha1)
+        .map(|v| crate::util::hex(&v));
     let unreadable_bytes = outcome.unreadable_bytes();
     let complete = outcome.unreadable.is_empty();
     let source = args.source.display().to_string();
-    let output = args.output.display().to_string();
+    let output = args.output().display().to_string();
     let map = ImageMap {
         format: imaging::MAP_FORMAT,
         version: imaging::MAP_VERSION,
@@ -400,6 +691,9 @@ fn report(
         chunk_size: args.chunk_size,
         retries: args.retries,
         elapsed_secs: outcome.elapsed.as_secs_f64(),
+        resumes: outcome.resumes,
+        sha1: sha1.as_deref(),
+        source_stored_hashes: stored,
     };
     let written = args
         .map
@@ -410,20 +704,20 @@ fn report(
     if let Err(error) = written {
         return Err(error).context(format!(
             "the image was written ({}), but its map was not",
-            args.output.display()
+            args.output().display()
         ));
     }
     if args.json {
         ui::out_line(format_args!("{}", serde_json::to_string_pretty(&map)?));
     }
-    Ok(if complete { 0 } else { 3 })
+    Ok(final_status(outcome, stored))
 }
 
 fn summarize(args: &ImageArgs, map: &ImageMap<'_>, outcome: &ImageOutcome) {
     let secs = outcome.elapsed.as_secs_f64();
     let rate = human_size(bytes_per_second(map.size, outcome.elapsed));
     let mut rows = vec![
-        ("Image".to_string(), args.output.display().to_string()),
+        ("Image".to_string(), args.output().display().to_string()),
         (
             "Size".to_string(),
             format!("{} ({} bytes)", human_size(map.size), map.size),
@@ -442,7 +736,23 @@ fn summarize(args: &ImageArgs, map: &ImageMap<'_>, outcome: &ImageOutcome) {
                 ),
             ),
         );
-        rows.push(("MD5".to_string(), crate::util::hex(&summary.md5)));
+    }
+    if let Some(md5) = map.md5 {
+        rows.push(("MD5".to_string(), md5.to_string()));
+    }
+    if let Some(sha1) = map.sha1 {
+        rows.push(("SHA-1".to_string(), sha1.to_string()));
+    }
+    stored_rows(&mut rows, map.source_stored_hashes);
+    if outcome.resumes > 0 {
+        rows.push((
+            "Resumed".to_string(),
+            format!(
+                "{} time(s), last at {}",
+                outcome.resumes,
+                human_size(outcome.resumed_at)
+            ),
+        ));
     }
     rows.extend([("Elapsed".to_string(), format!("{secs:.1} s ({rate}/s)"))]);
     if let Some(path) = &args.map {

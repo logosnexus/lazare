@@ -12,3 +12,6 @@
 *.zip binary
 *.mp4 binary
 *.rar binary
+
+# D-447 third-party EWF fixture.
+*.E01 binary
