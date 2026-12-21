@@ -67,8 +67,10 @@ behind it where one exists.
   `--checkpoint-every` bytes, 1 GiB by default, at least every two minutes,
   and at a stop). The default check compares 16 samples of the copied part
   with the source; a change elsewhere in a source that also kept its size and
-  modification time is only found with `--resume-check full`. A device has no
-  modification time, so only the samples guard it. The case fields of an E01
+  modification time is only found with `--resume-check full`. On Unix each
+  source file must also still be the same file (device and inode), so a copy
+  put in its place is refused even with the same size and time. A device has
+  no modification time, so only the samples and its identity guard it. The case fields of an E01
   cannot be changed on a resume. Stdin cannot be resumed.
 - **E01 checksums.** A segment either stores every section checksum or none;
   one that mixes stored and empty checksums is refused.

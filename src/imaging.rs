@@ -443,6 +443,7 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
     check_destination(spec.output, spec.force)?;
     make_parent(spec.output)?;
     let paths = resume_paths(spec.output);
+    refuse_aux_over_source(spec, &paths)?;
     let _lock = resume::Lock::acquire(&paths.lock)?;
     let start = resume::start(spec, format, &paths)?;
     let resumed_at = start.offset;
@@ -485,6 +486,28 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
             None => Err(error),
         },
     }
+}
+
+/// D-527 (P-I2): the partial copy, its state and the lock are created,
+/// written, truncated or removed by a run, so none may be one of the source's
+/// files (`lazare image out.lazare-partial -o out` would delete its source).
+fn refuse_aux_over_source(spec: &ImageSpec<'_>, paths: &ResumePaths) -> Result<()> {
+    let sources: Vec<PathBuf> = spec
+        .resume
+        .source_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    for aux in [&paths.partial, &paths.state, &paths.lock] {
+        refuse_same_file(&sources, aux, "source").with_context(|| {
+            format!(
+                "the output '{}' keeps its unfinished copy in '{}'",
+                spec.output.display(),
+                aux.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// How a copy loop ended.
@@ -563,7 +586,11 @@ impl<'a> StateSaver<'a> {
         state.done = done;
         state.sha256 = hex(&hasher.clone().finalize());
         state.unreadable = snapshot(regions);
-        state.elapsed_secs = (self.earlier + self.started.elapsed()).as_secs_f64();
+        // P-I1/D-526: saturating, whatever the earlier run recorded.
+        state.elapsed_secs = self
+            .earlier
+            .saturating_add(self.started.elapsed())
+            .as_secs_f64();
         state.e01 = e01;
         state.save(&self.paths.state)?;
         self.saved.set(Some(done));
@@ -791,7 +818,7 @@ fn copy_chunks(
         sha256,
         md5,
         sha1,
-        elapsed: plan.elapsed + started.elapsed(),
+        elapsed: plan.elapsed.saturating_add(started.elapsed()),
     }))
 }
 
