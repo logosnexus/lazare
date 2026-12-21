@@ -852,18 +852,46 @@ fn publish(temp: &Path, output: &Path, force: bool) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 bail!("the output '{}' appeared during the copy", output.display())
             }
-            Err(_) => {
-                ensure!(
-                    std::fs::symlink_metadata(output).is_err(),
-                    "the output '{}' appeared during the copy",
-                    output.display()
-                );
-            }
+            // D-533 (N-I4): no hard links here (FAT, exFAT, some network
+            // file systems); an exclusive rename still never replaces a file.
+            Err(_) => return rename_no_replace(temp, output),
         }
     }
     if cfg!(windows) && output.exists() {
         std::fs::remove_file(output)
             .with_context(|| format!("cannot replace '{}'", output.display()))?;
+    }
+    std::fs::rename(temp, output)
+        .with_context(|| format!("cannot move the image to '{}'", output.display()))?;
+    sync_parent(output)
+}
+
+/// D-533: move `temp` to `output` only if `output` does not exist, in one
+/// step where the system has one (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `RENAME_EXCL` on macOS). Elsewhere, or where the file system refuses the
+/// flag, the name is checked first, which leaves a short race.
+fn rename_no_replace(temp: &Path, output: &Path) -> Result<()> {
+    let appeared = || anyhow::anyhow!("the output '{}' appeared during the copy", output.display());
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, temp, CWD, output, RenameFlags::NOREPLACE) {
+            Ok(()) => return sync_parent(output),
+            Err(rustix::io::Errno::EXIST) => return Err(appeared()),
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {}
+            Err(error) => {
+                return Err(std::io::Error::from(error))
+                    .with_context(|| format!("cannot move the image to '{}'", output.display()))
+            }
+        }
+    }
+    if std::fs::symlink_metadata(output).is_ok() {
+        return Err(appeared());
     }
     std::fs::rename(temp, output)
         .with_context(|| format!("cannot move the image to '{}'", output.display()))?;
@@ -934,6 +962,22 @@ pub fn check_map_path(path: &Path, force: bool) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn d533_the_fallback_rename_never_replaces_an_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("t.partial");
+        let output = dir.path().join("t.raw");
+        std::fs::write(&temp, b"new").unwrap();
+        std::fs::write(&output, b"someone else's").unwrap();
+        let error = rename_no_replace(&temp, &output).unwrap_err().to_string();
+        assert!(error.contains("appeared during the copy"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"someone else's");
+        std::fs::remove_file(&output).unwrap();
+        rename_no_replace(&temp, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
 
     struct Mem(Vec<u8>);
 
