@@ -409,6 +409,7 @@ fn joined_carved_data(spec: JoinedCarvedSpec<'_>) -> CarvedData {
         alternatives: None,
         join: None,
         join_alternatives: None,
+        custom: None,
     }
 }
 

@@ -631,6 +631,7 @@ fn chain_carved_data(
         alternatives: None,
         join: None,
         join_alternatives: None,
+        custom: None,
     }
 }
 

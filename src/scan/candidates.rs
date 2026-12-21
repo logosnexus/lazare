@@ -615,6 +615,8 @@ fn plausible_header(kind: FileType, buf: &[u8], rel: usize) -> bool {
         FileType::Sqlite => crate::signatures::sqlite::plausible_header(buf, rel),
         FileType::Mp4 => crate::signatures::mp4::plausible_header(buf, rel),
         FileType::Rar => crate::signatures::rar::plausible_header(buf, rel),
+        // D-410: user-defined signatures are found by their own pass.
+        FileType::Custom => false,
     }
 }
 

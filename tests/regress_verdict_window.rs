@@ -90,7 +90,8 @@ fn files_for(kind: FileType) -> &'static [(String, Vec<u8>)] {
         | FileType::Pptx
         | FileType::Mp4
         | FileType::Zip
-        | FileType::Rar => &[],
+        | FileType::Rar
+        | FileType::Custom => &[],
     }
 }
 

@@ -110,6 +110,8 @@ pub(in crate::scan) fn join_profile(kind: FileType) -> JoinProfile {
         FileType::Docx | FileType::Xlsx | FileType::Pptx | FileType::Zip | FileType::Rar => FOOTER,
         FileType::Sqlite => SQLITE,
         FileType::Mp4 => MP4,
+        // D-410: never reached; `supports_fragment_join` is false for it.
+        FileType::Custom => LEGACY,
     }
 }
 
@@ -127,7 +129,8 @@ pub(in crate::scan) fn gap_signal(kind: FileType) -> GapSignal {
         | FileType::Xlsx
         | FileType::Pptx
         | FileType::Zip
-        | FileType::Rar => GapSignal::Filler,
+        | FileType::Rar
+        | FileType::Custom => GapSignal::Filler,
     }
 }
 
@@ -146,7 +149,7 @@ pub(in crate::scan) fn footer_needles(kind: FileType) -> &'static [&'static [u8]
         FileType::Docx | FileType::Xlsx | FileType::Pptx | FileType::Zip => &[zip::EOCD_NEEDLE],
         FileType::Rar => &rar::END_NEEDLES,
         FileType::Mp4 => &[b"moov"],
-        FileType::Sqlite => &[],
+        FileType::Sqlite | FileType::Custom => &[],
     }
 }
 
@@ -161,7 +164,8 @@ pub(in crate::scan) fn footer_family(kind: FileType) -> FileType {
         | FileType::Pdf
         | FileType::Rar
         | FileType::Mp4
-        | FileType::Sqlite => kind,
+        | FileType::Sqlite
+        | FileType::Custom => kind,
     }
 }
 
@@ -229,7 +233,7 @@ pub(in crate::scan) fn footer_end(
             let start = at.checked_sub(4)?;
             start.checked_add(mp4::moov_len(&scan.bytes(start, 16)?)?)
         }
-        FileType::Sqlite => None,
+        FileType::Sqlite | FileType::Custom => None,
     }
 }
 

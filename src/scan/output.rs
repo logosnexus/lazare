@@ -50,13 +50,12 @@ fn output_paths(
     out_dir: &Path,
 ) -> OutputPaths {
     let seq = idx as u64 + 1;
-    let filename = format!(
-        "{:05}_{}_{:016x}.{}",
-        seq,
-        data.candidate.kind.ext(),
-        data.candidate.offset,
-        data.candidate.kind.ext()
+    // D-411: a custom carve is named after its definition and extension.
+    let (tag, ext) = data.custom.as_ref().map_or_else(
+        || (data.candidate.kind.ext(), data.candidate.kind.ext()),
+        |custom| (custom.name.as_str(), custom.extension.as_str()),
     );
+    let filename = format!("{seq:05}_{tag}_{:016x}.{ext}", data.candidate.offset);
     let rel_path = if multi {
         let part = volumes
             .iter()
@@ -220,6 +219,9 @@ fn source_changed_warning(data: &CarvedData, rel_path: &str, digest: &str) -> Wa
 }
 
 fn validity_reason_code(data: &CarvedData) -> String {
+    if let Some(custom) = &data.custom {
+        return custom.reason.into();
+    }
     if data.join.as_ref().is_some_and(|join| !join.unique) {
         return "ambiguous_png_crc_join".into();
     }
@@ -350,6 +352,7 @@ fn build_carved_file(
         overwritten_clusters: None,
         metadata_notes: None,
         sparse_bytes: None,
+        signature: data.custom.as_ref().map(|custom| custom.name.clone()),
     }
 }
 

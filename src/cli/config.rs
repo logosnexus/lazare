@@ -797,6 +797,9 @@ mod tests {
         match table.split('.').next().unwrap_or_default() {
             "info" => vec!["info", "disk.img"],
             "image" => vec!["image", "/dev/null", "-o", "copy.E01"],
+            "verify" => vec!["verify", "out"],
+            "man" => vec!["man"],
+            "signatures" => vec!["signatures"],
             _ => vec!["scan", "disk.img", "-o", "out"],
         }
     }

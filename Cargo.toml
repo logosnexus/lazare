@@ -148,6 +148,10 @@ required-features = ["fuzzing"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+# D-416: `lazare completions` and `lazare man` are generated from the same
+# clap definitions, so they cannot drift from `--help`.
+clap_complete = "4"
+clap_mangen = "0.3"
 ctrlc = "3"
 crc32fast = "1"
 flate2 = "1"

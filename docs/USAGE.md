@@ -17,6 +17,7 @@ the version you have installed.
   - [Scan modes](#scan-modes)
   - [Partitions and gaps](#partitions-and-gaps)
   - [File types](#file-types)
+  - [Custom signatures (`--signatures`)](#custom-signatures---signatures)
   - [Validation, filtering and repair](#validation-filtering-and-repair)
   - [Reports and outputs](#reports-and-outputs)
   - [Resource limits](#resource-limits)
@@ -25,6 +26,8 @@ the version you have installed.
   - [Renamed options](#renamed-options)
 - [`lazare image`: copy a source to raw or E01](#lazare-image-copy-a-source-to-raw-or-e01)
 - [`lazare signatures`: list signatures](#lazare-signatures-list-signatures)
+- [`lazare verify`: check carved files](#lazare-verify-check-carved-files)
+- [Shell completions and manual pages](#shell-completions-and-manual-pages)
 - [Configuration files (`--config`)](#configuration-files---config)
 - [Terminal output and scripting](#terminal-output-and-scripting)
 - [Exit codes](#exit-codes)
@@ -38,7 +41,10 @@ the version you have installed.
 | `lazare info IMAGE` | Detects partitions and filesystems and prints volume geometry, free clusters and the region map. | Nothing |
 | `lazare scan IMAGE -o DIR` | Carves files from the image and writes them with optional reports. | `DIR`, report files |
 | `lazare image SOURCE -o FILE` | Copies a disk, device or image to one raw file or one E01 segment, with a map of unreadable ranges. | `FILE`, the map |
-| `lazare signatures` | Lists the built-in signatures and their validators. | Nothing |
+| `lazare signatures [--signatures FILE]` | Lists the built-in signatures and their validators, and checks and lists a custom signature file. | Nothing |
+| `lazare verify DIR` | Hashes a scan's carved files again and compares them with `DIR/SHA256SUMS` and, with `--report`, the JSON report. | Nothing |
+| `lazare completions SHELL` | Prints a completion script for bash, zsh, fish, PowerShell or Elvish. | Nothing (stdout) |
+| `lazare man [--output DIR]` | Prints `lazare(1)`, or writes one manual page per command into `DIR`. | The pages, with `--output` |
 
 No command ever opens the source for writing. The display options
 `--color`, `--no-banner` and `--debug` are accepted by every command, before
@@ -211,6 +217,57 @@ reported truncated at the limit. A truncated file longer than
 files. `--recover metadata` reads a deleted file up to the same `--max-size`, within
 `--max-memory` and `--max-output`; a deleted file longer than that is kept as
 a partial row of its first bytes, whatever `--max-truncated-size` says.
+
+### Custom signatures (`--signatures`)
+
+`--signatures FILE` adds formats Lazare has no validator for. The file is TOML
+with one `[[signature]]` table per format;
+[`docs/examples/signatures.toml`](examples/signatures.toml) is a commented
+example:
+
+```toml
+[[signature]]
+name = "gif"                  # a-z, 0-9, '-' and '_'; not a built-in type
+extension = "gif"             # extension of the output files
+description = "GIF image"     # optional
+header = "47 49 46 38 ?? 61"  # 2 to 64 hex bytes; ?? matches any byte
+header-offset = 0             # optional: bytes from the file start to the header
+footer = "00 3B"              # optional: the carve ends after the first one
+require-footer = false        # optional: true drops a header with no footer
+max-size = "16M"              # required: the most bytes one carve takes
+```
+
+```bash
+lazare signatures --signatures formats.toml      # check the file and list it
+lazare scan disk.img -o out --signatures formats.toml
+```
+
+The built-in types are scanned as usual (`--types` still narrows them), then a
+pass of its own reads the same regions for every definition. A custom carve
+is one contiguous run of bytes: from the header, less `header-offset`, to the
+end of the first footer after it, or without a footer the first `max-size`
+bytes, lowered by `--max-size` and `--max-truncated-size` and stopped at the
+end of the region. Its `type` is `custom` and `signature` names the
+definition, in the JSON report, the CSV (last column), NDJSON and the HTML
+page; the file is named `00012_<name>_<offset>.<extension>`.
+
+Nothing inside a custom carve is parsed. One whose footer was found is
+`structural` (`validity_reason` `custom_footer_found`); one cut at a size
+limit is `partial` (`custom_footer_not_found` or, without a footer,
+`custom_no_footer`). So `--verified-only` keeps none of them: the
+search is skipped with the warning `CUSTOM_SIGNATURES_SKIPPED` and the run
+exits 3 and `--complete-only` keeps only those
+with a footer. `--min-score`, `--dedupe-hashes` and nested-file suppression do
+not apply to them, a header inside an earlier carve of the same definition is
+not carved again, and a footer that occurs inside the file (GIF's `00 3B` can)
+ends the carve early. Custom headers count towards `--max-candidates`.
+
+A mistake in the file (an unknown key, a bad hex byte, a missing `max-size`,
+a name that is a built-in type, more than 64 definitions) is a usage error
+(exit 2) that names the file, the line and the definition, before the image is
+opened. The report's `options.custom_signatures` holds the file name, its
+SHA-256 and the definitions, so a report says exactly what was searched for.
+`--signatures` needs report schema 2.
 
 ### Validation, filtering and repair
 
@@ -488,6 +545,50 @@ ZIP    .zip  50 4B 03 04                  50 4B 05 06 (EOCD)     ZIP entries/cen
 RAR    .rar  52 61 72 21 1A 07            end-of-archive block   block walk, header CRCs; decode: stored-file CRC
 ```
 
+With `--signatures FILE`, the file is checked as `scan` would check it (a
+mistake exits 2 and names the line) and its definitions are listed after the
+built-in table.
+
+## `lazare verify`: check carved files
+
+`lazare verify DIR` hashes every file listed in `DIR/SHA256SUMS` (written by
+`scan --manifest`) and compares it with the listed SHA-256. `--report FILE`
+compares with the `sha256` of each `files[]` entry of a JSON report as well
+(or instead, with `--no-manifest`); when both are read, a path listed in only
+one of them, or with two different digests, is `INCONSISTENT`. `--strict` also
+fails on any file in `DIR` that neither lists (the manifest and the report
+themselves excepted).
+
+```bash
+lazare verify recovered
+lazare verify recovered --report report.json --strict
+lazare verify recovered --json > verify.ndjson
+```
+
+Problems are printed one per line (`FAILED`, `MISSING`, `INCONSISTENT`,
+`UNLISTED`, `ERROR`) and a summary line ends the output; `-v` lists the files
+that match too, and `--json` writes one JSON object per file and a summary
+object. A listed path must stay inside `DIR`: an absolute path, `..`, a
+backslash or a symbolic link anywhere on the way is an `ERROR` and is not
+opened. The exit code is 0 when every file matches, 5 when any line is not
+`OK`, and 1 when there is nothing to compare with or a list cannot be read.
+
+## Shell completions and manual pages
+
+Both are generated from the same definitions as `--help`, so they list every
+option of this version.
+
+```bash
+lazare completions bash > ~/.local/share/bash-completion/completions/lazare
+lazare completions zsh > "${fpath[1]}/_lazare"
+lazare completions fish > ~/.config/fish/completions/lazare.fish
+lazare man | man -l -                       # read lazare(1) now
+lazare man --output ~/.local/share/man/man1 # lazare.1, lazare-scan.1, ...
+```
+
+`--output` must name an existing directory; each page is written to a
+temporary file and renamed into place, replacing a page of the same name.
+
 ## Configuration files (`--config`)
 
 Any option can also come from a TOML file given with `--config FILE`, before
@@ -581,6 +682,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files already written. | Partial, `interrupted: true` |
+| `5` | A hash mismatch: `lazare verify` found a file missing, changed, unlisted under `--strict`, or listed inconsistently; `lazare image` found that an E01 source's data differs from its stored hash. | None |
 | `130` | A second Ctrl-C: the current output batch finishes, temporary files are removed and the partial report is written. A third Ctrl-C exits at once without a report and may leave `*.tmp*` files. | Partial |
 
 A stop that arrives while a very large E01 is still opening has scanned
@@ -659,6 +761,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--align <ALIGN>` | `none` | Where a header may start |
 | `--max-size <SIZE>` | `64M` | Bytes to inspect after a header before giving up |
 | `--pdf-eof <RULE>` | `smart` | Which %%EOF ends a PDF |
+| `--signatures <FILE>` | `off` | Also carve the user-defined signatures in this TOML file |
 | `--save-session <FILE>` | `off` | Save the candidates found by discovery so a later run can skip it |
 | `--resume <FILE>` | `off` | Skip discovery and carve the candidates saved by --save-session |
 | `--validate <DEPTH>` | `structure` | Validate structure only, or also decode the payload |

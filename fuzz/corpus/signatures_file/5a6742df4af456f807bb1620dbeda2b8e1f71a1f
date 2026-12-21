@@ -1,0 +1,8 @@
+[[signature]]
+name = "x"
+extension = "bin"
+header = "AABB??CC"
+header-offset = 2
+footer = "FFD9"
+require-footer = true
+max-size = "1M"

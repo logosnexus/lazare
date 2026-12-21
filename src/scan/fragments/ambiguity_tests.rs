@@ -51,6 +51,7 @@ fn stitch(sha256: &str) -> CarvedData {
         alternatives: None,
         join: None,
         join_alternatives: None,
+        custom: None,
     }
 }
 

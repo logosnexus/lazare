@@ -94,7 +94,8 @@ fn s12_interleaved_fragments_are_recovered_exactly() {
             | FileType::Pptx
             | FileType::Mp4
             | FileType::Zip
-            | FileType::Rar => unreachable!(),
+            | FileType::Rar
+            | FileType::Custom => unreachable!(),
         };
         assert_ne!(
             file_a, file_b,

@@ -78,6 +78,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 mod budget;
 mod candidates;
 mod carve;
+mod custom;
 mod filter;
 mod fragments;
 mod interrupt;
@@ -249,6 +250,8 @@ struct CarvedData {
     /// H-30: filled only for a PNG CRC-guided stitch.
     join: Option<JoinEvidence>,
     join_alternatives: Option<Vec<JoinAlternative>>,
+    /// D-411: set only for a carve from a user-defined signature.
+    custom: Option<custom::CustomCarve>,
 }
 
 /// Result of the optional B-06 stage (H-29).
@@ -616,7 +619,8 @@ fn assemble_scan_report(assembly: ScanReportAssembly<'_>) -> ScanReport {
 }
 
 /// The stages that put split files back together after the carve: B-06
-/// fragment recovery (D-127, D-152) and index-guided reassembly (D-156).
+/// fragment recovery (D-127, D-152) and index-guided reassembly (D-156),
+/// then the custom-signature pass (D-411), whose carves are added last.
 /// Returns the kept files and whether B-06 stopped nondeterministically.
 fn rejoin_split_files(
     ctx: &FragmentRecoveryCtx<'_>,
@@ -656,6 +660,7 @@ fn rejoin_split_files(
             retain_verified(&mut kept, stats, opts.verbose);
         }
     }
+    kept.extend(custom::carve_custom(ctx, stats, warnings)?);
     Ok((kept, fragment_nondeterministic))
 }
 

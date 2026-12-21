@@ -196,6 +196,9 @@ pub struct ScanOptions {
     pub metadata_history: HistorySources,
     /// D-156: opt in to reassembly guided by a file's own index.
     pub index_reassembly: bool,
+    /// D-410: user-defined signatures from `--signatures FILE`, carved by a
+    /// pass of their own after the built-in types (D-411).
+    pub custom_signatures: Option<std::sync::Arc<crate::signatures::custom::CustomSignatures>>,
 }
 
 impl ScanOptions {
@@ -248,6 +251,7 @@ impl ScanOptions {
             metadata_history: (self.metadata && self.metadata_history.any())
                 .then(|| self.metadata_history.names()),
             index_reassembly: self.index_reassembly.then_some(true),
+            custom_signatures: self.custom_signatures.as_ref().map(|c| c.report()),
         }
     }
 }
@@ -303,6 +307,7 @@ impl Default for ScanOptions {
             metadata: false,
             metadata_history: HistorySources::NONE,
             index_reassembly: false,
+            custom_signatures: None,
         }
     }
 }

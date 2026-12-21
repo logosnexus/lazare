@@ -67,7 +67,8 @@ pub fn thumbnail(kind: FileType, bytes: &[u8], max_side: u32, max_memory: u64) -
         | FileType::Pptx
         | FileType::Mp4
         | FileType::Zip
-        | FileType::Rar => return None,
+        | FileType::Rar
+        | FileType::Custom => return None,
     };
     let small = shrink(&image, max_side)?;
     let png = encode_png(&small)?;

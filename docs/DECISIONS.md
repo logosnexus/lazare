@@ -7426,3 +7426,93 @@ A stored hash is worth checking without writing a copy, as `ewfverify` does.
 checks an E01's stored hashes, with the same exit statuses; it takes no `-o`
 and writes nothing. It is an option of `lazare image`, not a subcommand, so
 it does not overlap a general `verify` command.
+
+## D-410. User-defined signatures in a TOML file (2026-12-20)
+
+B-10 asked for custom signatures. `--signatures FILE` reads `[[signature]]`
+tables with `name`, `extension`, `description`, `header`, `header-offset`,
+`footer`, `require-footer` and `max-size`. TOML was chosen because `--config`
+already reads it (D-158) and a hex string is easy to write and to review.
+A header is 2 to 64 bytes of hex, `??` matches any byte, and it must start
+with two fixed bytes, which are the bytes searched for; a footer is 2 to 64
+fixed bytes. `max-size` is required, because a header with no footer and no
+limit would carve to the end of the extent. The file is capped at 1 MiB and
+64 definitions, `header-offset` at 4096 and `max-size` at 1 TiB; names are
+lowercase, unique and cannot be a built-in type or `custom`. Any error is a
+usage error (exit 2) that names the file, the line and the key. Custom
+carves are reported under one new type, `FileType::Custom`, with the
+definition's name beside it, rather than one type per definition, so the
+type list, the schema and `--types` stay fixed. Schema 1 has no `custom`
+type, so `--report-schema 1` with `--signatures` is refused.
+
+## D-411. Carve custom signatures in a pass of their own (2026-12-20)
+
+The built-in pipeline ranks, deduplicates and validates candidates by type,
+and none of that applies to a byte pattern with no parser. Custom
+signatures are searched in one more pass over the same extents after the
+built-in carves are joined, reading 1 MiB windows (charged to
+`--max-memory`) with an overlap of the longest header. A carve runs from the
+header (less `header-offset`) to the end of the first footer, or, with no
+footer found, to the smaller of the definition's `max-size`, `--max-size`,
+`--max-truncated-size` and the extent's end; with `require-footer` such a
+header is dropped. One definition's carves never overlap each other; they may
+overlap built-in carves and other definitions', and `--dedupe-hashes`,
+`--min-score` and nested suppression do not apply to them. A carve is never
+`verified`: it is `structural` with its footer and `partial` without one,
+with `validity_reason` `custom_footer_found`, `custom_footer_not_found` or
+`custom_no_footer`, and a fixed score of 50. Header matches count toward
+`--max-candidates` together with the built-in candidates, and the limit
+leaves the run incomplete with `CANDIDATE_LIMIT`. `--verified-only` keeps
+none, so the pass is skipped with `CUSTOM_SIGNATURES_SKIPPED`, which like
+D-263 leaves the run incomplete (exit 3): a search that was asked for did not
+run.
+
+## D-412. Report the definition used (2026-12-20)
+
+A custom carve's report entry has `signature` (the definition's name), its
+NDJSON line the same field, and CSV a new last column `signature`, empty for
+built-in types; schema 2 readers that ignore unknown fields are unaffected,
+and the column is appended so earlier columns keep their positions. The file
+name is `{seq}_{name}_{offset}.{extension}`. `options.custom_signatures`
+records the file's path, its SHA-256 and every definition as parsed, so a
+report shows exactly what was searched for. The JSON Schema lists all three.
+
+## D-413. `lazare signatures --signatures FILE` (2026-12-20)
+
+A definition file can be checked without a scan: `lazare signatures
+--signatures FILE` prints the built-in table and then the file's definitions
+with their header, footer and limit, or the same usage error a scan would
+give.
+
+## D-414. `lazare verify` (2026-12-20)
+
+B-08 listed no way to check carved files later. `lazare verify DIR` reads
+`DIR/SHA256SUMS` (written by `--manifest`) and, with `--report FILE`, the
+report's `files[]` paths and hashes, and re-hashes every file listed. A file
+is `OK`, `FAILED` (another hash), `MISSING`, `ERROR` (unreadable, not a
+regular file, or a path that is absolute, has `..`, or goes through a
+symlink) or, when both lists are given and disagree or only one names it,
+`INCONSISTENT`. `--strict` also walks `DIR` and calls every other regular
+file `UNLISTED`, the manifest and report themselves excepted. Paths are
+never followed out of `DIR`, so a crafted manifest cannot read other files.
+Only problems are printed unless `-v`; `--json` prints one NDJSON line per
+file and a summary line. With neither a manifest nor a report it is an error
+(exit 1).
+
+## D-415. Exit status 5 for a failed verify (2026-12-20)
+
+`lazare verify` exits 0 when every file matches and 5 when any does not, so a
+script can tell a mismatch from a usage error (2) or a runtime error (1).
+`lazare image` uses the same status when an E01 source's stored hash differs
+from its data (D-447), so 5 means a hash mismatch for both commands; the
+other statuses are unchanged.
+
+## D-416. Shell completions and manual pages from the clap definition (2026-12-20)
+
+`lazare completions SHELL` (bash, zsh, fish, PowerShell, elvish) and
+`lazare man` are generated from the same clap command as `--help`, so they
+cannot drift from the options. This adds `clap_complete` and `clap_mangen`
+(and `roff`), all MIT OR Apache-2.0 from the clap project with MSRV 1.85,
+rather than hand-written scripts. `lazare man` prints lazare(1); with
+`--output DIR` it writes `lazare.1` and one `lazare-COMMAND.1` per command,
+each atomically and owner-only like other outputs.

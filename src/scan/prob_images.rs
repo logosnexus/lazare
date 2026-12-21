@@ -872,6 +872,14 @@ fn join_check(pieces: usize, validity: Validity) -> ValidationCheck {
 }
 
 /// Read, analyse and deep-validate the assembled bytes, and label them.
+/// The note a reassembled image carries about how it was joined.
+fn reassembly_note(pieces: usize, found: &Found) -> String {
+    format!(
+        "image reassembly joined {pieces} fragments by boundary continuity ({} decisions, {} ambiguous, {} backtracks, costliest jump {:.2})",
+        found.decisions, found.ambiguous, found.backtracks, found.worst_cost
+    )
+}
+
 fn build(ctx: &ReassemblyCtx<'_>, cand: &Candidate, found: &Found) -> Result<Attempt> {
     let opts = ctx.opts;
     let pieces = &found.pieces;
@@ -939,14 +947,7 @@ fn build(ctx: &ReassemblyCtx<'_>, cand: &Candidate, found: &Found) -> Result<Att
             Validation::Structure,
         ),
     };
-    analysis.notes.push(format!(
-        "image reassembly joined {} fragments by boundary continuity ({} decisions, {} ambiguous, {} backtracks, costliest jump {:.2})",
-        pieces.len(),
-        found.decisions,
-        found.ambiguous,
-        found.backtracks,
-        found.worst_cost
-    ));
+    analysis.notes.push(reassembly_note(pieces.len(), found));
     let confidence = analysis.score;
     let super::ValidationDetail {
         notes: validation_notes,
@@ -995,6 +996,7 @@ fn build(ctx: &ReassemblyCtx<'_>, cand: &Candidate, found: &Found) -> Result<Att
             unique: found.ambiguous == 0 && validity == Validity::Verified,
         }),
         join_alternatives: None,
+        custom: None,
     };
     Ok(Attempt::Joined(Box::new(data)))
 }
