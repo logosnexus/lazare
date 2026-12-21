@@ -124,9 +124,6 @@ pub(super) fn log_line(level: Level, unix: u64, text: &str, out: &mut String) {
 /// Columns taken by a finding line before its file name.
 const FINDING_FIXED: usize = 4 + 4 + 2 + 24 + 2 + 9 + 2 + 10 + 2;
 
-/// The same without the decimal offset, for terminals too narrow for it.
-const FINDING_FIXED_COMPACT: usize = 4 + 4 + 2 + 10 + 2 + 9 + 2 + 10 + 2;
-
 /// The shortest name worth showing next to the decimal offset; on a narrower
 /// terminal the decimal offset (which the hex offset repeats) is dropped.
 const FINDING_MIN_NAME: usize = 18;
@@ -157,25 +154,40 @@ pub(super) fn finding_line(f: &Finding, max_width: Option<usize>, out: &mut Stri
     let size = human_size(f.size);
     let validity = sanitize(&f.validity);
     let path = sanitize(&f.path);
-    let compact = finding_compact(max_width);
+    // D-536 (N-U6): the columns the fields really take, since a type name
+    // longer than 4 (`SQLite`) or a large offset widens its column past the
+    // nominal budget; a line whose full form would not fit drops the decimal
+    // offset like a narrow terminal does.
+    let cols = |text: &str, min: usize| text.chars().count().max(min);
+    let full = format!("0x{:08x} ({})", f.offset, f.offset);
+    let fixed_with = |offset: &str, offset_width: usize| {
+        4 + cols(&kind, 4)
+            + 2
+            + cols(offset, offset_width)
+            + 2
+            + cols(&size, 9)
+            + 2
+            + cols(&validity, 10)
+            + 2
+    };
+    let compact = finding_compact(max_width)
+        || max_width.is_some_and(|w| {
+            w.saturating_sub(1) < fixed_with(&full, finding_offset_width(false)) + FINDING_MIN_NAME
+        });
     let offset = if compact {
         format!("0x{:08x}", f.offset)
     } else {
-        format!("0x{:08x} ({})", f.offset, f.offset)
+        full
     };
+    let offset_width = finding_offset_width(compact);
     let name = match max_width {
         Some(width) => {
-            let fixed = if compact {
-                FINDING_FIXED_COMPACT
-            } else {
-                FINDING_FIXED
-            };
+            let fixed = fixed_with(&offset, offset_width);
             let room = width.saturating_sub(1).saturating_sub(fixed).max(12);
             truncate_middle(&path, room)
         }
         None => path.into_owned(),
     };
-    let offset_width = finding_offset_width(compact);
     styled(out, tag_style(Level::Success), "[+]");
     out.push(' ');
     styled(out, bold(), &format!("{kind:<4}"));
@@ -481,6 +493,21 @@ mod tests {
             assert!(line.chars().count() < width, "{width}: {line}");
             assert!(line.contains("..."), "{line}");
             assert!(line.starts_with("[+] JPEG"), "{line}");
+        }
+    }
+
+    #[test]
+    fn d536_a_long_type_or_offset_still_fits_the_width() {
+        let mut wide = finding();
+        wide.kind = "SQLite".into();
+        wide.offset = u64::MAX;
+        wide.path = format!("part1/{}.sqlite", "x".repeat(80));
+        for width in [80usize, 100, 120] {
+            let mut out = String::new();
+            finding_line(&wide, Some(width), &mut out);
+            let text = plain(&out);
+            let line = text.trim_end_matches('\n');
+            assert!(line.chars().count() < width, "{width}: {line}");
         }
     }
 
