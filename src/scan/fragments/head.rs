@@ -51,10 +51,14 @@ fn head_quality_ok(analysis: &Analysis, bytes_len: usize, opts: &ScanOptions) ->
 /// again (D-204: this is a fresh read, not bytes already in memory); a
 /// matching gap marks this head as requiring a join attempt instead of being
 /// discarded as an ordinary truncated carve.
+///
+/// D-314: `head` is the one buffer the classification charged, of `cap`
+/// bytes ([`png_oracle_cap`]); each probe reuses it.
 pub(super) fn png_head_needs_crc_join(
     source: &dyn ImageSource,
     cand: &Candidate,
     opts: &ScanOptions,
+    (head, cap): (&mut Vec<u8>, u64),
 ) -> bool {
     if !opts.fragment_recovery
         || cand.kind != FileType::Png
@@ -68,16 +72,20 @@ pub(super) fn png_head_needs_crc_join(
     if available < 16 {
         return false;
     }
-    let span = available.min(opts.max_size).clamp(16, PNG_ORACLE_HEAD_CAP);
+    let span = available.min(opts.max_size).clamp(16, cap.max(16));
     let Ok(len) = usize::try_from(span) else {
         return false;
     };
-    let mut head = vec![0u8; len];
-    if read_exact_at(source, &mut head, cand.offset).is_err() {
+    if len > head.capacity() {
+        return false;
+    }
+    head.clear();
+    head.resize(len, 0u8);
+    if read_exact_at(source, head, cand.offset).is_err() {
         return false;
     }
     matches!(
-        png_first_crc_gap(&head, len),
+        png_first_crc_gap(head, len),
         Some(PngCrcGap::Broken { .. }) | Some(PngCrcGap::Boundary { .. })
     )
 }
@@ -395,7 +403,7 @@ fn joined_carved_data(spec: JoinedCarvedSpec<'_>) -> CarvedData {
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        repair_replacement: None,
+        crop_repair: false,
         recovered_rows: None,
         total_rows: None,
         validation,

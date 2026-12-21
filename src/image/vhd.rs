@@ -290,6 +290,14 @@ impl ImageSource for VhdImage {
         self.len
     }
 
+    /// D-307: the decoded block allocation table.
+    fn retained_bytes(&self, _readers: usize) -> u64 {
+        match &self.layout {
+            Layout::Fixed => 0,
+            Layout::Dynamic { bat, .. } => (bat.capacity() * 4) as u64,
+        }
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);

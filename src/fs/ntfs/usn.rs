@@ -116,14 +116,21 @@ fn parse_record(rec: &[u8]) -> Option<UsnRecord> {
     })
 }
 
-/// Index the records of a `$J` byte range. `max_versions` bounds the index.
+/// D-311: bytes one indexed version holds besides its name: the key, the
+/// entry and a share of the tree node that stores them.
+pub(super) const VERSION_BYTES: usize =
+    std::mem::size_of::<(u64, u16)>() + std::mem::size_of::<UsnFile>() + 32;
+
+/// Index the records of a `$J` byte range. `max_bytes` bounds the index: each
+/// version costs [`VERSION_BYTES`] plus the bytes of the name it keeps (D-311).
 ///
 /// Zero padding is skipped 8 bytes at a time and a record that does not
 /// parse moves the walk to the next journal block, so one damaged record
 /// cannot hide the rest of the stream.
-pub(super) fn index_journal(data: &[u8], max_versions: usize) -> (UsnIndex, UsnStats) {
+pub(super) fn index_journal(data: &[u8], max_bytes: usize) -> (UsnIndex, UsnStats) {
     let mut index = UsnIndex::new();
     let mut stats = UsnStats::default();
+    let mut held = 0usize;
     let mut pos = 0usize;
     while pos.saturating_add(8) <= data.len() {
         let len = le32(data, pos).unwrap_or(0) as usize;
@@ -142,16 +149,26 @@ pub(super) fn index_journal(data: &[u8], max_versions: usize) -> (UsnIndex, UsnS
         stats.records += 1;
         pos += len;
         let key = (rec.record, rec.seq);
-        if !index.contains_key(&key) && index.len() >= max_versions {
-            stats.limited = true;
-            continue;
+        if !index.contains_key(&key) {
+            if held.saturating_add(VERSION_BYTES) > max_bytes {
+                stats.limited = true;
+                continue;
+            }
+            held += VERSION_BYTES;
         }
         let entry = index.entry(key).or_default();
         if rec.time >= entry.last_event {
             entry.last_event = rec.time;
             if !rec.name.is_empty() {
-                entry.name = Some(rec.name);
-                entry.parent = Some(rec.parent);
+                let old = entry.name.as_ref().map_or(0, String::capacity);
+                let kept = held.saturating_sub(old).saturating_add(rec.name.capacity());
+                if kept <= max_bytes {
+                    held = kept;
+                    entry.name = Some(rec.name);
+                    entry.parent = Some(rec.parent);
+                } else {
+                    stats.limited = true;
+                }
             }
         }
         if rec.reason & REASON_DELETE != 0 && entry.deleted_at.is_none() {
@@ -196,7 +213,7 @@ mod tests {
         journal.extend([0x40, 0, 0, 0, 9, 0, 0, 0]);
         journal.resize(2 * JOURNAL_BLOCK, 0);
         journal.extend(v2(40, 4, REASON_CREATE, 30, "new.txt"));
-        let (index, stats) = index_journal(&journal, 16);
+        let (index, stats) = index_journal(&journal, 1 << 20);
         assert_eq!(stats.records, 3);
         assert_eq!(stats.deletes, 1);
         let old = &index[&(40, 3)];
@@ -211,8 +228,27 @@ mod tests {
         for record in 0..10 {
             journal.extend(v2(100 + record, 1, REASON_CREATE, 1, "f"));
         }
-        let (index, stats) = index_journal(&journal, 4);
+        let (index, stats) = index_journal(&journal, 4 * (VERSION_BYTES + 8));
         assert_eq!(index.len(), 4);
         assert!(stats.limited);
+    }
+
+    /// D-311: long names count against the bound, so a journal of long
+    /// names keeps fewer versions than one of short names.
+    #[test]
+    fn names_count_against_the_index_bound() {
+        let long = "n".repeat(200);
+        let mut journal = Vec::new();
+        for record in 0..10 {
+            journal.extend(v2(100 + record, 1, REASON_CREATE, 1, &long));
+        }
+        let (index, stats) = index_journal(&journal, 4 * (VERSION_BYTES + 8));
+        assert!(stats.limited);
+        assert!(index.len() < 4, "{}", index.len());
+        let held: usize = index
+            .values()
+            .map(|file| VERSION_BYTES + file.name.as_ref().map_or(0, String::capacity))
+            .sum();
+        assert!(held <= 4 * (VERSION_BYTES + 8));
     }
 }

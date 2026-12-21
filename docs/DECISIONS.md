@@ -7275,6 +7275,112 @@ mix would let a forged segment skip the checks it zeroes. The rule stays, and
 LIMITATIONS.md names it. A sample from another writer would be added to the
 corpus if one appears.
 
+## D-306. Probabilistic image reassembly counts its rollback state (2026-12-20)
+
+Review (2026-12-20, third pass), R2: the JPEG and PNG reassembly decoders
+kept rollback snapshots, pending segments and row buffers that the
+`held = need * 3` estimate did not cover. Each decoder now reports the bytes
+it holds (snapshots, pending data, the current and previous PNG rows), the
+search charges a reservation for them as it goes, and a branch that would
+exceed it stops like any other over-budget branch. The number of snapshots
+per run is capped.
+
+## D-307. Charge the source's index and buffers before the working pool (2026-12-20)
+
+Review (2026-12-20), R2: the E01 chunk table, VHD block table, VMDK grain
+directories and table cache, the per-reader inflate buffers and the volume
+maps lived outside `--max-memory`, so the option was not a cap on total
+memory. `ImageSource::retained_bytes` reports what a container keeps for a
+given number of concurrent readers, and the scan subtracts it, the container
+cache, the volume maps and the scan plan from `--max-memory` before it sizes
+the working pool. A scan whose pool would fall below 4 MiB stops at once
+with a message that names each part and the value to use. The E01 inflate
+input buffer is 256 KiB (four windows) instead of 1 MiB. The metadata pass
+subtracts the same held bytes from its own limits.
+
+## D-308. Bound filesystem detection reads by --max-memory (2026-12-20)
+
+Review (2026-12-20), R2: a FAT table, an NTFS bitmap or a long `$MFT` run
+was read whole during detection whatever `--max-memory` said, and the retained
+FAT and free-run caps were constants. Detection now takes `--max-memory`:
+one metadata read may use a quarter of it, the free-run maps and FAT tables
+kept for the scan together a quarter more, and a volume that needs more is
+reported as unparsed with a message that names `--max-memory`. The metadata
+pass caps each read at the memory it has left.
+
+## D-309. The candidate list and carve results are charged (2026-12-20)
+
+Review (2026-12-20), R2: the candidate list, the discovery scratch buffers
+and the carve result records were uncharged. Discovery reserves its hit lists
+and chunk reads for the duration of the stage, and sizes its task batch (up
+to 64 tasks) to fit three quarters of the pool, so at the 16 MiB minimum it
+searches one chunk at a time. Batching never changes which candidates are
+found (H-12b), so sessions stay compatible. The candidate list is capped at a
+quarter of the pool and charged while carving runs; a longer list is cut with
+`CANDIDATE_LIMIT`. Carve results are charged batch by batch, up to half of the
+pool; when the next batch would not fit, the remaining candidates are not
+carved and `CANDIDATE_LIMIT` says how many. These long-lived charges also
+lower the largest request the pool accepts, so a request that only fitted
+before them fails at once as too large instead of waiting for memory that is
+never given back.
+
+## D-310. Rebuild a crop repair when it is written (2026-12-20)
+
+Review (2026-12-20), R2: a JPEG or PNG crop repair kept its whole replacement
+in the carve record until the write stage, outside the pool. The record now
+keeps only that the file is a crop repair; the write stage reserves the
+memory, reads the prefix again and rebuilds the repair, which is
+deterministic. The recorded SHA-256 proves the rebuild matches; a mismatch is
+reported as `SOURCE_CHANGED` like any other changed source.
+
+## D-311. NTFS history readers stay inside their memory (2026-12-20)
+
+Review (2026-12-20), R2: the `$LogFile`, `$UsnJrnl` and VSS readers were
+admitted at their read size but kept two to three times that while parsing.
+Each reader splits its work memory between what it reads and what it keeps
+(records, operations, images, names), so its peak stays inside the memory
+the metadata pass has. The USN index counts each kept name.
+
+## D-312. Index-guided reassembly reserves its working window (2026-12-20)
+
+Review (2026-12-20), R2 and R5: the reassembly stage copied each volume's
+free space, read MP4 indexes up to 64 MiB with their sample lists, kept a
+SQLite page cache of up to 64 MiB and a ZIP splice chunk of at least one
+cluster, all outside the pool. The copy of a volume's free space is charged
+for the stage; each head reserves its planning and walking window first
+(one sweep read plus the format's index, cache or splice buffer, each sized
+from the pool) and then its file buffer, and a head that does not fit is
+counted as over `--max-memory`. The ZIP splice no longer copies the extent
+list.
+
+## D-313. Imaging checks its buffers against --max-memory (2026-12-20)
+
+Review (2026-12-20), R2: `lazare image` allocated its `--chunk-size` buffer
+(up to 256 MiB) on top of the source's index. Before anything is written it
+checks that the source's retained bytes, its cache and one chunk fit
+`--max-memory`, and stops with a message otherwise.
+
+## D-314. Fragment recovery charges its PNG heads (2026-12-20)
+
+Review (2026-12-20), R2 and the fourth-pass addendum: the PNG chunk-CRC
+oracle read an 8 MiB head per candidate outside the pool. The classification now reads every PNG head into one buffer charged for the
+stage, and the join search charges the head it keeps. Both read at most a
+quarter of the largest request the pool accepts, and 8 MiB at most. When the
+pool cannot hold the buffer, `FRAGMENT_RECOVERY_SKIPPED` says the PNG heads
+were not checked. A head buffer the allocator refuses after the pool granted
+it ends the scan, as D-346 decided. The stage is sequential, so the outcome stays deterministic.
+
+## D-315. A resumed session is read inside --max-memory (2026-12-20)
+
+Review (2026-12-20), R2: a 103 MiB session took about 608 MiB while it was
+parsed. D-279 already keeps only the requested candidates up to the limit.
+A load now reserves half of the pool: the session file may be at most a
+quarter of it, and the candidates kept while parsing take at most another
+quarter (each counted with its strings). Later candidates are dropped and
+`CANDIDATE_LIMIT` says how many were kept. The discovery's lists of extents,
+volumes and types are kept no longer than this run's plus one, so a longer
+list still fails the compatibility check without being held.
+
 ## D-340. Every budget wait honours the run's stop (2026-12-20)
 
 Review (2026-12-20), R3: `MemoryBudget::reserve` waited with no stop, so a

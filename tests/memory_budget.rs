@@ -243,7 +243,9 @@ fn repair_with_tight_budget_does_not_deadlock() {
     opts.min_size = 1;
     opts.max_size = 16 * 1024 * 1024;
     opts.max_truncated_size = 16 * 1024 * 1024;
-    opts.max_memory = 16 * 1024 * 1024;
+    // D-307/D-309: the scan plan and the candidate list are charged before
+    // the working pool, so the 16 MiB carve window needs a little headroom.
+    opts.max_memory = 16 * 1024 * 1024 + 64 * 1024;
     opts.threads = 2;
     opts.repair = true;
     opts.min_score = 0;
@@ -269,4 +271,112 @@ fn repair_with_tight_budget_does_not_deadlock() {
         Err(error) => panic!("scan did not finish (deadlock): {error}"),
     }
     handle.join().unwrap();
+}
+
+/// A source that reports a large container index, as a big E01 chunk table
+/// does.
+struct HeavyIndex(MemSource);
+
+impl ImageSource for HeavyIndex {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn retained_bytes(&self, readers: usize) -> u64 {
+        14 * 1024 * 1024 + readers as u64 * 1024
+    }
+}
+
+/// D-307: what the source keeps for the whole scan comes out of
+/// `--max-memory`; a limit it leaves too little of is refused up front, with
+/// the figures named, instead of the scan taking more than it was given.
+#[test]
+fn d307_source_index_is_charged_before_the_pool() {
+    let src = HeavyIndex(MemSource::new(vec![0u8; 64 * 1024]));
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ScanContext::default();
+    let regions = Arc::new(Mutex::new(Vec::new()));
+    let input = ScanInput {
+        source: &src,
+        image: "heavy.img",
+        image_identity: None,
+        image_len: src.len(),
+        volumes: &[],
+        extra_extents: &[],
+        out_dir: dir.path(),
+        unreadable_regions: &regions,
+        skip_unreadable: false,
+        interrupt: None,
+    };
+    let mut opts = scan_options(vec![FileType::Jpeg], ScanMode::Raw);
+    opts.max_memory = 16 * 1024 * 1024;
+    let err = run_scan(&input, &opts, &ctx).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("--max-memory"), "{text}");
+    assert!(text.contains("image index"), "{text}");
+
+    opts.max_memory = 64 * 1024 * 1024;
+    run_scan(&input, &opts, &ctx).expect("a larger limit leaves room for the pool");
+}
+
+#[test]
+fn d309_carve_results_are_charged_and_bounded() {
+    // D-309: every carve result is kept until the write stage. Twenty thousand
+    // tiny PNGs make more result records than half of a 16 MiB pool holds, so
+    // carving stops with a CANDIDATE_LIMIT warning instead of growing the
+    // result list past --max-memory.
+    let png = common::png_1x1();
+    assert!(png.len() < 128);
+    let count = 20_000usize;
+    let mut image = Vec::with_capacity(png.len() * count);
+    for _ in 0..count {
+        image.extend_from_slice(&png);
+    }
+    let mut opts = scan_options(vec![FileType::Png], ScanMode::Raw);
+    opts.min_size = 1;
+    opts.max_memory = 16 * 1024 * 1024;
+    opts.threads = 2;
+    let report = run_raw(image, &opts).expect("scan");
+    let limit = report
+        .warnings
+        .iter()
+        .find(|w| w.code == "CANDIDATE_LIMIT")
+        .expect("the result records must hit the limit");
+    assert!(
+        limit.message.contains("carved candidate"),
+        "{}",
+        limit.message
+    );
+    let examined = report.stats.carved
+        + report.stats.duplicate_hashes
+        + report.stats.suppressed_nested
+        + report.stats.rejected;
+    assert!(examined < count, "{examined} of {count} carved");
+}
+
+#[test]
+fn d313_image_refuses_a_chunk_larger_than_max_memory() {
+    // D-313: `lazare image` holds one --chunk-size buffer on top of the
+    // source's index; a buffer larger than --max-memory is refused before
+    // the output is created.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.raw");
+    fs::write(&source, vec![7u8; 1 << 20]).unwrap();
+    let output = dir.path().join("copy.raw");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .arg("image")
+        .arg(&source)
+        .arg("-o")
+        .arg(&output)
+        .args(["--chunk-size", "64M", "--max-memory", "32M", "--no-color"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(stderr.contains("--max-memory"), "{stderr}");
+    assert!(!output.exists());
 }

@@ -271,3 +271,16 @@ fn d222_grain_read_stops_at_the_sparse_length() {
         "grain bytes past the sparse length were returned ({n} bytes)"
     );
 }
+
+/// D-307: the grain directory and the table cache are reported so the scan
+/// can charge them to `--max-memory`.
+#[test]
+fn d307_grain_directory_and_table_cache_are_reported() {
+    let dir = tmp_dir("d307");
+    let path = sparse_image(&dir, "small.vmdk", 4, 512, 128);
+    let image = open_image(&path, InputFormat::Vmdk).expect("open VMDK");
+    let held = image.source.retained_bytes(1);
+    // Four directory entries and a cache of up to 16 tables of 2 KiB.
+    assert!(held >= 4 * 4 + 16 * 2048, "{held}");
+    assert!(image.source.retained_bytes(3) > held);
+}

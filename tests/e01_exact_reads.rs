@@ -283,3 +283,20 @@ fn stored_chunks_read_payload_and_checksum_once() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// D-307: the chunk table and each reader's inflate buffers are reported so
+/// the scan can charge them to `--max-memory`, and the per-reader share is
+/// small enough that many threads fit a small limit.
+#[test]
+fn d307_reader_buffers_and_chunk_table_are_reported() {
+    let dir = tmp_dir("d307");
+    let path = build_e01(&dir, "image.E01", &full_chunks(8, CHUNK), true);
+    let image = E01Image::open(&path).unwrap();
+    let one = image.retained_bytes(1);
+    let nine = image.retained_bytes(9);
+    assert!(one > 0);
+    let per_reader = (nine - one) / 8;
+    assert!(per_reader >= CHUNK as u64, "{per_reader}");
+    assert!(per_reader <= 512 * 1024, "{per_reader}");
+    let _ = fs::remove_dir_all(&dir);
+}

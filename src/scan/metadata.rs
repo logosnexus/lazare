@@ -116,16 +116,15 @@ const NAMED_WARNING_LIMIT: usize = 32;
 /// Limits of one pass and the option that bounds a single entry (D-151).
 ///
 /// One entry is read up to the smallest of `--max-size`, the memory left after
-/// the container cache, and `--max-output`: the same per-file bound the normal
+/// what the source and volumes hold (`held_bytes`, D-307), and `--max-output`: the same per-file bound the normal
 /// carve uses, instead of constants that silently won over `--max-size`. The
 /// pass runs after the scan and holds one entry at a time.
 ///
-/// D-226 (item 43): that bound is not the pass's whole working set. The NTFS
-/// history readers (`--recover ntfs-history`) each read up to
-/// `max_work_bytes` of `$LogFile` or `$UsnJrnl` and keep copies while they
-/// parse, so their peak can reach two to three times that figure. None of
-/// it is drawn from the scan's memory pool.
-pub(super) fn metadata_limits(opts: &ScanOptions, cache_bytes: u64) -> (MetadataLimits, CapSource) {
+/// D-311: the NTFS history readers (`--metadata-history`) split
+/// `max_work_bytes` between the journal bytes they read and what they keep
+/// while they parse, so their peak stays inside that figure, which is itself
+/// inside the memory left.
+pub(super) fn metadata_limits(opts: &ScanOptions, held_bytes: u64) -> (MetadataLimits, CapSource) {
     let mut limits = DEFAULT_METADATA_LIMITS;
     // `0` is the existing CLI spelling of "unlimited" for memory/output;
     // candidate limits use the scan-wide effective default.
@@ -133,7 +132,7 @@ pub(super) fn metadata_limits(opts: &ScanOptions, cache_bytes: u64) -> (Metadata
         u64::MAX
     } else {
         opts.max_memory
-            .saturating_sub(cache_bytes.min(opts.max_memory))
+            .saturating_sub(held_bytes.min(opts.max_memory))
     };
     let output = effective_max_output(opts);
     let mut cap = (opts.max_size, CapSource::Size);
@@ -1185,7 +1184,10 @@ pub fn run_metadata_pass(
         mut reads,
         interrupt,
     } = spec;
-    let (limits, cap) = metadata_limits(opts, source.cache_bytes());
+    // D-307: the container index, its cache and the volume maps stay held
+    // while the pass runs; the pass reads one source at a time.
+    let held = super::budget::FixedCharge::measure(source, volumes, (&[], &[]), 1).total();
+    let (limits, cap) = metadata_limits(opts, held);
     let deadline = if limits.time_budget.is_zero() {
         None
     } else {
@@ -1194,6 +1196,15 @@ pub fn run_metadata_pass(
     reads.stop = MetadataStop {
         deadline,
         interrupt,
+    };
+    // D-308: no single FAT, bitmap or table read may take more than the
+    // memory the pass has.
+    reads.max_read_bytes = if opts.max_memory == 0 {
+        0
+    } else {
+        opts.max_memory
+            .saturating_sub(held.min(opts.max_memory))
+            .max(1)
     };
     let mut stats = MetadataPassStats::default();
     let mut warnings = Vec::new();

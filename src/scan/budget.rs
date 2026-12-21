@@ -127,6 +127,11 @@ pub(super) struct MemoryBudget {
     /// and must not wake anyone.
     pub(super) waiters: AtomicUsize,
     changed: Condvar,
+    /// D-309: bytes held for the rest of the scan by [`HeldCharge`]. They are
+    /// part of `used` and also come off [`Self::limit`], so a request that
+    /// only fit before they were pinned fails as too large instead of waiting
+    /// for memory that is never given back. Changed under the `used` lock.
+    pinned: AtomicU64,
 }
 
 /// How often a blocked budget waiter re-checks `Stop` (H-53). 50 ms keeps a
@@ -195,11 +200,62 @@ impl MemoryBudget {
             used: Mutex::new(0),
             waiters: AtomicUsize::new(0),
             changed: Condvar::new(),
+            pinned: AtomicU64::new(0),
         }
     }
 
+    /// The most one request can hold: `--max-memory`'s pool less what
+    /// [`HeldCharge`]s pin.
     pub(super) fn limit(&self) -> u64 {
         self.limit
+            .saturating_sub(self.pinned.load(Ordering::SeqCst))
+    }
+
+    fn too_large(&self, bytes: u64, what: &str) -> Option<BudgetWaitError> {
+        let limit = self.limit();
+        (bytes > limit).then(|| {
+            BudgetWaitError::TooLarge(format!(
+                "{what} requires {} which exceeds --max-memory {}",
+                human_size(bytes),
+                human_size(limit)
+            ))
+        })
+    }
+
+    /// D-309: charge `bytes` for the rest of the scan if they fit now.
+    fn try_pin(&self, bytes: u64, what: &str) -> Result<bool> {
+        let mut used = self
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next) = used.checked_add(bytes) else {
+            bail!("{what} would overflow the --max-memory accounting");
+        };
+        if next > self.limit {
+            return Ok(false);
+        }
+        *used = next;
+        self.pinned.fetch_add(bytes, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    fn unpin(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut used = self
+                .used
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *used = used.saturating_sub(bytes);
+            let pinned = self.pinned.load(Ordering::SeqCst);
+            self.pinned
+                .store(pinned.saturating_sub(bytes), Ordering::SeqCst);
+        }
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            self.changed.notify_all();
+        }
     }
 
     /// D-340: test-only. Every blocking wait of a scan goes through
@@ -228,12 +284,8 @@ impl MemoryBudget {
         what: &str,
         stop: Option<&Stop>,
     ) -> std::result::Result<(), BudgetWaitError> {
-        if bytes > self.limit {
-            return Err(BudgetWaitError::TooLarge(format!(
-                "{what} requires {} which exceeds --max-memory {}",
-                human_size(bytes),
-                human_size(self.limit)
-            )));
+        if let Some(error) = self.too_large(bytes, what) {
+            return Err(error);
         }
         if bytes == 0 {
             return Ok(());
@@ -286,12 +338,8 @@ impl MemoryBudget {
         what: &str,
         stop: &Stop,
     ) -> std::result::Result<(), BudgetWaitError> {
-        if want > self.limit {
-            return Err(BudgetWaitError::TooLarge(format!(
-                "{what} requires {} which exceeds --max-memory {}",
-                human_size(want),
-                human_size(self.limit)
-            )));
+        if let Some(error) = self.too_large(want, what) {
+            return Err(error);
         }
         let mut used = self
             .used
@@ -381,6 +429,121 @@ pub(super) fn container_cache_bytes(threads: usize, max_memory: u64) -> u64 {
     const FLOOR: u64 = 256 * 1024;
     let per_thread = (threads.max(1) as u64).saturating_mul(2 * WINDOW);
     per_thread.min(max_memory / 4).max(FLOOR)
+}
+
+/// D-307: memory a scan holds for its whole run outside the working pool.
+///
+/// These are allocated before the pool exists and live until the scan ends,
+/// so the scanner subtracts them from `--max-memory` when it sizes the pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FixedCharge {
+    /// The container's decoded-chunk cache ([`ImageSource::cache_bytes`]).
+    pub(super) cache: u64,
+    /// The container index and per-reader buffers
+    /// ([`ImageSource::retained_bytes`]).
+    pub(super) source: u64,
+    /// Free-run maps and FAT tables of the selected volumes.
+    pub(super) volumes: u64,
+    /// The planned extents and the extra ranges they came from.
+    pub(super) plan: u64,
+}
+
+/// Smallest working pool a scan starts with (D-307).
+pub(super) const MIN_WORKING_POOL: u64 = 4 * 1024 * 1024;
+
+impl FixedCharge {
+    /// Measure what `source`, `volumes` and the plan hold while `readers`
+    /// threads read the source.
+    pub(super) fn measure(
+        source: &dyn ImageSource,
+        volumes: &[FsInfo],
+        extents: (&[Extent], &[Extent]),
+        readers: usize,
+    ) -> Self {
+        let extent_bytes = |list: &[Extent]| std::mem::size_of_val(list) as u64;
+        Self {
+            cache: source.cache_bytes(),
+            source: source.retained_bytes(readers),
+            volumes: volumes.iter().fold(0u64, |sum, volume| {
+                sum.saturating_add(volume.retained_bytes())
+            }),
+            plan: extent_bytes(extents.0).saturating_add(extent_bytes(extents.1)),
+        }
+    }
+
+    pub(super) fn total(&self) -> u64 {
+        self.cache
+            .saturating_add(self.source)
+            .saturating_add(self.volumes)
+            .saturating_add(self.plan)
+    }
+
+    /// The working pool left under `max_memory`, or an error that names
+    /// what took the memory when less than [`MIN_WORKING_POOL`] is left.
+    pub(super) fn working_pool(&self, max_memory: u64) -> Result<u64> {
+        let total = self.total();
+        let pool = max_memory.saturating_sub(total);
+        if pool < MIN_WORKING_POOL {
+            bail!(
+                "--max-memory {} leaves {} for working memory once the image index and read \
+                 buffers ({}), the container cache ({}), the volume maps ({}) and the scan plan \
+                 ({}) are held; raise --max-memory to at least {} or lower --threads",
+                crate::util::human_size(max_memory),
+                crate::util::human_size(pool),
+                crate::util::human_size(self.source),
+                crate::util::human_size(self.cache),
+                crate::util::human_size(self.volumes),
+                crate::util::human_size(self.plan),
+                crate::util::human_size(total.saturating_add(MIN_WORKING_POOL)),
+            );
+        }
+        Ok(pool)
+    }
+}
+
+/// D-309: a charge that lives as long as the data it stands for, across
+/// stages that hand the shared budget around (the candidate list and the
+/// kept result records). Released on drop.
+#[derive(Debug)]
+pub(super) struct HeldCharge {
+    budget: Arc<MemoryBudget>,
+    bytes: u64,
+}
+
+impl HeldCharge {
+    pub(super) fn new(budget: &Arc<MemoryBudget>) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn held(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Grow the charge by `bytes` if that fits now; `Ok(false)` leaves it
+    /// unchanged.
+    pub(super) fn try_grow(&mut self, bytes: u64, what: &str) -> Result<bool> {
+        if !self.budget.try_pin(bytes, what)? {
+            return Ok(false);
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(true)
+    }
+
+    /// Bring the charge down to `bytes` (no-op when it already is lower).
+    pub(super) fn shrink_to(&mut self, bytes: u64) {
+        let extra = self.bytes.saturating_sub(bytes);
+        self.budget.unpin(extra);
+        self.bytes -= extra;
+    }
+}
+
+impl Drop for HeldCharge {
+    fn drop(&mut self) {
+        self.budget.unpin(self.bytes);
+    }
 }
 
 /// RAII reservation against a [`MemoryBudget`].

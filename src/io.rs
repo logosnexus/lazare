@@ -48,6 +48,17 @@ pub trait ImageSource: Send + Sync {
         0
     }
 
+    /// D-307: bytes the source keeps outside [`Self::cache_bytes`] while
+    /// `readers` threads read it at once: the container index it loaded at
+    /// open (an E01 chunk table, a VHD block table, VMDK grain directories)
+    /// and the buffers each concurrent read holds (an E01 inflater, its input
+    /// and the chunk being decoded). The scanner charges this figure to
+    /// `--max-memory` before it creates the working-memory pool. The default
+    /// is zero: a plain file or device keeps nothing of its own.
+    fn retained_bytes(&self, _readers: usize) -> u64 {
+        0
+    }
+
     /// D-136: the size of the unit the source can read on its own, used to
     /// re-read around a read error.  512 unless the source is a device that
     /// reports another logical sector size (a 4Kn disk on Windows).

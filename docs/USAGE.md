@@ -53,8 +53,8 @@ or after its name. An option that two commands share (the Input options,
 `--offset`) has the same name and value syntax in each. Its help says what that
 command does with it: `--partition` and `--offset` pick the volumes to describe
 or to scan, `--json` prints that command's own JSON, and `--max-memory` is the
-working-memory pool for `scan` but bounds only container metadata for `info`
-and `image`.
+memory a `scan` may hold, bounds only container metadata for `info`, and for
+`image` bounds the source's index and buffers plus one `--chunk-size` buffer.
 
 ## Input images and devices
 
@@ -312,7 +312,7 @@ a partial report, emits a coded warning and exits 3.
 |---|---|---|
 | `--threads` | number of CPUs | Worker threads. |
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
-| `--max-memory` | 1 GiB | Concurrent carve, join and write buffers (not total process memory). Also checked against the E01 chunk table when the image opens. |
+| `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
 | `--max-work-per-candidate` | 256 MiB | Analyzer and validator bytes for one candidate. |
 | `--max-validator-memory` | 256 MiB | Working memory of one decode validator. |
@@ -797,7 +797,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--case-number <TEXT>` | `off` | Case number stored in the reports |
 | `--examiner <TEXT>` | `off` | Examiner name stored in the reports |
 | `--time-budget <DURATION>` | `0` | Stop after this long and write a partial report (0 = no limit) |
-| `--max-memory <SIZE>` | `1G` | Working memory for carve, join and write buffers. Carved files are streamed, not held in RAM; the E01 chunk table and per-thread inflate buffers are outside this pool, so it is not a cap on total memory |
+| `--max-memory <SIZE>` | `1G` | Memory the scan may hold: the image index and read buffers, volume maps and scan plan first, the rest for carve, join, reassembly and write buffers. Carved files are streamed, not held in RAM; decode checks are bounded by --max-validator-memory instead |
 | `--max-candidates <N>` | `1000000` | Most header candidates evaluated |
 | `--max-work-per-candidate <SIZE>` | `268435456` | Bytes analysed and validated for one candidate (0 = unlimited) |
 | `--max-validator-memory <SIZE>` | `268435456` | Working memory of one decode validator |

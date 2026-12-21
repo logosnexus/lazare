@@ -172,6 +172,8 @@ pub(super) fn reassemble_by_index(
     let started = Instant::now();
     let stage_deadline = started + STAGE_TIME;
     let mut tally = Tally::default();
+    // D-312: each volume's copy of its free space is held for the stage.
+    let mut spaces = HeldCharge::new(ctx.budget);
     let mut volumes: HashMap<usize, Option<VolumeState<'_>>> = HashMap::new();
     let mut results: Vec<CarvedData> = Vec::new();
     for (vol, cands) in heads(ctx, &kept) {
@@ -185,9 +187,12 @@ pub(super) fn reassemble_by_index(
         let Some(fs) = ctx.volumes.get(vol) else {
             continue;
         };
-        let state = volumes.entry(vol).or_insert_with(|| {
-            Space::new(ctx.source, fs).map(|space| VolumeState { space, zips: None })
-        });
+        let state = match volumes.entry(vol) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(volume_state(ctx.source, fs, &mut spaces, &mut tally)?)
+            }
+        };
         let Some(state) = state.as_mut() else {
             continue;
         };
@@ -256,22 +261,81 @@ pub(super) fn reassemble_by_index(
     Ok((kept, tally.timed_out))
 }
 
+/// The free space of one volume, charged to `spaces` for the stage (D-312).
+fn volume_state<'a>(
+    source: &'a dyn ImageSource,
+    fs: &FsInfo,
+    spaces: &mut HeldCharge,
+    tally: &mut Tally,
+) -> Result<Option<VolumeState<'a>>> {
+    let Some(space) = Space::new(source, fs) else {
+        return Ok(None);
+    };
+    let bytes = (space.extents.capacity() * std::mem::size_of::<Extent>()) as u64;
+    if !spaces.try_grow(bytes, "copying a volume's free space for reassembly")? {
+        tally.miss("over --max-memory");
+        return Ok(None);
+    }
+    Ok(Some(VolumeState { space, zips: None }))
+}
+
+/// D-312: what one head may hold while it is planned and walked, sized from
+/// the stage's pool so the window is reserved before anything is read.
+#[derive(Debug, Clone, Copy)]
+struct WorkCaps {
+    index: mp4::IndexCaps,
+    sqlite_cache: usize,
+}
+
+impl WorkCaps {
+    fn for_pool(limit: u64) -> Self {
+        // A sixteenth each for the MP4 index and its samples (held twice), and
+        // for the SQLite page cache: at most a quarter of the pool together.
+        let part = limit / 16;
+        let sample = std::mem::size_of::<crate::signatures::mp4::SampleAt>() as u64;
+        Self {
+            index: mp4::IndexCaps {
+                moov: mp4::MAX_MOOV.min(part),
+                samples: usize::try_from(part / sample)
+                    .unwrap_or(usize::MAX)
+                    .min(mp4::MAX_SAMPLES),
+            },
+            sqlite_cache: usize::try_from(part)
+                .unwrap_or(usize::MAX)
+                .min(sqlite::MAX_CACHED_BYTES),
+        }
+    }
+
+    /// Bytes reserved for planning and walking a head of `kind` in clusters
+    /// of `cs` bytes: one free-space sweep read, and the kind's own state.
+    fn window(self, kind: FileType, cs: u64) -> u64 {
+        let sweep = space::SWEEP_CHUNK + space::SWEEP_WINDOW as u64 + cs;
+        let own = match kind {
+            FileType::Mp4 => self.index.held_bytes(),
+            FileType::Sqlite => self.sqlite_cache as u64,
+            _ => zip::splice_window(cs),
+        };
+        sweep.saturating_add(own)
+    }
+}
+
 /// Build the plan for one head offset.
 fn plan_for(
     ctx: &ReassembleCtx<'_>,
     state: &mut VolumeState<'_>,
     cands: &[&Candidate],
-    deadline: Instant,
+    (deadline, caps): (Instant, WorkCaps),
 ) -> Option<AnyPlan> {
     let first = cands.first()?;
     let head = first.offset;
     match first.kind {
-        FileType::Mp4 => mp4::plan(&state.space, head, deadline).map(AnyPlan::Mp4),
+        FileType::Mp4 => mp4::plan(&state.space, head, deadline, caps.index).map(AnyPlan::Mp4),
         FileType::Sqlite => {
             let header = state
                 .space
                 .read(head, crate::signatures::sqlite::HEADER_LEN)?;
-            let plan = sqlite::SqlitePlan::new(&header)?;
+            let mut plan = sqlite::SqlitePlan::new(&header)?;
+            plan.cache_bytes = caps.sqlite_cache;
             // Page 1 has to be in the head's own run.
             let extent = state.space.extent_of(head)?;
             (extent.end() - head >= plan.head_proven()).then_some(AnyPlan::Sqlite(plan))
@@ -295,7 +359,22 @@ fn follow_head(
     deadline: Instant,
     tally: &mut Tally,
 ) -> Result<Option<CarvedData>> {
-    let Some(plan) = plan_for(ctx, state, cands, deadline) else {
+    let Some(&first) = cands.first() else {
+        return Ok(None);
+    };
+    // D-312: the planning and walking window is reserved first; the stage is
+    // serial, so a window that does not fit now never will.
+    let caps = WorkCaps::for_pool(ctx.budget.limit());
+    let window = caps.window(first.kind, state.space.cs);
+    if !ctx
+        .budget
+        .try_reserve(window, "planning an index-guided reassembly")?
+    {
+        tally.miss("over --max-memory");
+        return Ok(None);
+    }
+    let mut window_guard = BudgetGuard::assume(ctx.budget, window);
+    let Some(plan) = plan_for(ctx, state, cands, (deadline, caps)) else {
         tally.miss("with no usable index");
         return Ok(None);
     };
@@ -304,8 +383,20 @@ fn follow_head(
         tally.miss("longer than --max-size");
         return Ok(None);
     }
-    let Some(&first) = cands.first() else {
-        return Ok(None);
+    // The walk reads whole entries and pages of the file, so the file's own
+    // buffer is held from here; it is the one the assembled bytes use.
+    const WHAT: &str = "allocating an index-guided reassembly buffer";
+    // D-340: the wait for the buffer ends at Ctrl-C or --time-budget.
+    let _guard = match BudgetGuard::reserve_interruptible(ctx.budget, len, WHAT, ctx.stop) {
+        Ok(guard) => guard,
+        Err(BudgetWaitError::Interrupted) => {
+            tally.miss("stopped");
+            return Ok(None);
+        }
+        Err(_) => {
+            tally.miss("over --max-memory");
+            return Ok(None);
+        }
     };
     let placed = match plan.walk(&state.space, first.offset, deadline) {
         Ok(placed) => placed,
@@ -323,19 +414,8 @@ fn follow_head(
         return Ok(None);
     }
     tally.placed += 1;
-    const WHAT: &str = "allocating an index-guided reassembly buffer";
-    // D-340: the wait for the buffer ends at Ctrl-C or --time-budget.
-    let _guard = match BudgetGuard::reserve_interruptible(ctx.budget, len, WHAT, ctx.stop) {
-        Ok(guard) => guard,
-        Err(BudgetWaitError::Interrupted) => {
-            tally.miss("stopped");
-            return Ok(None);
-        }
-        Err(_) => {
-            tally.miss("over --max-memory");
-            return Ok(None);
-        }
-    };
+    // The walk is over; its window is no longer needed.
+    window_guard.release();
     let Some(bytes) = usize::try_from(len)
         .ok()
         .and_then(|n| read_file(&state.space, &placed.runs, 0, n))
@@ -524,7 +604,7 @@ fn carved(
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        repair_replacement: None,
+        crop_repair: false,
         recovered_rows: None,
         total_rows: None,
         validation,

@@ -12,9 +12,26 @@ use crate::signatures::mp4::{box_head, moov_len, nal_prefix_ok, sample_layout, S
 /// Top-level boxes followed from the head.
 const MAX_HOPS: usize = 64;
 /// Most samples one movie may list.
-const MAX_SAMPLES: usize = 4_000_000;
+pub(super) const MAX_SAMPLES: usize = 4_000_000;
 /// Largest `moov` box read.
-const MAX_MOOV: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_MOOV: u64 = 64 * 1024 * 1024;
+
+/// D-312: the `moov` bytes and sample count one plan may hold, from the
+/// memory the stage has.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexCaps {
+    pub(super) moov: u64,
+    pub(super) samples: usize,
+}
+
+impl IndexCaps {
+    /// Bytes a plan holds at most: the best index and the one being read,
+    /// each with its sample list.
+    pub(super) fn held_bytes(self) -> u64 {
+        let samples = (self.samples * std::mem::size_of::<SampleAt>()) as u64;
+        2 * self.moov.saturating_add(samples)
+    }
+}
 /// D-282: the bytes of one sample read to check its NAL prefix. The check
 /// accepts a prefix, so a huge declared sample costs no more than this.
 const MAX_SAMPLE_CHECK: u64 = 1024 * 1024;
@@ -168,7 +185,12 @@ fn payload(space: &Space<'_>, head: u64, top: &Top) -> Option<u64> {
 }
 
 /// Build the plan for the MP4 head at image byte `head`.
-pub(super) fn plan(space: &Space<'_>, head: u64, deadline: Instant) -> Option<Mp4Plan> {
+pub(super) fn plan(
+    space: &Space<'_>,
+    head: u64,
+    deadline: Instant,
+    caps: IndexCaps,
+) -> Option<Mp4Plan> {
     let extent = space.extent_of(head)?;
     let room = extent.end() - head;
     let boxes = head_boxes(space, head, room)?;
@@ -178,11 +200,11 @@ pub(super) fn plan(space: &Space<'_>, head: u64, deadline: Instant) -> Option<Mp
     if let Some(moov) = boxes.iter().find(|b| b.kind == *b"moov") {
         // Index first: the head holds it whole, and the file ends with the
         // media data (D-152 makes the same assumption).
-        if moov.start + moov.size > room || moov.size > MAX_MOOV {
+        if moov.start + moov.size > room || moov.size > caps.moov {
             return None;
         }
         let bytes = space.read(head + moov.start, usize::try_from(moov.size).ok()?)?;
-        let samples = sample_layout(&bytes, MAX_SAMPLES, None).ok()??;
+        let samples = sample_layout(&bytes, caps.samples, None).ok()??;
         if !samples
             .iter()
             .all(|s| sample_inside(s, media_start, media_end))
@@ -200,7 +222,13 @@ pub(super) fn plan(space: &Space<'_>, head: u64, deadline: Instant) -> Option<Mp
             ambiguous_index: false,
         });
     }
-    tail_plan(space, head, room, media_start, media_end, deadline)
+    tail_plan(
+        space,
+        head,
+        room,
+        (media_start, media_end),
+        (deadline, caps),
+    )
 }
 
 /// Index last: find the `moov` box that starts where the media data ends,
@@ -209,9 +237,8 @@ fn tail_plan(
     space: &Space<'_>,
     head: u64,
     room: u64,
-    media_start: u64,
-    media_end: u64,
-    deadline: Instant,
+    (media_start, media_end): (u64, u64),
+    (deadline, caps): (Instant, IndexCaps),
 ) -> Option<Mp4Plan> {
     let cs = space.cs;
     let head_end = head + room;
@@ -228,13 +255,13 @@ fn tail_plan(
             continue;
         };
         let fits = space.extent_of(at).is_some_and(|e| at + len <= e.end());
-        if len > MAX_MOOV || !fits {
+        if len > caps.moov || !fits {
             continue;
         }
         let Some(bytes) = usize::try_from(len).ok().and_then(|n| space.read(at, n)) else {
             continue;
         };
-        let Some(samples) = sample_layout(&bytes, MAX_SAMPLES, None).ok().flatten() else {
+        let Some(samples) = sample_layout(&bytes, caps.samples, None).ok().flatten() else {
             continue;
         };
         if samples.is_empty()

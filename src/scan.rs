@@ -229,8 +229,10 @@ struct CarvedData {
     repaired: bool,
     /// Dynamic repair bytes appended by the write stage (empty when unchanged).
     repair_suffix: Vec<u8>,
-    /// Complete replacement bytes produced by a PNG/JPEG crop repair.
-    repair_replacement: Option<Vec<u8>>,
+    /// The output is a PNG/JPEG crop repair. D-310: its bytes are not kept;
+    /// the write stage rebuilds them from the source prefix (the repair is
+    /// deterministic) and the recorded digest proves the rebuild matches.
+    crop_repair: bool,
     /// Row coverage of a successful crop repair.
     recovered_rows: Option<u32>,
     total_rows: Option<u32>,
@@ -335,10 +337,16 @@ fn setup_scan(
     input
         .source
         .set_cache_bytes(container_cache_bytes(thread_count, opts.max_memory));
-    let cache_charge = input.source.cache_bytes().min(opts.max_memory);
-    let budget = Arc::new(MemoryBudget::new(
-        opts.max_memory.saturating_sub(cache_charge),
-    ));
+    // D-307: the container index, per-reader buffers, volume maps and plan
+    // are held for the whole scan; the pool gets what they leave. Every
+    // rayon worker plus the calling thread may read the source at once.
+    let fixed = FixedCharge::measure(
+        input.source,
+        input.volumes,
+        (&plan.extents, input.extra_extents),
+        thread_count.saturating_add(1),
+    );
+    let budget = Arc::new(MemoryBudget::new(fixed.working_pool(opts.max_memory)?));
     Ok(ScanSetup {
         plan,
         thread_count,
@@ -700,7 +708,7 @@ pub fn run_scan(
         pool,
         budget,
     } = setup_scan(input, opts, &mut warnings)?;
-    let (candidates, scan_progress) = discover_candidates(
+    let (candidates, scan_progress, _candidate_charge) = discover_candidates(
         DiscoveryRun {
             input,
             opts,
@@ -713,14 +721,15 @@ pub fn run_scan(
         &mut warnings,
     )?;
     let mut stats = ScanStats::for_plan(&plan, candidates.len());
+    let mut records = HeldCharge::new(&budget);
     let (outcomes, budget) = carve_candidates(
         source,
         &candidates,
-        opts,
-        thread_count,
+        (opts, thread_count),
         &pool,
         &stop,
-        budget,
+        (budget, &mut records),
+        &mut warnings,
     )?;
     // Postfilter works on descriptors only; no carved bytes are retained.
     let kept = postfilter(
@@ -730,6 +739,8 @@ pub fn run_scan(
         &mut warnings,
         &mut internal_errors,
     );
+    // D-309: only the kept records stay charged until the write stage.
+    records.shrink_to(kept_record_bytes(&kept));
     let fragment_ctx = FragmentRecoveryCtx {
         source,
         candidates: &candidates,

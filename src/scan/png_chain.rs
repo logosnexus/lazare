@@ -617,7 +617,7 @@ fn chain_carved_data(
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        repair_replacement: None,
+        crop_repair: false,
         recovered_rows: None,
         total_rows: None,
         validation,

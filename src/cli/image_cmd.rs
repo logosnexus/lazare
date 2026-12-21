@@ -8,11 +8,13 @@ use crate::ewf_write::{EwfCompression, EwfMetadata};
 use crate::imaging::{
     self, ImageMap, ImageOutcome, ImageSpec, OutputFormat, Resume, ResumeCheck, ResumeSpec,
 };
-use crate::io::{open_image_with_read_retries, ContainerLimits, OnReadError, OpenOptions};
+use crate::io::{
+    open_image_with_read_retries, ContainerLimits, ImageSource, OnReadError, OpenOptions,
+};
 use crate::scan::{self, Interrupt};
 use crate::ui;
 use crate::util::{human_size, parse_size};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use std::path::{Path, PathBuf};
 
@@ -155,7 +157,7 @@ pub(super) struct ImageArgs {
     /// Notes stored in the E01 header
     #[arg(help_heading = "E01", display_order = 792, long, value_name = "TEXT")]
     notes: Option<String>,
-    /// Maximum container metadata memory
+    /// Maximum memory for the source's index, cache and read buffers plus one --chunk-size buffer
     #[arg(help_heading = "Limits", display_order = 820, long, value_name = "SIZE", value_parser = parse_size, default_value = "1G")]
     max_memory: u64,
     #[command(flatten)]
@@ -321,6 +323,7 @@ pub(super) fn image(args: ImageArgs) -> Result<i32> {
     for notice in &source.warnings {
         ui::warn(format_args!("warning[{}]: {}", notice.code, notice.message));
     }
+    check_working_memory(&*source.source, args.chunk_size, args.max_memory)?;
     let backing: Vec<PathBuf> = source
         .identity
         .as_ref()
@@ -535,6 +538,29 @@ fn announce_resume(args: &ImageArgs, len: u64) -> Result<()> {
             ResumeCheck::Full => "every copied byte",
         }
     ));
+    Ok(())
+}
+
+/// D-313: what imaging holds (the source's index, cache and read buffers,
+/// and one copy chunk) has to fit `--max-memory`; checked before any byte
+/// is written.
+fn check_working_memory(
+    source: &dyn ImageSource,
+    chunk_size: usize,
+    max_memory: u64,
+) -> Result<()> {
+    let held = source
+        .retained_bytes(1)
+        .saturating_add(source.cache_bytes())
+        .saturating_add(chunk_size as u64);
+    if max_memory != 0 && held > max_memory {
+        bail!(
+            "imaging needs {} (the source's index and read buffers plus one --chunk-size \
+             buffer), more than --max-memory {}; raise --max-memory or lower --chunk-size",
+            human_size(held),
+            human_size(max_memory)
+        );
+    }
     Ok(())
 }
 

@@ -195,6 +195,16 @@ struct Splice<'b, 's, 'a> {
 
 /// Inflater output buffer size.
 const INFLATE_OUT: usize = 64 * 1024;
+
+/// D-312: what one splice search holds besides its streams: the chunk read
+/// for many clusters at once (at most [`SCAN_CHUNK_BYTES`], but a whole
+/// cluster), one cluster of feed input and the inflater's output.
+pub(super) fn splice_window(cs: u64) -> u64 {
+    SCAN_CHUNK_BYTES
+        .max(cs)
+        .saturating_add(cs)
+        .saturating_add(INFLATE_OUT as u64)
+}
 /// Free clusters read at once when every one is tried as a continuation.
 const SCAN_CHUNK: u64 = 256;
 /// D-218: the most bytes one window read asks for, past a single cluster.
@@ -378,7 +388,6 @@ impl Splice<'_, '_, '_> {
         let mut ranked: Vec<(u64, bool, u64, u64)> = Vec::new();
         let last = self.data_end.saturating_sub(1) / cs;
         let mut full = 0;
-        let extents = space.extents.clone();
         // The first cluster of a continuation is fed from `snap`, held in
         // `scratch`, straight from a chunk read for many clusters at once:
         // nearly every free cluster fails there.
@@ -387,7 +396,7 @@ impl Splice<'_, '_, '_> {
         // Whether `scratch` was fed since it was last set to `snap`.
         let mut dirty = false;
         let mut chunk = Vec::new();
-        for extent in &extents {
+        for extent in &space.extents {
             let mut chunk_at = extent.offset;
             while chunk_at < extent.end() {
                 // D-218 (Low 12): at most `SCAN_CHUNK_BYTES` per read (but a

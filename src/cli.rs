@@ -696,8 +696,8 @@ fn forced_offset_selection(
     // Forced boot-sector offset: a single volume, no partition table
     // interpretation, therefore no region accounting (user opt-out).
     let mut selection = ScanSelection::default();
-    let f =
-        fs::detect_guarded(source, len, Some(off), None).context("filesystem detection failed")?;
+    let f = fs::detect_guarded_within(source, len, (Some(off), None), args.max_memory)
+        .context("filesystem detection failed")?;
     selection
         .volume_rows
         .push(VolumeSummary::from_fs(1, &f, true));
@@ -873,7 +873,7 @@ fn detect_all_selection(
 ) -> Result<ScanSelection> {
     let selection_kind = args.partition.unwrap_or(PartitionSel::All);
     let explicit = args.partition.is_some();
-    match fs::detect_all_guarded(source, len) {
+    match fs::detect_all_guarded_within(source, len, args.max_memory) {
         Err(e) => {
             if explicit || needs_fs {
                 return Err(e).context("filesystem detection failed");

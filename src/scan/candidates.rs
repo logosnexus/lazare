@@ -43,7 +43,10 @@ fn session_discovery(
 /// What the discovery stage hands to carving: the candidates and the progress
 /// of the header search, which is `None` when the candidates came from a saved
 /// session and no image bytes were read to find them.
-type Discovered = (Vec<Candidate>, Option<Arc<Progress>>);
+///
+/// D-309: the charge for the list itself comes with it and lives as long as
+/// the scan keeps the list.
+type Discovered = (Vec<Candidate>, Option<Arc<Progress>>, HeldCharge);
 
 /// Everything the discovery stage needs from `run_scan`.
 pub(super) struct DiscoveryRun<'a> {
@@ -73,18 +76,43 @@ pub(super) fn discover_candidates(
     } = run;
     let discovery = session_discovery(opts, input.volumes, plan);
     let resumed = ctx.session.resume.is_some();
+    let mut load_cut = false;
     let (candidates, progress, candidate_limit_hit) = if let Some(path) = &ctx.session.resume {
+        // D-315: the session file and the entries it keeps each take at most
+        // a quarter of the pool while it loads.
+        let room = budget.limit() / 4;
         let check = || stop.check();
-        match crate::session::load_stoppable(
-            path,
-            input.source,
-            input.image_len,
-            &discovery,
-            &check,
-        ) {
+        let loaded = match BudgetGuard::reserve_or_stop(
+            budget,
+            room.saturating_mul(2),
+            "reading the session",
+            stop,
+        )? {
+            Some(_load_guard) => crate::session::load_within(
+                path,
+                input.source,
+                input.image_len,
+                (&discovery, room),
+                &check,
+            ),
+            // D-340: a stop while waiting reads as a stopped session check.
+            None => Err(crate::session::SessionStopped.into()),
+        };
+        match loaded {
             Ok(loaded) => {
                 let candidates = resumed_candidates(path, &loaded.candidates);
                 warnings.push(resumed_warning(path, candidates.len(), plan));
+                if loaded.memory_cut {
+                    warnings.push(Warning::new(
+                        "CANDIDATE_LIMIT",
+                        format!(
+                            "--max-memory holds the first {} candidates of the session; later \
+                             candidates were not evaluated (raise --max-memory to evaluate more)",
+                            candidates.len()
+                        ),
+                    ));
+                }
+                load_cut = loaded.memory_cut;
                 (candidates, None, loaded.candidate_limit_hit)
             }
             // D-341: a stop while the session is checked ends discovery with
@@ -106,6 +134,8 @@ pub(super) fn discover_candidates(
     if candidate_limit_hit {
         warnings.push(candidate_limit_warning(opts));
     }
+    let (candidates, charge, cut) = charge_candidate_list(candidates, budget, warnings)?;
+    let candidate_limit_hit = candidate_limit_hit || cut || load_cut;
     if let Some(path) = ctx.session.save.as_ref().filter(|_| !resumed) {
         warnings.extend(save_session(
             path,
@@ -120,7 +150,46 @@ pub(super) fn discover_candidates(
             stop,
         ));
     }
-    Ok((candidates, progress))
+    Ok((candidates, progress, charge))
+}
+
+/// D-309: most bytes the candidate list may take: a quarter of the working
+/// pool, so carving keeps the rest.
+fn candidate_list_cap(budget: &MemoryBudget) -> usize {
+    usize::try_from(budget.limit() / 4 / std::mem::size_of::<Candidate>() as u64)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+/// D-309: charge the candidate list to `--max-memory` for as long as the scan
+/// keeps it. A list longer than [`candidate_list_cap`] (a resumed session, or
+/// a pool smaller than `--max-candidates` needs) keeps its first candidates,
+/// in offset order, says so, and returns `true`.
+fn charge_candidate_list(
+    mut candidates: Vec<Candidate>,
+    budget: &Arc<MemoryBudget>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(Vec<Candidate>, HeldCharge, bool)> {
+    let cap = candidate_list_cap(budget);
+    let cut = candidates.len() > cap;
+    if cut {
+        warnings.push(Warning::new(
+            "CANDIDATE_LIMIT",
+            format!(
+                "--max-memory holds {cap} header candidates; later candidates were not \
+                 evaluated (raise --max-memory to evaluate more)"
+            ),
+        ));
+        candidates.truncate(cap);
+    }
+    // Discovery grows the list by doubling; keep only what it holds.
+    candidates.shrink_to_fit();
+    let mut charge = HeldCharge::new(budget);
+    let bytes = (candidates.capacity() * std::mem::size_of::<Candidate>()) as u64;
+    if !charge.try_grow(bytes, "holding the candidate list")? {
+        bail!("cannot charge the candidate list ({bytes} bytes) to --max-memory");
+    }
+    Ok((candidates, charge, cut))
 }
 
 /// The candidates of a validated session, in the order a fresh scan produces.
@@ -252,20 +321,24 @@ fn find_scan_candidates(
         volumes,
         stop,
     };
-    // H-38: the combined count/scan pass keeps at most SCAN_HITS_PER_TASK
-    // candidates per task for one batch. Charge the worst-case list memory to
-    // the same permit pool as the carve stage (the guard is released before
-    // carving starts).
-    let hits_reserve =
-        (SCAN_TASK_BATCH * SCAN_HITS_PER_TASK * std::mem::size_of::<Candidate>()) as u64;
+    // H-38/D-309: a batch keeps up to SCAN_HITS_PER_TASK candidates per task,
+    // and every running worker, plus the caller's re-read, holds one chunk
+    // read. The batch is sized to what `--max-memory` holds; batching never
+    // changes which candidates are found (H-12b).
+    let (batch, held) =
+        discovery_batch(budget.limit(), pool.current_num_threads(), opts.chunk_size)?;
     // D-340: a stop while waiting ends discovery with no candidates.
-    let Some(_hits_guard) =
-        BudgetGuard::reserve_or_stop(budget, hits_reserve, "buffering candidate hit lists", stop)?
+    let Some(_batch_guard) =
+        BudgetGuard::reserve_or_stop(budget, held, "buffering discovery reads", stop)?
     else {
         return Ok((Vec::new(), scan_progress, false));
     };
-    let (mut candidates, candidate_limit_hit) =
-        find_candidates(&find_ctx, task_plan, &scan_progress, pool)?;
+    let (mut candidates, candidate_limit_hit) = find_candidates(
+        &find_ctx,
+        task_plan,
+        (&scan_progress, candidate_list_cap(budget), batch),
+        pool,
+    )?;
     candidates.sort_by_key(|c| (c.offset, c.kind as u8));
     candidates.dedup_by(|a, b| a.offset == b.offset && a.kind == b.kind);
     drop(scan_phase);
@@ -282,14 +355,20 @@ fn find_scan_candidates(
 pub(super) fn find_candidates(
     ctx: &CandidateScanCtx<'_>,
     task_plan: TaskPlan<'_>,
-    progress: &Progress,
+    progress: (&Progress, usize, usize),
     pool: &rayon::ThreadPool,
 ) -> Result<(Vec<Candidate>, bool)> {
+    // D-309: the list never grows past what `--max-memory` holds; a longer
+    // list is cut (and reported) by `charge_candidate_list`, so keep one more.
+    // The third value is the task batch [`discovery_batch`] fits in the pool.
+    let (progress, memory_cap, batch_len) = progress;
     if ctx.stop.check() {
         return Ok((Vec::new(), false));
     }
     let max_u64 = effective_max_candidates(ctx.opts);
-    let max = usize::try_from(max_u64).unwrap_or(usize::MAX);
+    let max = usize::try_from(max_u64)
+        .unwrap_or(usize::MAX)
+        .min(memory_cap.saturating_add(1));
     let mut out = Vec::new();
     // Only the initial capacity is capped; the vector still grows to the
     // configured limit if that many candidates really exist.
@@ -308,7 +387,7 @@ pub(super) fn find_candidates(
         if ctx.stop.check() {
             break;
         }
-        let batch: Vec<Task> = tasks.by_ref().take(SCAN_TASK_BATCH).collect();
+        let batch: Vec<Task> = tasks.by_ref().take(batch_len.max(1)).collect();
         if batch.is_empty() {
             break;
         }
@@ -392,6 +471,35 @@ pub(super) fn find_candidates(
         }
     }
     Ok((out, hit))
+}
+
+/// D-309: the largest task batch, up to [`SCAN_TASK_BATCH`], whose hit lists
+/// and chunk reads fit in three quarters of the pool (the candidate list may
+/// take the last quarter), and the bytes it holds. Running workers are at most
+/// the batch length, and the caller re-reads one more chunk.
+pub(super) fn discovery_batch(limit: u64, threads: usize, chunk_size: u64) -> Result<(usize, u64)> {
+    let room = limit.saturating_sub(limit / 4);
+    let hits = (SCAN_HITS_PER_TASK * std::mem::size_of::<Candidate>()) as u64;
+    let read = chunk_size.saturating_add(16);
+    let held = |batch: usize| {
+        let readers = batch.min(threads.max(1)) as u64 + 1;
+        (batch as u64)
+            .saturating_mul(hits)
+            .saturating_add(readers.saturating_mul(read))
+    };
+    let Some(batch) = (1..=SCAN_TASK_BATCH)
+        .rev()
+        .find(|&batch| held(batch) <= room)
+    else {
+        bail!(
+            "header search needs {} for one --chunk-size read and its hit list, \
+             which exceeds the {} --max-memory leaves for it (raise --max-memory or \
+             lower --chunk-size)",
+            human_size(held(1)),
+            human_size(room)
+        );
+    };
+    Ok((batch, held(batch)))
 }
 
 /// H-38: one chunk read that both counts plausible headers and keeps their

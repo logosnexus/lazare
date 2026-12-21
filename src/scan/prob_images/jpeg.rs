@@ -360,11 +360,47 @@ impl JpegDecoder {
         }
     }
 
-    /// Bytes held by the coefficient store and the undo log.
+    /// Bytes held by the coefficient store, the undo log and the small
+    /// state (D-306: with the bytes carried between clusters and the tables).
     pub(in crate::scan) fn held_bytes(&self) -> u64 {
-        (self.coef.len() as u64) * 2 + (self.stamp.len() as u64) * 4 + (self.log.len() as u64) * 132
+        let store = (self.coef.capacity() as u64) * 2
+            + (self.stamp.capacity() as u64) * 4
+            + (self.log.capacity() as u64) * std::mem::size_of::<(u32, [i16; 64])>() as u64;
+        store
+            .saturating_add(std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.s.heap_bytes())
     }
+}
 
+impl Small {
+    /// D-306: the heap a copy of this state holds: the bytes carried to the
+    /// next cluster, the Huffman values and the frame's component list.
+    fn heap_bytes(&self) -> u64 {
+        let huff = self
+            .dc
+            .iter()
+            .chain(self.ac.iter())
+            .flatten()
+            .map(|table| table.vals.capacity() as u64)
+            .sum::<u64>();
+        let comps = self.frame.as_ref().map_or(0, |frame| {
+            (frame.comps.capacity() * std::mem::size_of::<Comp>()) as u64
+        });
+        (self.pending.capacity() as u64)
+            .saturating_add(huff)
+            .saturating_add(comps)
+    }
+}
+
+/// D-306: the most one rollback point holds: its fixed state and at most
+/// [`MAX_PENDING`] carried bytes, plus the tables.
+pub(in crate::scan) const SNAP_MAX_BYTES: u64 =
+    (std::mem::size_of::<JpegSnap>() + MAX_PENDING + 8 * 256 + 4 * 64) as u64;
+
+/// A suspended MCU or segment never needs more than this many carried bytes.
+const MAX_PENDING: usize = 256 * 1024;
+
+impl JpegDecoder {
     fn handle_segment(&mut self, marker: u8, body: &[u8]) -> Result<(), Halt> {
         match marker {
             0xDB => self.parse_dqt(body),
@@ -1112,6 +1148,10 @@ impl super::ClusterDecoder for JpegDecoder {
         JpegDecoder::held_bytes(self)
     }
 
+    fn snap_bytes(snap: &JpegSnap) -> u64 {
+        (std::mem::size_of::<JpegSnap>() as u64).saturating_add(snap.small.heap_bytes())
+    }
+
     fn feed(&mut self, bytes: &[u8]) -> Step {
         self.generation = self.generation.wrapping_add(1);
         self.s.trial = Trial::default();
@@ -1181,8 +1221,7 @@ impl super::ClusterDecoder for JpegDecoder {
             }
         }
         self.s.pending = data.get(at..).unwrap_or(&[]).to_vec();
-        // A suspended MCU or segment never needs more than this much.
-        if self.s.pending.len() > 256 * 1024 {
+        if self.s.pending.len() > MAX_PENDING {
             return Step::Invalid;
         }
         Step::More(self.score())

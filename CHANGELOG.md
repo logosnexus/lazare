@@ -42,6 +42,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `--max-memory` now covers the memory a scan keeps outside its working
+  buffers: the container index and read buffers, volume maps, the candidate
+  list and carve results, crop repairs, NTFS history readers, image and
+  index-guided reassembly state, the PNG heads fragment recovery rereads,
+  `--resume` session files, and the `lazare image` copy buffer. A value
+  too small for what the image needs stops with a message that names each
+  part.
 - Ctrl-C and the time limit now stop a run that is waiting for memory, saving
   or loading a session; a session stopped while it was written is not saved.
 - A slow terminal or log no longer holds up a scan: display lines are dropped

@@ -63,6 +63,12 @@ impl Ord for RankedJoin {
 /// [`try_fragment_join`]. All reads are checked against scanned extents, so an
 /// allocated island cannot be sampled unless `--mode raw` selected it.
 pub(super) const PNG_ORACLE_HEAD_CAP: u64 = 8 * 1024 * 1024;
+
+/// D-314: the PNG oracle head is charged to `--max-memory`, and a small pool
+/// reads less of it: at most a quarter of the largest request it accepts.
+pub(in crate::scan) fn png_oracle_cap(budget: &MemoryBudget) -> u64 {
+    PNG_ORACLE_HEAD_CAP.min(budget.limit() / 4).max(16)
+}
 const PNG_ORACLE_CHUNK_CAP: usize = 1024 * 1024;
 const PNG_ORACLE_CUT_CAP: usize = 64;
 const PNG_ORACLE_FOOTERS: usize = 8;
@@ -125,7 +131,10 @@ fn push_png_join(
 }
 
 /// Read the bounded head once and locate its first chunk-level CRC gap.
-fn png_crc_head(ctx: &CandidateJoinsCtx<'_>) -> Option<(PngCrcGap, Vec<u8>)> {
+///
+/// D-314: the head is charged to the pool for as long as the joins use it;
+/// when the pool cannot hold it now, the CRC oracle is not tried for this head.
+fn png_crc_head<'a>(ctx: &CandidateJoinsCtx<'a>) -> Option<(PngCrcGap, Vec<u8>, BudgetGuard<'a>)> {
     let Ok(cluster) = usize::try_from(ctx.fs.cluster_size) else {
         return None;
     };
@@ -134,13 +143,21 @@ fn png_crc_head(ctx: &CandidateJoinsCtx<'_>) -> Option<(PngCrcGap, Vec<u8>)> {
     }
     let full_span = ctx.cand.extent_end.saturating_sub(ctx.cand.offset);
     let head_span = ctx.opts.max_size.min(full_span);
-    let cap = PNG_ORACLE_HEAD_CAP.min(head_span).max(16);
+    let cap = png_oracle_cap(ctx.budget).min(head_span).max(16);
     let Ok(head_len) = usize::try_from(cap) else {
         return None;
     };
     if head_len < 16 || !range_covered(ctx.extents, ctx.cand.offset, ctx.cand.offset + cap) {
         return None;
     }
+    if !ctx
+        .budget
+        .try_reserve(cap, "reading a PNG head for CRC joins")
+        .ok()?
+    {
+        return None;
+    }
+    let guard = BudgetGuard::assume(ctx.budget, cap);
     let mut head = Vec::new();
     if head.try_reserve_exact(head_len).is_err() {
         return None;
@@ -149,7 +166,7 @@ fn png_crc_head(ctx: &CandidateJoinsCtx<'_>) -> Option<(PngCrcGap, Vec<u8>)> {
     if read_exact_at(ctx.source, &mut head, ctx.cand.offset).is_err() {
         return None;
     }
-    png_first_crc_gap(&head, head.len()).map(|gap| (gap, head))
+    png_first_crc_gap(&head, head.len()).map(|gap| (gap, head, guard))
 }
 
 struct PngBrokenSpec<'a> {
@@ -328,7 +345,7 @@ fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<FragmentJo
     {
         return out;
     }
-    let Some((gap_kind, head)) = png_crc_head(ctx) else {
+    let Some((gap_kind, head, _head_guard)) = png_crc_head(ctx) else {
         return out;
     };
     let limit = ctx.opts.max_frag_candidates.saturating_mul(2).max(64);

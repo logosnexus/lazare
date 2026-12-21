@@ -1047,6 +1047,25 @@ pub struct MetadataReads<'a> {
     pub on_read_error: OnReadError,
     /// Deadline and interrupt the parsers poll in their long loops (D-290).
     pub stop: MetadataStop<'a>,
+    /// D-308: most bytes one metadata read may hold, from `--max-memory`
+    /// (0 = no limit). A FAT, `$Bitmap` or allocation bitmap larger than this
+    /// is refused before its buffer exists, so the volume is reported as not
+    /// parsed instead of the process taking more memory than it was given.
+    pub max_read_bytes: u64,
+}
+
+impl MetadataReads<'_> {
+    /// D-308: refuse a metadata read larger than [`Self::max_read_bytes`].
+    pub(crate) fn check_read(&self, what: &str, len: u64) -> Result<()> {
+        if self.max_read_bytes != 0 && len > self.max_read_bytes {
+            bail!(
+                "{what} needs {len} bytes in memory, more than --max-memory leaves for one \
+                 metadata read ({} bytes)",
+                self.max_read_bytes
+            );
+        }
+        Ok(())
+    }
 }
 
 /// When a metadata walk must stop early (D-290): the pass's deadline from
@@ -1082,6 +1101,7 @@ pub(crate) fn read_or_unreadable(
     offset: u64,
     len: usize,
 ) -> Result<Option<Vec<u8>>> {
+    reads.check_read("a metadata read", len as u64)?;
     match read_vec_at(source, offset, len) {
         Ok(data) => Ok(Some(data)),
         Err(err) => {
@@ -1138,6 +1158,8 @@ impl VolumeCtx<'_> {
         if end > self.offset.saturating_add(self.max_len) {
             bail!("volume read at {offset} (+{len}) lies outside the volume");
         }
+        self.reads
+            .check_read("a volume metadata read", len as u64)?;
         read_vec_at(self.source, offset, len)
     }
 }
@@ -1148,15 +1170,20 @@ fn probe_or_backup(
     source: &dyn ImageSource,
     at: (u64, u64, u64),
     identity: (Option<usize>, Option<String>),
+    max_read_bytes: u64,
 ) -> Result<Option<FsInfo>> {
     let (offset, image_len, volume_len) = at;
     // D-172: a volume never extends past its partition.  `probe` treats its
     // `image_len` as the end the boot sector's size is clamped to, so pass the
     // partition end; the clamp then records the oversized size in `details`.
     let bound = image_len.min(offset.saturating_add(volume_len));
-    let found = probe(source, offset, bound, identity.0, identity.1.clone())?;
+    let reads = MetadataReads {
+        max_read_bytes,
+        ..MetadataReads::default()
+    };
+    let found = probe_with(source, (offset, bound), identity.clone(), reads)?;
     if found.is_none() {
-        return probe_backup(source, offset, volume_len, bound, identity);
+        return probe_backup_with(source, (offset, volume_len, bound), identity, reads);
     }
     Ok(found)
 }
@@ -1173,17 +1200,31 @@ pub fn detect(
     forced_offset: Option<u64>,
     wanted_partition: Option<usize>,
 ) -> Result<FsInfo> {
+    detect_within(source, len, (forced_offset, wanted_partition), 0)
+}
+
+/// [`detect`] under a `--max-memory` of `max_memory` bytes (D-308; 0 = no
+/// limit): one metadata read may take up to a quarter of it, as in
+/// [`detect_all_within`].
+pub fn detect_within(
+    source: &dyn ImageSource,
+    len: u64,
+    wanted: (Option<u64>, Option<usize>),
+    max_memory: u64,
+) -> Result<FsInfo> {
+    let (forced_offset, wanted_partition) = wanted;
+    let max_read = max_memory / 4;
     if let Some(off) = forced_offset {
         if off >= len {
             bail!("volume offset {off} is outside the image ({len} bytes)");
         }
-        let fs = probe_or_backup(source, (off, len, len - off), (None, None))?
+        let fs = probe_or_backup(source, (off, len, len - off), (None, None), max_read)?
             .with_context(|| format!("no supported {SUPPORTED} volume at offset {off}"))?;
         return Ok(fs);
     }
 
     // Superfloppy / directly formatted volume image.
-    if let Ok(Some(mut fs)) = probe_or_backup(source, (0, len, len), (None, None)) {
+    if let Ok(Some(mut fs)) = probe_or_backup(source, (0, len, len), (None, None), max_read) {
         fs.partition_index = None;
         return Ok(fs);
     }
@@ -1209,6 +1250,7 @@ pub fn detect(
             source,
             (offset, len, p.byte_len(512)),
             (Some(p.index), Some(p.type_name.clone())),
+            max_read,
         )?
         .with_context(|| {
             format!(
@@ -1226,6 +1268,7 @@ pub fn detect(
             source,
             (p.byte_offset(512), len, p.byte_len(512)),
             (Some(p.index), Some(p.type_name.clone())),
+            max_read,
         ) {
             Ok(Some(fs)) => candidates.push(fs),
             Ok(None) => {}
@@ -1255,8 +1298,19 @@ pub fn detect_guarded(
     forced_offset: Option<u64>,
     wanted_partition: Option<usize>,
 ) -> Result<FsInfo> {
+    detect_guarded_within(source, len, (forced_offset, wanted_partition), 0)
+}
+
+/// [`detect_within`] with panics from malformed metadata converted to
+/// errors.
+pub fn detect_guarded_within(
+    source: &dyn ImageSource,
+    len: u64,
+    wanted: (Option<u64>, Option<usize>),
+    max_memory: u64,
+) -> Result<FsInfo> {
     match catch_unwind(AssertUnwindSafe(|| {
-        detect(source, len, forced_offset, wanted_partition)
+        detect_within(source, len, wanted, max_memory)
     })) {
         Ok(result) => result,
         Err(_) => bail!(
@@ -1273,12 +1327,26 @@ pub fn detect_guarded(
 /// this returns the full picture so callers can warn about everything they do
 /// not scan and report it in `regions[]`.
 pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
+    detect_all_within(source, len, 0)
+}
+
+/// [`detect_all`] under a `--max-memory` of `max_memory` bytes (D-308; 0 =
+/// no limit). One FAT or allocation bitmap read may take up to a quarter of
+/// it, and the volume maps kept for the scan (free runs and FAT tables) up to
+/// a quarter across all volumes, so that selecting volumes and planning the
+/// scan, which copy those maps, stay inside the limit: a FAT table that does not fit is dropped and
+/// read again later, and a volume whose free-run map does not fit is
+/// reported as not parsed.
+pub fn detect_all_within(source: &dyn ImageSource, len: u64, max_memory: u64) -> Result<VolumeSet> {
+    let max_read = max_memory / 4;
+    let mut retained = RetainedMaps::new(max_memory / 4);
     // Superfloppy / directly formatted volume image: the whole image is one
     // volume and there is no partition structure to report (same precedence
     // as `detect`).
-    let at_zero = probe_or_backup(source, (0, len, len), (None, None));
+    let at_zero = probe_or_backup(source, (0, len, len), (None, None), max_read);
     if let Ok(Some(mut fs)) = at_zero {
         fs.partition_index = None;
+        retained.admit(&mut fs)?;
         return Ok(VolumeSet {
             volumes: vec![fs],
             partitions: Vec::new(),
@@ -1294,7 +1362,11 @@ pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
     if parts.is_empty() {
         // D-168: a filesystem recognised at offset 0 but unreadable is a
         // damaged volume; nothing recognisable at all is a plain raw image.
-        if at_zero.is_err() {
+        if let Err(e) = &at_zero {
+            // D-308: name the memory limit when it is what stopped the parse.
+            if max_read != 0 && format!("{e:#}").contains("--max-memory") {
+                bail!("{NOT_FOUND_AT_ZERO}: {e:#}");
+            }
             bail!("{NOT_FOUND_AT_ZERO}");
         }
         if let Some(name) = foreign_filesystem(source, len) {
@@ -1307,7 +1379,6 @@ pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
     let mut unsupported = Vec::new();
     let mut errors = Vec::new();
     let mut probed_starts: Vec<(u64, usize)> = Vec::new();
-    let mut retained_fat: usize = 0;
     for p in &parts {
         // D-197 (S2): a partition table can repeat one start offset up to
         // 4096 times; probing each copy would parse and retain the same FAT
@@ -1340,19 +1411,19 @@ pub fn detect_all(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
             source,
             (p.byte_offset(512), len, p.byte_len(512)),
             (Some(p.index), Some(p.type_name.clone())),
+            max_read,
         ) {
-            Ok(Some(mut fs)) => {
-                // D-197 (S2): keep at most MAX_RETAINED_FAT_BYTES of FAT
-                // tables across volumes; a volume past the cap reads its
-                // FAT again when the metadata pass needs it.
-                let fat_len = fs.fat_cache.as_ref().map_or(0, |fat| fat.len());
-                if retained_fat.saturating_add(fat_len) > MAX_RETAINED_FAT_BYTES {
-                    fs.fat_cache = None;
-                } else {
-                    retained_fat = retained_fat.saturating_add(fat_len);
+            Ok(Some(mut fs)) => match retained.admit(&mut fs) {
+                Ok(()) => volumes.push(fs),
+                Err(e) => {
+                    unsupported.push(p.clone());
+                    errors.push(VolumeParseError {
+                        partition_index: p.index,
+                        offset: start,
+                        reason: format!("{e:#}"),
+                    });
                 }
-                volumes.push(fs);
-            }
+            },
             Ok(None) => unsupported.push(p.clone()),
             Err(e) => {
                 unsupported.push(p.clone());
@@ -1384,9 +1455,79 @@ pub(crate) const MAX_PROBED_PARTITIONS: usize = 128;
 /// all volumes (one FAT32 table may be up to 512 MiB).
 pub(crate) const MAX_RETAINED_FAT_BYTES: usize = 1 << 30;
 
+/// D-197 (S2), D-308: what [`detect_all_within`] keeps of the volumes it
+/// found. FAT tables are kept up to [`MAX_RETAINED_FAT_BYTES`] and the cap;
+/// a table past either is dropped (the metadata pass reads it again). Free
+/// runs cannot be read again, so a volume whose map passes the cap is
+/// refused.
+struct RetainedMaps {
+    cap: u64,
+    held: u64,
+    fat: usize,
+}
+
+impl RetainedMaps {
+    fn new(cap: u64) -> Self {
+        Self {
+            cap: if cap == 0 { u64::MAX } else { cap },
+            held: 0,
+            fat: 0,
+        }
+    }
+
+    fn admit(&mut self, fs: &mut FsInfo) -> Result<()> {
+        let runs = fs.free_extents_bytes();
+        let held = self.held.saturating_add(runs);
+        if held > self.cap {
+            bail!(
+                "its free-space map needs {runs} bytes, more than --max-memory leaves for \
+                 volume maps ({} bytes); raise --max-memory or select fewer volumes",
+                self.cap
+            );
+        }
+        self.held = held;
+        let fat_len = fs.fat_cache.as_ref().map_or(0, |fat| fat.len());
+        if self.fat.saturating_add(fat_len) > MAX_RETAINED_FAT_BYTES
+            || self.held.saturating_add(fat_len as u64) > self.cap
+        {
+            fs.fat_cache = None;
+        } else {
+            self.fat = self.fat.saturating_add(fat_len);
+            self.held = self.held.saturating_add(fat_len as u64);
+        }
+        Ok(())
+    }
+}
+
+impl FsInfo {
+    /// D-308: bytes the free-run map holds.
+    pub(crate) fn free_extents_bytes(&self) -> u64 {
+        (self.free_extents.capacity() * std::mem::size_of::<Extent>()) as u64
+    }
+
+    /// D-307: bytes this volume keeps for the scan: its free-run map and the
+    /// FAT table kept for the metadata pass.
+    pub fn retained_bytes(&self) -> u64 {
+        let fat = self.fat_cache.as_ref().map_or(0, |fat| fat.len()) as u64;
+        self.free_extents_bytes().saturating_add(fat)
+    }
+}
+
 /// [`detect_all`] with panics from malformed metadata converted to errors.
 pub fn detect_all_guarded(source: &dyn ImageSource, len: u64) -> Result<VolumeSet> {
-    match catch_unwind(AssertUnwindSafe(|| detect_all(source, len))) {
+    detect_all_guarded_within(source, len, 0)
+}
+
+/// [`detect_all_within`] with panics from malformed metadata converted to
+/// errors.
+pub fn detect_all_guarded_within(
+    source: &dyn ImageSource,
+    len: u64,
+    max_memory: u64,
+) -> Result<VolumeSet> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        detect_all_within(source, len, max_memory)
+    })) {
         Ok(result) => result,
         Err(_) => bail!(
             "filesystem parser panicked on malformed metadata; \
@@ -1580,6 +1721,24 @@ pub fn probe(
     partition_index: Option<usize>,
     partition_type: Option<String>,
 ) -> Result<Option<FsInfo>> {
+    probe_with(
+        source,
+        (offset, image_len),
+        (partition_index, partition_type),
+        MetadataReads::default(),
+    )
+}
+
+/// [`probe`] under the caller's read policy (D-308: the `--max-memory` cap
+/// on one metadata read).
+fn probe_with(
+    source: &dyn ImageSource,
+    at: (u64, u64),
+    identity: (Option<usize>, Option<String>),
+    reads: MetadataReads<'_>,
+) -> Result<Option<FsInfo>> {
+    let (offset, image_len) = at;
+    let (partition_index, partition_type) = identity;
     if offset.saturating_add(512) > image_len {
         return Ok(None);
     }
@@ -1591,7 +1750,7 @@ pub fn probe(
         max_len,
         partition_index,
         partition_type,
-        reads: MetadataReads::default(),
+        reads,
         fat: None,
     };
 
@@ -1669,6 +1828,22 @@ pub fn probe_backup(
     image_len: u64,
     identity: (Option<usize>, Option<String>),
 ) -> Result<Option<FsInfo>> {
+    probe_backup_with(
+        source,
+        (offset, volume_len, image_len),
+        identity,
+        MetadataReads::default(),
+    )
+}
+
+/// [`probe_backup`] under the caller's read policy (D-308).
+fn probe_backup_with(
+    source: &dyn ImageSource,
+    at: (u64, u64, u64),
+    identity: (Option<usize>, Option<String>),
+    reads: MetadataReads<'_>,
+) -> Result<Option<FsInfo>> {
+    let (offset, volume_len, image_len) = at;
     let Some(found) =
         backup::find_backup_boot(source, offset, volume_len, backup::VolumeEnd::Bound)
     else {
@@ -1693,7 +1868,7 @@ pub fn probe_backup(
         max_len: image_len.saturating_sub(offset),
         partition_index,
         partition_type,
-        reads: MetadataReads::default(),
+        reads,
         fat: None,
     };
     let parsed = if found.boot.get(3..7) == Some(b"NTFS") {

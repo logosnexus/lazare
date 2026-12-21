@@ -789,6 +789,16 @@ impl ImageSource for E01Image {
         self.apply_cache_bytes(bytes);
     }
 
+    /// D-307: the chunk table, and for each concurrent reader the chunk it
+    /// decodes before the cache takes it, the inflater and its input.
+    fn retained_bytes(&self, readers: usize) -> u64 {
+        let table = (self.chunks.capacity() * std::mem::size_of::<ChunkRef>()) as u64;
+        let per_reader = (self.chunk_size as u64)
+            .saturating_add(INFLATE_INPUT_CAP as u64)
+            .saturating_add(INFLATE_STATE_BYTES);
+        table.saturating_add(per_reader.saturating_mul(readers as u64))
+    }
+
     fn cache_bytes(&self) -> u64 {
         // D-280: the cache always keeps the chunk it just loaded, so it holds
         // at least one chunk however low the cap is set.
@@ -844,8 +854,14 @@ thread_local! {
 }
 
 /// Upper bound for retained inflate input when a stream makes no progress.
-/// Valid zlib streams need at most a 32 KiB window of lookahead.
-const INFLATE_INPUT_CAP: usize = 1024 * 1024;
+/// Valid zlib streams need at most a 32 KiB window of lookahead. D-307: four
+/// read windows, not 1 MiB, since every reader thread may hold this much and
+/// the scan charges it to `--max-memory` per thread.
+const INFLATE_INPUT_CAP: usize = 4 * INFLATE_WINDOW;
+
+/// D-307: a generous figure for one thread's inflater (a 32 KiB window and
+/// its decode tables).
+const INFLATE_STATE_BYTES: u64 = 64 * 1024;
 
 /// Allocate a zeroed output buffer without aborting on a hostile size.
 fn allocate_chunk(bytes: usize) -> Result<Vec<u8>> {
