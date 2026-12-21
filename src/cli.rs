@@ -425,7 +425,7 @@ fn info(args: InfoArgs) -> Result<i32> {
     let primary = largest
         .first()
         .or_else(|| selected.first())
-        .context("no supported filesystem (FAT12/16/32, exFAT or NTFS) found")?;
+        .context("no supported filesystem (FAT12/16/32, exFAT, NTFS or ext2/3/4) found")?;
     let volumes: Vec<VolumeSummary> = set
         .volumes
         .iter()
@@ -798,7 +798,7 @@ fn append_not_scanned_warnings(
             "VOLUME_UNSUPPORTED",
             format!(
                 "partition {} (type {}, byte {}) was not scanned: \
-             no supported FAT12/16/32, exFAT or NTFS filesystem{}; \
+             no supported FAT12/16/32, exFAT, NTFS or ext2/3/4 filesystem{}; \
              drop --no-gaps to scan it raw",
                 p.index,
                 p.type_name,
@@ -1528,10 +1528,7 @@ fn free_stream_allocation_metadata(
             return None;
         }
         let index = rel / volume.cluster_size;
-        Some(match volume.kind {
-            fs::FsKind::Ntfs => index,
-            _ => index.saturating_add(2),
-        })
+        Some(index.saturating_add(volume.kind.first_cluster_number()))
     });
     (lba, cluster, volume.partition_index)
 }

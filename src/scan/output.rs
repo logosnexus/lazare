@@ -819,10 +819,7 @@ fn allocation_metadata(
                     return None;
                 }
                 let index = rel / fs.cluster_size;
-                Some(match fs.kind {
-                    crate::fs::FsKind::Ntfs => index,
-                    _ => index.saturating_add(2),
-                })
+                Some(index.saturating_add(fs.kind.first_cluster_number()))
             });
             let allocated = match mode {
                 ScanMode::Unallocated => Some(false),

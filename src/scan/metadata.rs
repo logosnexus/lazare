@@ -157,16 +157,37 @@ pub(super) fn metadata_limits(opts: &ScanOptions, cache_bytes: u64) -> (Metadata
     (limits, cap.1)
 }
 
+/// D-381: the ext inode-table scan reports through the same warning codes as
+/// the NTFS `$MFT` scan, in its own words, and leaves the `$MFT` counters of
+/// the summary note alone.
+fn push_ext_scan_warnings(scan: &fsx::MetadataScanStats, state: &mut MetadataPassState<'_>) {
+    if scan.mft_skipped > 0 {
+        state.warnings.push(Warning::new(
+            "METADATA_MFT_SKIPPED",
+            format!(
+                "ext inode table scan skipped {} inode(s) with a checksum mismatch or read error",
+                scan.mft_skipped
+            ),
+        ));
+    }
+    if scan.mft_unscanned > 0 {
+        state.warnings.push(Warning::new(
+            "METADATA_MFT_LIMIT",
+            format!(
+                "ext inode table scan examined {} inode(s) and left {} unscanned at the byte budget, the time budget or the deleted-entry limit",
+                scan.mft_scanned, scan.mft_unscanned
+            ),
+        ));
+    }
+}
+
 fn metadata_cluster(offset: u64, volume: &FsInfo) -> Option<u64> {
     let rel = offset.checked_sub(volume.data_start)?;
     if volume.cluster_size == 0 || rel % volume.cluster_size != 0 {
         return None;
     }
     let index = rel / volume.cluster_size;
-    Some(match volume.kind {
-        crate::fs::FsKind::Ntfs => index,
-        _ => index.saturating_add(2),
-    })
+    Some(index.saturating_add(volume.kind.first_cluster_number()))
 }
 
 fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
@@ -187,6 +208,30 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
                     } else {
                         "LFN checksum bound to the original 8.3 name"
                     },
+                ));
+            }
+        }
+        fsx::ext4::SOURCE_INODE | fsx::ext4::SOURCE_JOURNAL => {
+            checks.push(ValidationCheck::new(
+                "inode_checksum",
+                Some(true),
+                "inode checksum verified where the volume has metadata_csum; mismatching inodes skipped",
+            ));
+            checks.push(ValidationCheck::new(
+                "block_map",
+                Some(
+                    !entry
+                        .notes
+                        .iter()
+                        .any(|n| n == fsx::ext4::NOTE_MAP_INCOMPLETE),
+                ),
+                "extent tree or block pointers checked against the volume and the walk limits",
+            ));
+            if entry.notes.iter().any(|n| n == fsx::ext4::NOTE_EXTENT_CSUM) {
+                checks.push(ValidationCheck::new(
+                    "extent_checksum",
+                    Some(false),
+                    "an extent tree block checksum does not match",
                 ));
             }
         }
@@ -231,12 +276,19 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
             None,
             "runlist and bytes read through a Volume Shadow Copy snapshot, as the volume stood when the snapshot was taken",
         )),
+        fsx::ext4::SOURCE_JOURNAL => checks.push(ValidationCheck::new(
+            "history_source",
+            None,
+            "block map and size read from a copy of the inode kept in the ext journal; the copy may describe an earlier version of the file",
+        )),
         _ => {}
     }
     if entry.is_fat_source()
         || entry.metadata_source == "ntfs_deleted_mft"
         || entry.metadata_source == fsx::ntfs::LOGFILE_SOURCE
         || entry.metadata_source == crate::fs::exfat::METADATA_SOURCE
+        || entry.metadata_source == fsx::ext4::SOURCE_INODE
+        || entry.metadata_source == fsx::ext4::SOURCE_JOURNAL
     {
         if entry.allocation_unknown {
             checks.push(ValidationCheck::new(
@@ -438,6 +490,10 @@ fn deleted_entries_for_volume(
     match catch_unwind(AssertUnwindSafe(|| {
         fsx::deleted_entries_for(&volume_ctx, volume, ctx.limits)
     })) {
+        Ok(Ok(deleted)) if volume.kind.is_ext() => {
+            push_ext_scan_warnings(&deleted.scan, state);
+            Some(deleted.entries)
+        }
         Ok(Ok(deleted)) => {
             state.stats.mft_scanned = state
                 .stats
@@ -1110,7 +1166,7 @@ fn append_metadata_pass_warnings(state: &mut MetadataPassState<'_>, max_candidat
     }
 }
 
-/// Recover deleted FAT, exFAT and NTFS entries and turn them into report rows.
+/// Recover deleted FAT, exFAT, NTFS and ext entries and turn them into report rows.
 ///
 /// The pass is deliberately additive: it never rewrites results from the normal
 /// scan, and metadata alone never promotes a file to `verified`.

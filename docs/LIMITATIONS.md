@@ -7,14 +7,26 @@ behind it where one exists.
 
 ## Filesystems and containers
 
-- **Filesystems.** Only FAT12, FAT16, FAT32, exFAT and NTFS allocation
-  metadata is read. ext4, APFS, HFS+, XFS, Btrfs and other filesystems are not
-  parsed: such a volume (or one Lazare cannot parse) is scanned raw with the
+- **Filesystems.** Only FAT12, FAT16, FAT32, exFAT, NTFS, ext2, ext3 and ext4
+  allocation metadata is read. APFS, HFS+, XFS, Btrfs and other filesystems
+  are not parsed: such a volume (or one Lazare cannot parse) is scanned raw with the
   warning `FS_DETECTION_FAILED`, which includes live files. An unpartitioned
   volume is recognised as foreign only by its signature (ext2/3/4, XFS,
   Btrfs, HFS+, APFS, ReFS, ISO 9660, LUKS or BitLocker); anything else with no
   partition table is treated as raw data and gets the note
   `NO_FILESYSTEM_FOUND`.
+- **ext2/3/4.** A volume with an external journal device, or whose journal
+  needs replay but cannot be read, is read as last written, and the report
+  says so. Encrypted files are skipped, and so are directories with inline
+  data or encryption when names are gathered. The Linux kernel clears a
+  deleted file's block map and size, so `--recover metadata` finds such a
+  file only while the journal still holds an older copy of its inode; on ext2,
+  which has no journal, kernel deletions leave nothing to read and the file
+  can only be carved. A deletion made with `debugfs` keeps the map and is
+  read from the inode table. Through a backup superblock, a group whose only
+  descriptor is the stale backup and says the group was never used counts as
+  in use. The readers were checked against volumes made by `mke2fs` 1.47 and
+  written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
 - **Tested writers.** The FAT12/16 and exFAT readers were verified against
   `mkfs.fat`, `fsck.exfat`, `dump.exfat` and Lazare's own fixture writers, and
   NTFS against ntfs-3g volumes; volumes written by other implementations have

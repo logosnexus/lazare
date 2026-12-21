@@ -1,7 +1,7 @@
 <p align="center">
   <a href="https://github.com/logosnexus/lazare">
     <img src="docs/assets/lazare-banner.svg" width="100%"
-         alt="Lazare: filesystem-aware file carving and deleted-file recovery for digital forensics. Recovers JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR from FAT, exFAT, NTFS, E01, VHD and VMDK images.">
+         alt="Lazare: filesystem-aware file carving and deleted-file recovery for digital forensics. Recovers JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR from FAT, exFAT, NTFS, ext2/3/4, E01, VHD and VMDK images.">
   </a>
 </p>
 
@@ -33,7 +33,7 @@
 tool for **digital forensics and incident response (DFIR)**, written in Rust.
 It finds JPEG, PNG, PDF, Word (DOCX), Excel (XLSX), PowerPoint (PPTX), SQLite,
 MP4, ZIP and RAR files by their signatures, proves each candidate with a structural validator, and, on FAT,
-exFAT and NTFS volumes, scans only the **unallocated space** where deleted
+exFAT, NTFS and ext2/3/4 volumes, scans only the **unallocated space** where deleted
 files live. A run can also write a JSON or CSV report (`--json-report`,
 `--csv-report`) and a SHA-256 manifest (`--manifest`) that record what was
 carved, how it was validated and what was not scanned.
@@ -52,9 +52,10 @@ carved, how it was validated and what was not scanned.
   OOXML main part of DOCX/XLSX/PPTX, SQLite header and page count, MP4 boxes
   and sample tables, RAR blocks and header CRCs. Accidental
   `FF D8 FF` or `%PDF-` bytes in free space are rejected.
-- **Filesystem-aware.** FAT12/16/32, exFAT and NTFS allocation maps
-  (FAT, allocation bitmap, `$Bitmap`) limit the scan to free clusters, inside
-  MBR or GPT partitions, with backup boot sectors when sector 0 is wiped.
+- **Filesystem-aware.** FAT12/16/32, exFAT, NTFS and ext2/3/4 allocation
+  maps (FAT, allocation bitmap, `$Bitmap`, ext block bitmaps) limit the scan
+  to free clusters, inside MBR or GPT partitions, with backup boot sectors and
+  superblocks when the primary one is wiped.
 - **Forensic containers and devices.** Reads raw/dd, split raw (`.001`),
   EnCase E01 segment sets, VHD, VMDK, stdin and physical devices, and
   `lazare image` writes raw or E01 copies with a map of unreadable ranges.
@@ -187,7 +188,7 @@ Every command, option and exit code is described in the
 
 | Input | Support |
 |---|---|
-| Filesystems | FAT12, FAT16, FAT32, exFAT, NTFS (including `$ATTRIBUTE_LIST`); other filesystems are scanned raw |
+| Filesystems | FAT12, FAT16, FAT32, exFAT, NTFS (including `$ATTRIBUTE_LIST`), ext2, ext3, ext4 (the journal is replayed in memory); other filesystems are scanned raw |
 | Partitioning | MBR, GPT, superfloppy (no partition table), gaps between partitions |
 | Containers | Raw/dd, split raw (`.001`, `.002`, …), EnCase E01 (`.E01` … `.ZZZ`), VHD (fixed and dynamic), VMDK (flat and sparse), stdin |
 | Devices | `/dev/sdX` on Linux, `\\.\PhysicalDriveN` and `\\.\X:` on Windows (with `lazare image` and `scan`) |
