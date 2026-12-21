@@ -481,3 +481,280 @@ fn d396_the_cli_scans_free_space_and_recovers_by_metadata() {
         "{carved}"
     );
 }
+
+/// D-484: the internal log of a fixture, as (first byte, 512-byte blocks).
+fn log_area(bytes: &[u8]) -> (usize, usize) {
+    let be32 = |at: usize| u64::from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()));
+    let be64 = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
+    let (block, ag_blocks, ag_log) = (be32(4), be32(84), u32::from(bytes[124]));
+    let start = be64(48);
+    let (ag, agbno) = (start >> ag_log, start & ((1 << ag_log) - 1));
+    let at = (ag * ag_blocks + agbno) * block;
+    (
+        usize::try_from(at).unwrap(),
+        usize::try_from(be32(96) * block / 512).unwrap(),
+    )
+}
+
+/// Rewrite the log of `bytes` so every block is a data block of `cycle`.
+fn stamp_log(bytes: &mut [u8], from: usize, to: usize, cycle: u32) {
+    let (at, _) = log_area(bytes);
+    for block in from..to {
+        let b = &mut bytes[at + block * 512..at + (block + 1) * 512];
+        b.fill(0);
+        b[..4].copy_from_slice(&cycle.to_be_bytes());
+    }
+}
+
+/// A one-data-block log record at `block`: its header there, its operation
+/// header (with `flags`) in the block after, which wraps to the log's start.
+fn log_record(bytes: &mut [u8], block: usize, cycle: u32, flags: u8) {
+    let (at, blocks) = log_area(bytes);
+    let h = at + block * 512;
+    bytes[h..h + 512].fill(0);
+    bytes[h..h + 4].copy_from_slice(&0xFEED_BABE_u32.to_be_bytes());
+    bytes[h + 4..h + 8].copy_from_slice(&cycle.to_be_bytes());
+    bytes[h + 8..h + 12].copy_from_slice(&2u32.to_be_bytes());
+    bytes[h + 12..h + 16].copy_from_slice(&512u32.to_be_bytes());
+    let lsn = (u64::from(cycle) << 32) | block as u64;
+    bytes[h + 16..h + 24].copy_from_slice(&lsn.to_be_bytes());
+    bytes[h + 24..h + 32].copy_from_slice(&lsn.to_be_bytes());
+    bytes[h + 40..h + 44].copy_from_slice(&1u32.to_be_bytes());
+    bytes[h + 320..h + 324].copy_from_slice(&32768u32.to_be_bytes());
+    let data = (block + 1) % blocks;
+    let d = at + data * 512;
+    bytes[d..d + 512].fill(0);
+    let data_cycle = if data == 0 { cycle + 1 } else { cycle };
+    bytes[d..d + 4].copy_from_slice(&data_cycle.to_be_bytes());
+    bytes[d + 8] = 0xAA;
+    bytes[d + 9] = flags;
+}
+
+fn log_state(bytes: Vec<u8>) -> String {
+    let src = MemSource::new(bytes);
+    fs::detect(&src, src.len(), None, None).unwrap().details["log"].clone()
+}
+
+#[test]
+fn d484_a_hole_left_by_an_unfinished_write_is_the_log_head() {
+    // Cycle 2 has overwritten the log up to block 200, but block 100 still
+    // holds cycle 1: the write there never finished, so the head is block
+    // 100 and the newest record before it, a transaction, means the volume
+    // needs recovery. An unmount record later in cycle 2 does not count,
+    // since the log stops at the hole.
+    let mut bytes = image("xfs_v5");
+    let (_, blocks) = log_area(&bytes);
+    stamp_log(&mut bytes, 0, blocks, 1);
+    stamp_log(&mut bytes, 0, 200, 2);
+    for block in (0..100).step_by(2) {
+        log_record(&mut bytes, block, 2, 0);
+    }
+    for block in (102..198).step_by(2) {
+        log_record(&mut bytes, block, 2, 0);
+    }
+    log_record(&mut bytes, 198, 2, 0x20);
+    stamp_log(&mut bytes, 100, 101, 1);
+    stamp_log(&mut bytes, 101, 102, 2);
+    assert!(log_state(bytes).contains("needs recovery"));
+}
+
+#[test]
+fn d484_an_unmount_record_that_wraps_round_the_log_is_clean() {
+    // The last record's header is the log's last block and its body the
+    // first, written in the next cycle: the head is block 1.
+    let mut bytes = image("xfs_v5");
+    let (_, blocks) = log_area(&bytes);
+    stamp_log(&mut bytes, 0, blocks, 2);
+    for block in (1..blocks - 1).step_by(2) {
+        log_record(&mut bytes, block, 2, 0);
+    }
+    log_record(&mut bytes, blocks - 1, 2, 0x20);
+    assert!(log_state(bytes.clone()).contains("clean"), "unmount record");
+    // The same layout ending in a transaction needs recovery.
+    log_record(&mut bytes, blocks - 1, 2, 0);
+    assert!(log_state(bytes).contains("needs recovery"));
+}
+
+#[test]
+fn d484_an_unmount_record_that_does_not_end_at_the_head_is_not_clean() {
+    // The head lies one block past the end of the unmount record: whatever
+    // came after it was written.
+    let mut bytes = image("xfs_v5");
+    let (_, blocks) = log_area(&bytes);
+    stamp_log(&mut bytes, 0, blocks, 1);
+    stamp_log(&mut bytes, 0, 11, 2);
+    for block in (0..8).step_by(2) {
+        log_record(&mut bytes, block, 2, 0);
+    }
+    log_record(&mut bytes, 8, 2, 0x20);
+    assert!(!log_state(bytes).contains("internal, clean"));
+}
+
+#[test]
+fn d482_a_feature_that_moves_what_the_reader_reads_is_refused() {
+    let clean = image("xfs_v5");
+    let incompat = u32::from_be_bytes(clean[216..220].try_into().unwrap());
+    // File range exchange and parent pointers leave every structure the
+    // reader uses where it was; the metadata directory tree and zoned
+    // realtime devices do not.
+    for (flag, accepted, name) in [
+        (0x40, true, "exchange"),
+        (0x80, true, "parent"),
+        (0x100, false, "metadir"),
+        (0x200, false, "zoned"),
+    ] {
+        let mut bytes = clean.clone();
+        bytes[216..220].copy_from_slice(&(incompat | flag).to_be_bytes());
+        reseal_superblock(&mut bytes);
+        let info = fs::xfs::parse_fuzz(&bytes);
+        assert_eq!(info.is_some(), accepted, "{name}");
+        if let Some(info) = info {
+            assert!(info.details["features"].contains(name), "{name}");
+        }
+    }
+}
+
+#[test]
+fn d481_a_truncated_volume_counts_only_the_free_space_it_holds() {
+    let full = image("xfs_v5");
+    let src = MemSource::new(full.clone());
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let group = usize::try_from(detail(&info, "ag_blocks") * info.cluster_size).unwrap();
+    // Cut the image half-way through the first group: the second group
+    // starts past its end, and the free runs of the first stop at the cut.
+    let bytes = full[..group / 2].to_vec();
+    let src = MemSource::new(bytes);
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let free_bytes: u64 = info.free_extents.iter().map(|e| e.len).sum();
+    assert!(free_bytes > 0);
+    assert_eq!(free_bytes, info.free_clusters * info.cluster_size);
+    assert!(info.free_clusters <= info.total_clusters);
+    assert!(
+        info.details["warning"].contains("1 allocation group(s) past the end of the image"),
+        "{:?}",
+        info.details
+    );
+}
+
+#[test]
+fn d481_a_huge_group_count_on_a_tiny_image_is_counted_once() {
+    // A 512-byte version 4 superblock that declares 2^20 groups of 64
+    // blocks: every group but the first starts past the image.
+    let mut bytes = image("xfs_v4")[..512].to_vec();
+    let mut put = |at: usize, raw: &[u8]| bytes[at..at + raw.len()].copy_from_slice(raw);
+    put(4, &512u32.to_be_bytes());
+    put(8, &(1u64 << 26).to_be_bytes());
+    put(84, &64u32.to_be_bytes());
+    put(88, &(1u32 << 20).to_be_bytes());
+    put(102, &512u16.to_be_bytes());
+    put(104, &256u16.to_be_bytes());
+    put(106, &2u16.to_be_bytes());
+    put(120, &[9, 9, 8, 1, 6]);
+    put(192, &[0]);
+    let started = std::time::Instant::now();
+    let info = fs::xfs::parse_fuzz(&bytes).expect("the geometry is valid");
+    assert!(
+        info.details["warning"].contains(&format!(
+            "{} allocation group(s) past the end",
+            (1 << 20) - 1
+        )),
+        "{:?}",
+        info.details
+    );
+    assert!(fs::xfs::deleted_entries_fuzz(&bytes, &fs::DEFAULT_METADATA_LIMITS).is_empty());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+fn scan_with(bytes: Vec<u8>, limits: &fs::MetadataLimits) -> fs::DeletedEntries {
+    let src = MemSource::new(bytes);
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let ctx = fs::VolumeCtx {
+        source: &src,
+        offset: info.offset,
+        max_len: info.length,
+        partition_index: None,
+        partition_type: None,
+        reads: Default::default(),
+        fat: None,
+    };
+    fs::deleted_entries_for(&ctx, &info, limits).unwrap()
+}
+
+#[test]
+fn d480_the_inode_scan_ends_at_the_cap_and_counts_every_group_it_left() {
+    let bytes = image("xfs_v5");
+    let src = MemSource::new(bytes.clone());
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let per_block = info.cluster_size / detail(&info, "inode_size");
+    let second_group = detail(&info, "ag_blocks") * per_block;
+    // One candidate is the cap: the scan ends in the first group, and the
+    // second group, never reached, counts as unscanned in full.
+    let limits = fs::MetadataLimits {
+        max_candidates: 1,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let found = scan_with(bytes.clone(), &limits);
+    assert!(
+        found.scan.mft_unscanned >= second_group,
+        "{} < {second_group}",
+        found.scan.mft_unscanned
+    );
+    // So does the scan budget.
+    let limits = fs::MetadataLimits {
+        max_mft_scan_bytes: 512,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let found = scan_with(bytes, &limits);
+    assert_eq!(found.scan.mft_scanned, 1);
+    assert!(found.scan.mft_unscanned >= second_group);
+}
+
+#[test]
+fn d480_an_inode_record_whose_chunk_lies_outside_its_group_is_skipped() {
+    let mut bytes = image("xfs_v5");
+    let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    let src = MemSource::new(bytes.clone());
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let block = usize::try_from(info.cluster_size).unwrap();
+    // Group 0's AGI names the root of its inode tree, here a single leaf.
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    assert_eq!(be32(&bytes, 1024 + 24), 1, "a one-level inode tree");
+    let leaf = usize::try_from(be32(&bytes, 1024 + 20)).unwrap() * block;
+    let record = leaf + 56;
+    let free_count = u64::from(bytes[record + 7]);
+    assert!(free_count > 0);
+    // Move its first record's chunk past the end of the group: its inode
+    // numbers would then name inodes of the next group.
+    let ag_inodes = u32::try_from(detail(&info, "ag_blocks") * 8).unwrap();
+    let start = be32(&bytes, record) + ag_inodes;
+    bytes[record..record + 4].copy_from_slice(&start.to_be_bytes());
+    bytes[leaf + 52..leaf + 56].fill(0);
+    let sum = crc32c(&bytes[leaf..leaf + block]);
+    bytes[leaf + 52..leaf + 56].copy_from_slice(&sum.to_le_bytes());
+    let damaged = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(
+        damaged.scan.mft_scanned as u64,
+        clean.scan.mft_scanned as u64 - free_count
+    );
+}
+
+#[test]
+fn d485_files_of_a_volume_with_a_realtime_section_are_unsupported() {
+    let mut bytes = image("xfs_v5");
+    bytes[16..24].copy_from_slice(&4096u64.to_be_bytes()); // sb_rblocks
+    reseal_superblock(&mut bytes);
+    let found = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
+    assert!(!found.entries.is_empty());
+    for entry in &found.entries {
+        assert!(entry.unsupported, "{:?}", entry.name);
+        assert!(
+            entry.notes.iter().any(|n| n == "xfs_realtime_volume"),
+            "{:?}",
+            entry.notes
+        );
+    }
+}

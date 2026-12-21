@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 use superblock::{Superblock, SUPERBLOCK_LEN};
 
 pub use recover::{
-    deleted_entries, deleted_entries_fuzz, NOTE_BTREE_MAP, NOTE_MAP_INCOMPLETE,
-    NOTE_SIZE_FROM_EXTENTS, SOURCE_INODE,
+    deleted_entries, deleted_entries_fuzz, NOTE_BTREE_MAP, NOTE_MAP_INCOMPLETE, NOTE_NAME_LOW_BITS,
+    NOTE_REALTIME, NOTE_SIZE_FROM_EXTENTS, SOURCE_INODE,
 };
 
 pub(crate) fn be16(buf: &[u8], at: usize) -> u16 {
@@ -169,6 +169,12 @@ fn details(
             stats.groups_unreadable
         ));
     }
+    if stats.groups_past_end > 0 {
+        warnings.push(format!(
+            "{} allocation group(s) past the end of the image counted as in use",
+            stats.groups_past_end
+        ));
+    }
     if stats.free_count_mismatch > 0 {
         warnings.push(format!(
             "{} allocation group(s) whose free count differs from the free-space tree",
@@ -186,7 +192,7 @@ pub fn parse(ctx: &VolumeCtx<'_>) -> Result<FsInfo> {
     let volume = Volume::open(ctx)?;
     let sb = &volume.sb;
     let (free, stats) = space::free_space(&volume)?;
-    let free_extents = space::byte_extents(&volume, &free)?;
+    let (free_extents, free_blocks) = space::byte_extents(&volume, &free)?;
     let log = log::state(&volume);
     let declared = sb.blocks.saturating_mul(sb.block_size);
     let mut details = details(&volume, &stats, &log);
@@ -207,7 +213,7 @@ pub fn parse(ctx: &VolumeCtx<'_>) -> Result<FsInfo> {
         cluster_size: sb.block_size,
         data_start: ctx.offset,
         total_clusters: sb.blocks,
-        free_clusters: stats.free_blocks,
+        free_clusters: free_blocks,
         free_extents,
         partition_index: ctx.partition_index,
         partition_type: ctx.partition_type.clone(),

@@ -12,6 +12,7 @@ pub const SUPERBLOCK_LEN: usize = 512;
 pub const CRC_AT: usize = 224;
 
 const VERSION_NUMBITS: u16 = 0x000f;
+const VERSION_LOGV2: u16 = 0x0400;
 const VERSION_DIRV2: u16 = 0x2000;
 const VERSION_MOREBITS: u16 = 0x8000;
 const FEATURES2_FTYPE: u32 = 0x200;
@@ -22,10 +23,23 @@ const INCOMPAT_META_UUID: u32 = 0x4;
 pub const INCOMPAT_BIGTIME: u32 = 0x8;
 pub const INCOMPAT_NEEDSREPAIR: u32 = 0x10;
 pub const INCOMPAT_NREXT64: u32 = 0x20;
-/// Every incompatible feature whose layout this reader knows (D-385). The
-/// others may move what it reads, so the volume is refused, as a kernel that
+/// File range exchange: only adds log items, which are not replayed.
+const INCOMPAT_EXCHANGE: u32 = 0x40;
+/// Parent pointers: extended attributes, which are not read.
+const INCOMPAT_PARENT: u32 = 0x80;
+/// Every incompatible feature this reader handles (D-385, D-482): those that
+/// change what it reads, and two that leave it as it was. The others, among
+/// them the metadata directory tree (0x100) and zoned realtime devices
+/// (0x200), move what it reads, so the volume is refused, as a kernel that
 /// does not know a feature refuses to mount it.
-const INCOMPAT_KNOWN: u32 = 0x3ff;
+const INCOMPAT_KNOWN: u32 = INCOMPAT_FTYPE
+    | INCOMPAT_SPINODES
+    | INCOMPAT_META_UUID
+    | INCOMPAT_BIGTIME
+    | INCOMPAT_NEEDSREPAIR
+    | INCOMPAT_NREXT64
+    | INCOMPAT_EXCHANGE
+    | INCOMPAT_PARENT;
 
 /// Feature names as `xfs_info` prints them, for the report's details.
 const INCOMPAT_NAMES: &[(u32, &str)] = &[
@@ -35,10 +49,8 @@ const INCOMPAT_NAMES: &[(u32, &str)] = &[
     (INCOMPAT_BIGTIME, "bigtime"),
     (INCOMPAT_NEEDSREPAIR, "needsrepair"),
     (INCOMPAT_NREXT64, "nrext64"),
-    (0x40, "exchange"),
-    (0x80, "parent"),
-    (0x100, "metadir"),
-    (0x200, "zoned"),
+    (INCOMPAT_EXCHANGE, "exchange"),
+    (INCOMPAT_PARENT, "parent"),
 ];
 const RO_COMPAT_NAMES: &[(u32, &str)] = &[
     (0x1, "finobt"),
@@ -76,6 +88,8 @@ pub struct Superblock {
     pub v5: bool,
     pub ftype: bool,
     pub dirv2: bool,
+    /// Version 2 log records (always on a version 5 volume).
+    pub log_v2: bool,
     pub incompat: u32,
     pub ro_compat: u32,
 }
@@ -211,6 +225,7 @@ impl Superblock {
                 features2 & FEATURES2_FTYPE != 0
             },
             dirv2: v5 || version & VERSION_DIRV2 != 0,
+            log_v2: v5 || version & VERSION_LOGV2 != 0,
             incompat,
             ro_compat: if v5 { be32(raw, 212) } else { 0 },
         })
@@ -258,6 +273,23 @@ impl Superblock {
     /// Inode number of `agino` in group `ag`.
     pub fn inode_number(&self, ag: u64, agino: u64) -> u64 {
         (ag << (self.ag_block_log + self.inodes_per_block_log)) | agino
+    }
+
+    /// True when inode chunk `agino` of group `ag` (64 inodes from it) lies
+    /// after the group's header sectors and inside the group, as the
+    /// kernel's `xfs_verify_agino` requires of an inode tree record (D-480).
+    pub fn chunk_fits(&self, ag: u64, agino: u64) -> bool {
+        let first_block = (4 * self.sector_size).div_ceil(self.block_size);
+        let last = agino.saturating_add(63) >> self.inodes_per_block_log;
+        agino >> self.inodes_per_block_log >= first_block && last < self.ag_len(ag)
+    }
+
+    /// True when some inode number needs more than 32 bits, so the low half
+    /// of a number does not say which inode it is (D-483).
+    pub fn wide_inodes(&self) -> bool {
+        let agino_bits = self.ag_block_log + self.inodes_per_block_log;
+        let last = self.inode_number(self.ag_count.saturating_sub(1), (1u64 << agino_bits) - 1);
+        last > u64::from(u32::MAX)
     }
 
     pub fn has(&self, incompat: u32) -> bool {
