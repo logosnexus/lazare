@@ -7747,3 +7747,120 @@ small `mke2fs` images.
 `lazare scan` on an ext4 image reports the volume, scans its free space by
 default and, with `--recover=metadata`, writes every deleted file of the
 fixture byte for byte under its original name in the report.
+
+## D-384. Read XFS volumes (2026-12-20)
+
+Feature request (2026-12-20, James): XFS, in its own branch after ext4. XFS
+was scanned raw, so live files were carved again and nothing was known of
+deleted ones. The superblock sits at byte 0 of the volume, so the probe tries
+`XFSB` before the ext probe at byte 1024, and the magic leaves the list of
+foreign signatures. The cluster is the filesystem block, numbered from 0 as
+the volume's block addresses are when the groups are laid end to end.
+
+## D-385. Validate the superblock before any read (2026-12-20)
+
+Every field that sizes a later read or allocation is checked against its log
+and its neighbours: the version (4 or 5), the block size (512 B to 64 KiB),
+the sector size (at most the block size), the inode size (256 to 2048 bytes,
+512 at least on version 5), the group size (at least 64 blocks), the group
+count (1 to 2^20), the data block count against the groups and the directory
+block size. A version 5 superblock must pass its CRC32C, and an unknown
+incompatible feature refuses the volume, as the kernel refuses it.
+
+## D-386. Walk every B+tree with bounds (2026-12-20)
+
+The free-space, inode and block-map trees share one walker. Before a record
+is used, each block is checked for its magic, its level against the parent's
+and its record count against the room in the block; on version 5 also its
+CRC32C, its own block number, the volume UUID and, for a block map, the
+owning inode. A block is read once (a visited set), at most nine levels are
+followed, and each walk has a block budget, sized from the group for the
+group trees and from the run-list cap for a block map.
+
+## D-387. Free space from the free-space trees and the free list (2026-12-20)
+
+Each group's AGF gives the root of the tree of free extents by block number;
+its records, plus the blocks on the group's free list, are the free space, as
+`xfs_db freesp` counts it. A group whose AGF, free list or tree fails a check,
+or whose runs overlap, is left out of the free map as a whole: its space is
+not scanned, and the details name how many groups were dropped. A group whose
+free count differs from its records is kept and named in a warning. The free extents match `xfs_db` on four
+fixtures: version 5 at 4 KiB and 1 KiB blocks, a fragmented volume and a
+version 4 volume.
+
+## D-388. Check the log, never replay it (2026-12-20)
+
+The newest log record is found by the cycle numbers of the log blocks and a
+backward search for a record header. A clean volume ends with a single
+unmount record. Anything else, an external log, or a log that cannot be read
+is named in the details, and a dirty log adds a warning: free space and
+deleted files are as last written to disk. Unlike ext (D-374), the XFS log
+holds logical changes, not block copies, so replaying it would need most of
+the kernel's recovery code; that is left out.
+
+## D-389. Freed inodes keep their extent records (2026-12-20)
+
+The kernel clears a freed inode's mode and size but leaves its fork, so the
+extent records stay in the inode's literal area until the slot is reused.
+Records are read from the start of the fork until a zero record; each must
+lie inside the volume and follow the one before in the file.
+
+## D-390. Freed inodes whose map is a B+tree (2026-12-20)
+
+A file with more extents than the inode holds keeps the root of a block-map
+tree in its fork. The format byte of a freed inode is not trusted, and the
+fork split is gone, so each possible root size is tried and one is accepted
+only when every child pointer leads to a block that passes the checks of
+D-386 with the inode as owner. The entry is noted `xfs_block_map_tree`, and
+`xfs_block_map_incomplete` when part of the tree could not be read.
+
+## D-391. Names from directory blocks (2026-12-20)
+
+Directory data blocks are found by walking the live directory tree from the
+root, breadth first, within the directory's size. Live entries name the
+inodes that are still in use. A removed entry becomes a free region whose tag
+and length overwrite the high four bytes of the inode number, so only the low
+32 bits survive; a name is kept for a freed inode whose number has those low
+bits. Within a merged free region the kernel writes the region's tag at each
+new end, so an entry is accepted when its tag points at itself or at the
+start of its region. Short-form directories inside an inode keep no removed
+names.
+
+## D-392. Find freed inodes through the inode trees (2026-12-20)
+
+Each group's AGI gives the root of its inode tree, whose records mark every
+free slot (sparse chunks included). Only those slots are read, within
+`max_mft_scan_bytes`, so a large volume is not read inode by inode, and the
+scan reports through the same warning codes as the `$MFT` scan when it is cut
+short. An inode that fails its checksum or its own number is counted as
+skipped. Entries have `metadata_source` `xfs_inode`.
+
+## D-393. A cleared size: run to the last block, then trim (2026-12-20)
+
+With the size gone, an entry runs to the end of its last block and carries
+the note `xfs_size_from_extents`. When the validator finds the end of the
+content before that, the metadata pass trims the entry to that end, so a
+recovered file is byte-exact rather than padded with the block's slack.
+
+## D-394. Blocks still free, a known head (2026-12-20)
+
+An entry is kept only when its first bytes are a known signature. Each of its
+blocks is checked in the free map: blocks in use count as overwritten, and a
+block in a group left out of the map (D-387) makes the allocation state
+unknown rather than free.
+
+## D-395. Hostile XFS volumes: tests and fuzz targets (2026-12-20)
+
+Tests cut each fixture at eleven lengths, flip bytes in 120 copies with a
+fixed seed (aimed at the group headers and the first 256 KiB), and set eight
+superblock fields to impossible values with the checksum kept right; each
+must parse or be refused without a panic, read nothing outside the image and
+finish in seconds. Two fuzz targets, `xfs_volume` (detection, free space and
+log) and `xfs_metadata` (deleted-file recovery), run with the others, seeded
+with the heads of the fixtures.
+
+## D-396. The CLI scans XFS volumes end to end (2026-12-20)
+
+`lazare scan` on an XFS image reports the volume, scans its free space by
+default and, with `--recover=metadata`, writes every deleted file of the
+fixture byte for byte, with the original name where its directory kept one.

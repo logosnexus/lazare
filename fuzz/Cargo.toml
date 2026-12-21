@@ -209,3 +209,17 @@ path = "fuzz_targets/ext4_metadata.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xfs_volume"
+path = "fuzz_targets/xfs_volume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xfs_metadata"
+path = "fuzz_targets/xfs_metadata.rs"
+test = false
+doc = false
+bench = false

@@ -9,7 +9,7 @@ fake footer and accepts any random bytes that happen to look like a header.
 Lazare keeps the speed of signature carving and adds three things:
 
 1. **Filesystem awareness.** It reads the allocation metadata of FAT, exFAT,
-   NTFS and ext2/3/4 volumes and searches only the free clusters, bounding each
+   NTFS, ext2/3/4 and XFS volumes and searches only the free clusters, bounding each
    candidate by the free extent it starts in.
 2. **Structural validation.** Each candidate is parsed by a format-specific
    validator and scored; most accidental matches are rejected.

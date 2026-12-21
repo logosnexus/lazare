@@ -5235,3 +5235,25 @@ locally without a finding.
 Not done: APFS (dropped), XFS (next branch), external journal devices,
 encrypted files.
 ```
+
+### XFS — D-384 to D-396 (2026-12-21, branch `feat/xfs`)
+
+```text
+Request: James, 2026-12-20, XFS in its own branch after ext4.
+Reader: D-384 detection at byte 0 before ext, D-385 superblock checks (V4
+and V5, CRC32C), D-386 one bounded B+tree walker, D-387 free space from the
+free-space trees and free lists (a failing group is dropped), D-388 log
+checked, never replayed.
+Recovery: D-389 freed inodes with extent records, D-390 freed inodes with a
+block map tree, D-391 names from directory free regions, D-392 freed slots
+from the inode trees, D-393 size from the last block then trimmed by the
+validator, D-394 known head and free-map check.
+Tests: tests/xfs.rs on five fixtures made by scripts/make_xfs_fixtures.sh
+(mkfs.xfs 6.6, Linux 6.18 kernel deletions, xfs_db freesp oracle):
+d387_* free space equals xfs_db and a damaged group is dropped, d385_* V4
+and hostile superblocks, d388_* dirty log, d389_* and d390_* deleted files
+byte-exact with names, d395_* truncated and mutated volumes, d396_* the
+CLI. Unit tests in src/fs/xfs/*. Fuzz targets xfs_volume and xfs_metadata
+(D-395), 90 s each locally without a finding.
+Not done: log replay, realtime devices, names in short-form directories.
+```

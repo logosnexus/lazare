@@ -39,6 +39,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unmounted, backup superblock when the primary is gone), and
   `--recover metadata` returns deleted files from the inode table and from
   older inode copies in the journal, with names from their directories.
+- XFS volumes (version 4 and 5) are read: their free space comes from the
+  free-space trees of each allocation group, the log is checked and a dirty
+  one is reported, and `--recover metadata` returns deleted files from freed
+  inodes that kept their extent records or block map tree, with names from
+  their directories.
 
 ### Fixed
 

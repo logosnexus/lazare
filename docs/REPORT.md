@@ -59,7 +59,7 @@ Lazare was built to address these three problems for three common formats — JP
 - EWF2/Ex01, encrypted E01, L01/Lx01, AFF, differencing VHD, ESX/COWD and
   compressed streamOptimized VMDK (classic E01, split raw, fixed/dynamic VHD and
   flat/sparse VMDK are supported read-only; see §6.4 item 10).
-- APFS, HFS+, XFS, Btrfs. (FAT12/FAT16, exFAT and ext2/3/4 are read by default, §3.17.)
+- APFS, HFS+, Btrfs. (FAT12/FAT16, exFAT, ext2/3/4 and XFS are read by default, §3.17.)
 - Reassembling a fragmented file by content alone beyond the opt-in stages.
   `--recover metadata` (§3.6b) reads the deleted file's NTFS runlist, which
   names every piece. The fragment-recovery stage in §3.6 joins two
@@ -1478,7 +1478,7 @@ On the test corpus, Lazare unallocated achieved a perfect 100/100 exact, 0 FP. T
 
 1. **Metadata-assisted fragmented file reassembly:** extend the two-fragment recovery stage by reading the deleted file's runlist from the MFT (NTFS) or directory entries (FAT32) when metadata remains, and measure recall/splice rate on fragmented profiles.
 2. **Additional formats:** HEIC, TIFF, DOCX, ZIP, MP4; prioritize formats with a clear structure.
-3. **File systems:** exFAT, FAT12, FAT16 and ext2/3/4 are read by default (verified against our own writers, `mkfs.fat`/`fsck.exfat` and `mke2fs`/`dumpe2fs` with the Linux kernel, not against volumes written by other implementations); APFS, HFS+, XFS and Btrfs are not supported.
+3. **File systems:** exFAT, FAT12, FAT16, ext2/3/4 and XFS are read by default (verified against our own writers, `mkfs.fat`/`fsck.exfat`, `mke2fs`/`dumpe2fs` and `mkfs.xfs`/`xfs_db` with the Linux kernel, not against volumes written by other implementations); APFS, HFS+ and Btrfs are not supported.
 4. **Broader container support:** add EWF2/Ex01, encrypted E01, L01,
    differencing VHD, ESX/COWD and compressed streamOptimized VMDK behind the
    same `ImageSource` interface, with real acquisition-tool interoperability
