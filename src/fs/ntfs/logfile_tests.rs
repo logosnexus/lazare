@@ -19,6 +19,7 @@ fn limits() -> LogLimits {
         max_ops: 1 << 16,
         max_op_bytes: 1 << 24,
         max_images: 1 << 12,
+        max_seen: 1 << 20,
     }
 }
 
@@ -249,14 +250,14 @@ fn coverage(image: &[u8]) -> u64 {
 #[test]
 fn a_deallocated_record_image_is_recovered() {
     let image = file_record(40, 3, true, &[data_attr(&[(500, 2), (900, 1)], 3 * 4096)]);
-    let log = build_log(
+    let mut log = build_log(
         &[
             (10, log_record(10, &init(40, &image))),
             (11, log_record(11, &dealloc(40, &image))),
         ],
         0,
     );
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     assert_eq!(parsed.stats.mft_ops, 2);
     assert_eq!(parsed.stats.bad_pages, 0);
     let images = replay(&parsed.ops, &geom(), &limits());
@@ -286,11 +287,11 @@ fn a_record_spanning_pages_is_read_whole() {
         record_offset: 0,
         attribute_offset: 0,
     };
-    let log = build_log(
+    let mut log = build_log(
         &[(19, log_record(19, &filler)), (20, first), (21, second)],
         0,
     );
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     assert_eq!(parsed.stats.records, 3);
     assert_eq!(parsed.stats.mft_ops, 2);
     assert_eq!(parsed.ops[0].redo.len(), RECORD);
@@ -302,7 +303,7 @@ fn a_torn_page_is_counted_not_parsed() {
     let image = file_record(42, 2, true, &[data_attr(&[(10, 1)], 4096)]);
     let mut log = build_log(&[(30, log_record(30, &dealloc(42, &image)))], 0);
     log[2 * PAGE + 1022] ^= 0xFF;
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     assert_eq!(parsed.stats.bad_pages, 1);
     assert!(parsed.ops.is_empty());
 }
@@ -337,7 +338,7 @@ fn truncated_mapping_pairs_are_restored_by_undo() {
         record_offset: 0x38,
         attribute_offset: 0,
     };
-    let log = build_log(
+    let mut log = build_log(
         &[
             (50, log_record(50, &shrink)),
             (51, log_record(51, &mapping)),
@@ -345,7 +346,7 @@ fn truncated_mapping_pairs_are_restored_by_undo() {
         ],
         0,
     );
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     let images = replay(&parsed.ops, &geom(), &limits());
     let replayed = images
         .iter()
@@ -377,7 +378,7 @@ fn forward_replay_keeps_the_most_complete_version() {
         record_offset: 0x38,
         attribute_offset: 0,
     };
-    let log = build_log(
+    let mut log = build_log(
         &[
             (60, log_record(60, &init(44, &small))),
             (61, log_record(61, &grow)),
@@ -385,7 +386,7 @@ fn forward_replay_keeps_the_most_complete_version() {
         ],
         0,
     );
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     let images = replay(&parsed.ops, &geom(), &limits());
     let best = images
         .iter()
@@ -408,14 +409,14 @@ fn a_deleted_data_attribute_is_kept_on_its_own() {
         record_offset: 0x38,
         attribute_offset: 0,
     };
-    let log = build_log(
+    let mut log = build_log(
         &[
             (70, log_record(70, &dealloc(45, &anchor))),
             (71, log_record(71, &delete)),
         ],
         0,
     );
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     let images = replay(&parsed.ops, &geom(), &limits());
     let alone = images
         .iter()
@@ -432,12 +433,12 @@ fn the_operation_bound_is_reported() {
     let records: Vec<(u64, Vec<u8>)> = (0..4)
         .map(|i| (80 + i, log_record(80 + i, &dealloc(47, &image))))
         .collect();
-    let log = build_log(&records, 0);
+    let mut log = build_log(&records, 0);
     let tight = LogLimits {
         max_ops: 2,
         ..limits()
     };
-    let parsed = parse_log(&log, &geom(), &tight);
+    let parsed = parse_log(&mut log, &geom(), &tight, &MetadataStop::default());
     assert_eq!(parsed.ops.len(), 2);
     assert!(parsed.stats.limited);
 }
@@ -448,7 +449,43 @@ fn garbage_yields_nothing() {
     let mut log = restart_page();
     log.extend(restart_page());
     log.extend((0..3 * PAGE).map(|i| (i * 31 % 251) as u8));
-    let parsed = parse_log(&log, &geom(), &limits());
+    let parsed = parse_log(&mut log, &geom(), &limits(), &MetadataStop::default());
     assert!(parsed.ops.is_empty());
     assert!(replay(&parsed.ops, &geom(), &limits()).is_empty());
+}
+
+// D-491: the LSN de-duplication set is bounded like the operations, and the
+// walk says it was cut short.
+#[test]
+fn d491_seen_set_is_bounded_and_reported() {
+    let image = file_record(42, 2, true, &[data_attr(&[(10, 1)], 4096)]);
+    let mut log = build_log(
+        &[
+            (30, log_record(30, &dealloc(42, &image))),
+            (31, log_record(31, &dealloc(43, &image))),
+            (32, log_record(32, &dealloc(44, &image))),
+        ],
+        0,
+    );
+    let tight = LogLimits {
+        max_seen: 1,
+        ..limits()
+    };
+    let parsed = parse_log(&mut log, &geom(), &tight, &MetadataStop::default());
+    assert!(parsed.stats.limited);
+    assert_eq!(parsed.stats.records, 1);
+}
+
+// D-496: a deadline already past stops the walk before its first page.
+#[test]
+fn d496_log_walk_polls_the_deadline() {
+    let image = file_record(42, 2, true, &[data_attr(&[(10, 1)], 4096)]);
+    let mut log = build_log(&[(30, log_record(30, &dealloc(42, &image)))], 0);
+    let stop = MetadataStop {
+        deadline: Some(std::time::Instant::now()),
+        interrupt: None,
+    };
+    let parsed = parse_log(&mut log, &geom(), &limits(), &stop);
+    assert!(parsed.stats.limited);
+    assert!(parsed.ops.is_empty());
 }

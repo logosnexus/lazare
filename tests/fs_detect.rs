@@ -306,3 +306,25 @@ fn d308_detection_reads_are_bounded_by_max_memory() {
         set.errors[0].reason
     );
 }
+
+/// D-493: a FAT32 root directory at cluster 0 or 1 (reserved entries) or past
+/// the data area could never be read; the volume is refused at detection
+/// instead of looking empty.
+#[test]
+fn d493_fat32_root_cluster_outside_the_data_area_is_refused() {
+    for root in [0u32, 1, 0x0FFF_FFF0] {
+        let mut volume = fat32_volume_sectors(2048);
+        volume[0x2C..0x30].copy_from_slice(&root.to_le_bytes());
+        let image = mbr_image(&[(2048, 0x0C, &volume)]);
+        let src = MemSource::new(image);
+        let set = fs::detect_all(&src, src.len()).unwrap();
+        assert!(set.volumes.is_empty(), "root {root}: {:?}", set.volumes);
+        assert!(
+            set.errors
+                .iter()
+                .any(|e| e.reason.contains("outside the data area")),
+            "root {root}: {:?}",
+            set.errors
+        );
+    }
+}
