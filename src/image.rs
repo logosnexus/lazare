@@ -142,6 +142,12 @@ pub(crate) fn record_unreadable_detail(
     detail: Option<&str>,
 ) {
     if let Ok(mut regions) = log.lock() {
+        if regions.len() >= MAX_LOGGED_REGIONS {
+            if let Some(last) = regions.last_mut() {
+                fold_into(last, offset, len);
+                return;
+            }
+        }
         if let Some(last) = regions.last_mut() {
             let contiguous = last
                 .offset
@@ -165,6 +171,46 @@ pub(crate) fn record_unreadable_detail(
         });
     }
 }
+
+/// D-538 (R1): most entries the unreadable-region log holds. Imaging stops
+/// past [`crate::imaging::MAX_REGIONS`] ranges, which is one fewer, so it
+/// still sees the overflow; a scan, which has no such stop, keeps reading and
+/// folds every further range into the last entry instead of growing the log
+/// without bound.
+pub(crate) const MAX_LOGGED_REGIONS: usize = (1 << 20) + 1;
+
+/// The reason of the entry that further ranges are folded into.
+pub(crate) const FOLDED_REASON: &str = "many_unreadable_ranges";
+
+/// Fold one more unreadable range into `last`, which then spans both. The
+/// span may include readable bytes between them, so the log errs towards
+/// calling bytes unreadable, never the other way. The detail counts the
+/// ranges folded in.
+fn fold_into(last: &mut UnreadableRegion, offset: u64, len: u64) {
+    let folded = if last.reason == FOLDED_REASON {
+        last.detail
+            .as_deref()
+            .and_then(|d| d.split_once(' '))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let start = last.offset.min(offset);
+    let end = last
+        .offset
+        .saturating_add(last.len)
+        .max(offset.saturating_add(len));
+    last.offset = start;
+    last.len = end - start;
+    last.reason = FOLDED_REASON.to_string();
+    last.detail = Some(format!(
+        "{} unreadable ranges folded into this entry, which spans them all, because the log keeps at most {MAX_LOGGED_REGIONS} entries",
+        folded.saturating_add(1)
+    ));
+}
+
+const _: () = assert!(MAX_LOGGED_REGIONS > crate::imaging::MAX_REGIONS);
 
 const READ_ERROR_SECTOR: u64 = 512;
 /// Largest sector size a source may report for the re-read loop.
@@ -1033,6 +1079,39 @@ pub(crate) fn ones_complement(buf: &[u8]) -> u32 {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d538_the_region_log_stops_growing_and_counts_what_it_folded() {
+        let log: RegionLog = Arc::default();
+        let total = MAX_LOGGED_REGIONS + 10;
+        for i in 0..total as u64 {
+            // Alternating reasons and gaps: nothing coalesces.
+            let reason = if i % 2 == 0 { "a" } else { "b" };
+            record_unreadable_detail(&log, i * 1024, 512, reason, None);
+        }
+        let regions = log.lock().unwrap();
+        assert_eq!(regions.len(), MAX_LOGGED_REGIONS);
+        let last = regions.last().unwrap();
+        assert_eq!(last.reason, FOLDED_REASON);
+        // The entry that was last before the overflow plus the ten after it.
+        assert!(
+            last.detail
+                .as_deref()
+                .unwrap()
+                .starts_with("11 unreadable ranges"),
+            "{:?}",
+            last.detail
+        );
+        let first_folded = (MAX_LOGGED_REGIONS as u64 - 1) * 1024;
+        assert_eq!(last.offset, first_folded);
+        assert_eq!(last.offset + last.len, (total as u64 - 1) * 1024 + 512);
+        // An earlier range folded in widens the entry backwards.
+        drop(regions);
+        record_unreadable_detail(&log, 0, 1, "a", Some("x"));
+        let regions = log.lock().unwrap();
+        assert_eq!(regions.len(), MAX_LOGGED_REGIONS);
+        assert_eq!(regions.last().unwrap().offset, 0);
+    }
 
     struct FailingSource {
         data: Vec<u8>,
