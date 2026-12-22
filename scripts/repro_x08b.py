@@ -17,6 +17,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from child_wait import exit_code, wait4_deadline
+
 SECTOR_BYTES = 512
 FLAT_SECTORS = 131_072  # 64 MiB sparse backing file
 ZERO_SECTORS = 1 << 40  # 512 TiB logical ZERO extent
@@ -34,6 +36,15 @@ def build_descriptor(work: Path, sectors: int) -> Path:
         "# The Disk Data Base\n#DDB\n"
     )
     return desc
+
+
+def child_timeout(args: argparse.Namespace) -> float:
+    """Seconds after which the child is killed (D-675): well past the limit
+    the scenario checks, so a slow runner still fails on `--max-seconds`
+    with its measurement, while a hang cannot block the gate."""
+    if getattr(args, "kill_after", None):
+        return float(args.kill_after)
+    return max(60.0, 4.0 * float(args.max_seconds))
 
 
 def run(lazare: Path, desc: Path, out: Path, report: Path, args: argparse.Namespace) -> tuple[int, float, float, int]:
@@ -61,15 +72,14 @@ def run(lazare: Path, desc: Path, out: Path, report: Path, args: argparse.Namesp
             os.execv(str(lazare), cmd)
         except BaseException:
             os._exit(127)
-    _, status, usage = os.wait4(pid, 0)
+    # D-675: a hung scan is killed at the deadline and fails, instead of
+    # hanging the gate.
+    status, usage, timed_out = wait4_deadline(pid, child_timeout(args))
     os.close(log_fd)
     elapsed = time.monotonic() - started
-    if os.WIFSIGNALED(status):
-        code = -os.WTERMSIG(status)
-    elif os.WIFEXITED(status):
-        code = os.WEXITSTATUS(status)
-    else:
-        code = 999
+    code = exit_code(status)
+    if timed_out:
+        print(f"killed after {elapsed:.1f} s: the scan did not finish", file=sys.stderr)
     if code not in (0, 1, 3):
         sys.stderr.write(log_path.read_text(errors="replace")[-800:])
     return code, elapsed, usage.ru_maxrss / 1024.0, int(log_path.stat().st_size)
@@ -83,6 +93,8 @@ def main() -> int:
     parser.add_argument("--rlimit-mib", type=int, default=1024)
     parser.add_argument("--max-rss-mib", type=int, default=128)
     parser.add_argument("--max-seconds", type=float, default=7.0)
+    parser.add_argument("--kill-after", type=float, default=None,
+                        help="kill a scan still running after this many seconds (default: max(60, 4 x --max-seconds))")
     args = parser.parse_args()
     lazare = args.lazare.resolve()
     if not lazare.is_file():

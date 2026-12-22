@@ -225,8 +225,22 @@ fn d576_schema_description_matches_what_schema_one_drops() {
     .unwrap();
     let description = schema["description"].as_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (v2_keys, v2_stats) = report_keys(dir.path(), "v2", &[]);
-    let (v1_keys, v1_stats) = report_keys(dir.path(), "v1", &["--report-schema", "1"]);
+    // D-681: the case options make the scan write case_id and examiner, so
+    // the check covers the keys only they produce.
+    let case = ["--case-number", "CASE-1", "--examiner", "Examiner"];
+    let (v2_keys, v2_stats) = report_keys(dir.path(), "v2", &case);
+    let v1_args: Vec<&str> = case
+        .iter()
+        .copied()
+        .chain(["--report-schema", "1"])
+        .collect();
+    let (v1_keys, v1_stats) = report_keys(dir.path(), "v1", &v1_args);
+    for key in ["case_id", "examiner"] {
+        assert!(
+            v2_keys.iter().any(|k| k == key),
+            "schema 2 report has no {key}"
+        );
+    }
     for key in v2_keys.iter().filter(|k| !v1_keys.contains(k)) {
         assert!(
             description.contains(key.as_str()),

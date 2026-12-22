@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -165,13 +166,36 @@ def check_vmhwm(name, result, limit, failures, notes):
     VmHWM is read from /proc; where there is no /proc it is a note.
     """
     peak = result.get("rss_peak_mib")
-    if not peak:
+    # D-673: 0.0 MiB is a measurement (and within any limit), not "missing".
+    if peak is None:
         if os.path.isdir("/proc/self"):
             failures.append(f"{name}: peak VmHWM was not measured")
         else:
             notes.append(f"{name}: VmHWM not measured (no /proc)")
     elif peak > limit:
         failures.append(f"{name}: VmHWM {peak} MiB > {limit} MiB")
+
+
+def self_check_reads(first, second, require, failures):
+    """Compare the self-check's two counted runs; return same_read_bytes.
+
+    D-671: a count that the counter should have taken but did not is a
+    failure, not "not measured": under --require-counter always, and whenever
+    either run reports the counter as OK.
+    """
+    same = same_read_bytes(first, second)
+    counter_ran = first.get("status") == "OK" or second.get("status") == "OK"
+    if same is None and (require or counter_ran):
+        failures.append(
+            "self-check: read bytes were not measured for both runs "
+            f"({first.get('read_bytes')} vs {second.get('read_bytes')})"
+        )
+    elif same is False:
+        failures.append(
+            "self-check: same binary reports different read bytes "
+            f"({first.get('read_bytes')} vs {second.get('read_bytes')})"
+        )
+    return same
 
 
 def counter_unavailable(name, result, require, failures, notes):
@@ -219,8 +243,40 @@ THRESHOLD_KEYS = {
 }
 
 
+# D-672: the keys whose value is a whole number, and the labels; every other
+# key ending in sha256 or digest is a hex digest and the rest are limits.
+INTEGER_KEYS = {
+    "schema", "size_mib", "candidates", "expected_files", "logical_bytes",
+    "container_bytes", "read_allowance_per_candidate",
+}
+LABEL_KEYS = {"name", "part", "baseline_commit"}
+
+
+def _value_error(table, key, value):
+    """Why `value` cannot be read as `[table] key`, or None."""
+    where = f"[{table}] {key}"
+    if key in LABEL_KEYS:
+        if not isinstance(value, str) or not value:
+            return f"{where} must be a non-empty string"
+    elif key.endswith(("sha256", "digest")):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            return f"{where} must be a 64-digit lower-case hex digest"
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):
+        return f"{where} must be a number"
+    elif key in INTEGER_KEYS and not isinstance(value, int):
+        return f"{where} must be a whole number"
+    elif value <= 0:
+        return f"{where} must be positive"
+    return None
+
+
 def threshold_errors(th):
-    """Unknown tables or keys, and pins that disagree with the gate's own."""
+    """Unknown, missing or mistyped tables and keys, and wrong pins.
+
+    D-672: every table and key that the gate reads is required, so deleting a
+    limit is an error (exit 2) instead of a silently skipped check or a
+    KeyError later in the run.
+    """
     errors = []
     for table, values in th.items():
         known = THRESHOLD_KEYS.get(table)
@@ -229,9 +285,23 @@ def threshold_errors(th):
             continue
         for key in sorted(set(values) - known):
             errors.append(f"[{table}] {key} is not read by the gate")
+    for table, known in THRESHOLD_KEYS.items():
+        values = th.get(table)
+        if not isinstance(values, dict):
+            if values is None:
+                errors.append(f"table [{table}] is missing")
+            continue
+        for key in sorted(known):
+            if key not in values:
+                errors.append(f"[{table}] {key} is missing")
+                continue
+            error = _value_error(table, key, values[key])
+            if error:
+                errors.append(error)
     for table, pinned in (("raw", RAW_SHA), ("e01", E01_SHA)):
-        value = th.get(table, {}).get("image_sha256")
-        if value != pinned:
+        values = th.get(table)
+        value = values.get("image_sha256") if isinstance(values, dict) else None
+        if value is not None and value != pinned:
             errors.append(f"[{table}] image_sha256 {value} != the gate's {pinned}")
     return errors
 
@@ -420,12 +490,7 @@ def main() -> int:
         cnt2 = count(a.lazare, fixture, st["size_mib"] * 1024 * 1024, args, fixture_sha)
         # D-562: two missing counts are not "identical"; only measured,
         # equal byte counts are.
-        same_reads = same_read_bytes(cnt, cnt2)
-        if same_reads is False:
-            failures.append(
-                "self-check: same binary reports different read bytes "
-                f"({cnt.get('read_bytes')} vs {cnt2.get('read_bytes')})"
-            )
+        same_reads = self_check_reads(cnt, cnt2, a.require_counter, failures)
         print(
             "SELF-CHECK: same binary digest identical=%s read bytes identical=%s wall ratio=%s"
             % (

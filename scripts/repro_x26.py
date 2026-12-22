@@ -18,6 +18,8 @@ import time
 import zlib
 from pathlib import Path
 
+from child_wait import exit_code, wait4_deadline
+
 
 def ones_complement(data: bytes) -> int:
     return (~sum(data)) & 0xFFFFFFFF
@@ -97,6 +99,15 @@ def build_split(work: Path, count: int) -> Path:
     return work / "disk.000000"
 
 
+def child_timeout(args: argparse.Namespace) -> float:
+    """Seconds after which the child is killed (D-675): well past the limit
+    the scenario checks, so a slow runner still fails on `--max-seconds`
+    with its measurement, while a hang cannot block the gate."""
+    if getattr(args, "kill_after", None):
+        return float(args.kill_after)
+    return max(60.0, 4.0 * float(args.max_seconds))
+
+
 def run_case(args: argparse.Namespace, image: Path, image_format: str) -> tuple[int, float, float, Path]:
     out = image.parent / f"out-{image.stem}"
     report = image.parent / f"report-{image.stem}.json"
@@ -123,15 +134,14 @@ def run_case(args: argparse.Namespace, image: Path, image_format: str) -> tuple[
             os.execv(cmd[0], cmd)
         except BaseException:
             os._exit(127)
-    _, status, usage = os.wait4(pid, 0)
+    # D-675: a hung scan is killed at the deadline and fails, instead of
+    # hanging the gate.
+    status, usage, timed_out = wait4_deadline(pid, child_timeout(args))
     os.close(log_fd)
     elapsed = time.monotonic() - started
-    if os.WIFSIGNALED(status):
-        code = -os.WTERMSIG(status)
-    elif os.WIFEXITED(status):
-        code = os.WEXITSTATUS(status)
-    else:
-        code = 999
+    code = exit_code(status)
+    if timed_out:
+        print(f"killed after {elapsed:.1f} s: the scan did not finish", file=sys.stderr)
     return code, elapsed, usage.ru_maxrss / 1024.0, log
 
 
@@ -159,6 +169,8 @@ def main() -> int:
     parser.add_argument("--rlimit-mib", type=int, default=1024)
     parser.add_argument("--max-rss-mib", type=int, default=128)
     parser.add_argument("--max-seconds", type=float, default=7.0)
+    parser.add_argument("--kill-after", type=float, default=None,
+                        help="kill a scan still running after this many seconds (default: max(60, 4 x --max-seconds))")
     parser.add_argument("--split-count", type=int, default=100_000)
     args = parser.parse_args()
     if not args.lazare.is_file():

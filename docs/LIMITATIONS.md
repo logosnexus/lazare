@@ -141,8 +141,8 @@ behind it where one exists.
   second stitch that also passes makes the first `suspect`. An interior entry
   of a stitched archive that the carver also found stays as its own row.
 - **Index-guided reassembly (`--recover index`, experimental).**
-  It needs a detected FAT32, exFAT or NTFS volume and looks only in its free
-  space. A ZIP entry stored without compression that crosses two or more
+  It needs a detected volume (any filesystem Lazare reads) and looks only in
+  its free space. A ZIP entry stored without compression that crosses two or more
   breaks cannot be placed (only its CRC-32 at the end could prove it); a
   deflated one can, because the inflater says where its data stops making
   sense. ZIP64 archives, a SQLite database whose page is larger than a
@@ -210,6 +210,12 @@ behind it where one exists.
   record is checked against today's `$Bitmap`; a shadow-copy record is read
   with its snapshot's data and is not. Only the newest bytes of `$UsnJrnl`,
   up to the work budget, are read.
+- **Metadata notes that keep exit code 0.** With `--verified-only`,
+  `--recover metadata` writes no rows, because deleted metadata cannot make a
+  file `verified` (`METADATA_VERIFIED_ONLY`); a deleted entry that uses a
+  feature Lazare does not read is kept as a `partial` row with
+  `validity_reason: unsupported` (`METADATA_UNSUPPORTED`). Both are listed in
+  `warnings[]`, but neither makes the run incomplete.
 - **The extent-end hint is a heuristic.** `PARTIAL_AT_EXTENT_END` fires only
   when the analyzer read the carve to the end of its free extent. A carve that
   stopped earlier for another reason, such as a PNG whose decode ended before
@@ -230,7 +236,15 @@ behind it where one exists.
   large or very fragmented volume can need a larger value; it is then
   reported as not parsed. A `--resume` session file may take at most a
   quarter of the pool, and the candidates it keeps another quarter. Files
-  added by fragment recovery are not charged to the pool.
+  added by fragment recovery, index-guided reassembly and custom signatures
+  are charged with the other kept records after each of those stages.
+- **Scale.** A split image keeps every segment file open for the whole run,
+  so a set with more segments than the process may hold open fails to open.
+  Carved files are written one at a time through one 64 KiB write buffer.
+  The JSON report is built whole in memory before it is written (it is
+  outside `--max-memory`, as above). The list of unreadable ranges keeps at
+  most 1,048,577 entries whatever `--max-memory` is; further ranges are folded
+  into the last one.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the

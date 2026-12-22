@@ -247,25 +247,65 @@ const DEVELOPER_DOCS: &[&str] = &[
     "docs/VALIDATION.md",
 ];
 
+/// D-678: the Markdown documents at the root and in `docs/` that the
+/// repository holds. In a git checkout that is git's file list, so a
+/// transient file such as a working review left at the root does not fail
+/// the check; outside one (a source package, git missing) it is the
+/// directory listing.
+fn markdown_documents(root: &Path) -> Vec<String> {
+    let in_scope = |name: &str| {
+        let Some(stem) = name.strip_suffix(".md") else {
+            return false;
+        };
+        let stem = stem.strip_prefix("docs/").unwrap_or(stem);
+        !stem.is_empty() && !stem.contains('/')
+    };
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--", "*.md"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .filter(|name| in_scope(name) && root.join(name).is_file())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut found = if tracked.is_empty() {
+        let mut listed = Vec::new();
+        for dir in ["", "docs"] {
+            let Ok(entries) = fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_file() && path.extension().is_some_and(|e| e == "md") {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    listed.push(if dir.is_empty() {
+                        name
+                    } else {
+                        format!("{dir}/{name}")
+                    });
+                }
+            }
+        }
+        listed
+    } else {
+        tracked
+    };
+    found.sort();
+    found
+}
+
 /// D-574: every Markdown document at the root and in `docs/` is in exactly
 /// one of the two lists, so a new page is never left out of the check.
 #[test]
 fn d574_every_document_is_a_user_or_developer_document() {
-    let mut found = Vec::new();
-    for dir in ["", "docs"] {
-        for entry in fs::read_dir(root().join(dir)).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "md") {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                found.push(if dir.is_empty() {
-                    name
-                } else {
-                    format!("{dir}/{name}")
-                });
-            }
-        }
-    }
-    found.sort();
+    let found = markdown_documents(&root());
     let mut problems = Vec::new();
     for doc in &found {
         let user = USER_DOCS.contains(&doc.as_str());
@@ -280,6 +320,49 @@ fn d574_every_document_is_a_user_or_developer_document() {
         assert!(root().join(doc).is_file(), "{doc} is listed but missing");
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// D-678: an untracked Markdown file at the root is not a repository
+/// document; outside a git checkout every file is.
+#[test]
+fn d678_document_list_follows_git_and_falls_back_to_the_directory() {
+    let git_works = Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let dir = std::env::temp_dir().join(format!("lazare-d678-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("docs/deep")).unwrap();
+    for name in [
+        "A.md",
+        "review.md",
+        "docs/B.md",
+        "docs/deep/C.md",
+        "notes.txt",
+    ] {
+        fs::write(dir.join(name), "x").unwrap();
+    }
+    // Not a checkout yet: the directory listing.
+    assert_eq!(
+        markdown_documents(&dir),
+        ["A.md", "docs/B.md", "review.md"],
+        "outside git"
+    );
+    if git_works {
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "A.md", "docs/B.md", "docs/deep/C.md"]);
+        assert_eq!(markdown_documents(&dir), ["A.md", "docs/B.md"], "in git");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

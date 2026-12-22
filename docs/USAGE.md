@@ -336,7 +336,9 @@ a partial report, emits a coded warning and exits 3.
 | `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. |
 
 Sizes take `K`, `M`, `G` or `T` (`64M`, `1.5G`); durations take `ms`, `s`,
-`m` or `h`, and a bare number is seconds.
+`m` or `h`, and a bare number is seconds. `--time-budget` must come to a whole
+number of seconds (`2000ms` is accepted, `1500ms` is refused);
+`--fragment-time-limit` takes any value from `1ms` to `10m`.
 
 For `--max-candidates` and `--max-validator-memory`, `0` has always meant the
 default limit, not unlimited. It still works but prints a `DEPRECATED_OPTION`
@@ -358,8 +360,8 @@ lazare scan disk.img -o out --recover ntfs-history --history-sources logfile,usn
 |---|---|---|
 | `metadata` | Deleted directory entries and MFT records: names, sizes, times and exact fragments. | A detected filesystem |
 | `ntfs-history` | `metadata`, plus old MFT records from `$LogFile` and shadow copies and deletions from `$UsnJrnl`. | A detected NTFS volume |
-| `fragments` | Joins a file split around a small gap. | Nothing |
-| `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | Nothing |
+| `fragments` | Joins a file split around a small gap. | A detected filesystem (its cluster boundaries) |
+| `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | A detected filesystem (its cluster boundaries) |
 | `index` | Experimental. MP4, ZIP-based and SQLite files followed through their own index. | A detected filesystem |
 | `free-stream` | A second pass over one volume's free space read as one stream. | Exactly one selected volume |
 
@@ -686,8 +688,9 @@ object per finding (NDJSON).
 lazare scan disk.img -o recovered --json -q > findings.ndjson
 ```
 
-In a pipe or a file there is no banner, colour or status line. `--color
-auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
+In a pipe or a file there is no banner, colour or status line, unless
+`--color always` is given: it turns on the colour and the banner there, never
+the status line. `--color auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
 `-q`, `-v`/`-vv`, `--debug` and `--log-file PATH` change only what is shown,
 never what is carved, the reports or the exit status. `lazare info` and
 `lazare image` take `-q`, `-v` and `--log-file` too. A log file is refused when
