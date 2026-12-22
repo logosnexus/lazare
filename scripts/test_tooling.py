@@ -234,6 +234,45 @@ class PerfGateTest(TempDirTest):
         self.assertGreater(peak, 0)
 
 
+    @unittest.skipIf(perf_gate.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_or_mistyped_limit_is_an_error(self) -> None:
+        text = (ROOT / "bench/perf/thresholds.toml").read_text()
+        cfg = perf_gate.tomllib.loads(text)
+        del cfg["scenarios"]["s9_4m"]
+        self.assertIn("scenario 's9_4m' has no [scenarios.s9_4m] table", perf_gate.threshold_errors(cfg))
+        cfg = perf_gate.tomllib.loads(text)
+        del cfg["scenarios"]["s9_4m"]["max_rss_mib"]
+        cfg["scenarios"]["rand64m"]["max_regression_ratio"] = "1.1"
+        errors = perf_gate.threshold_errors(cfg)
+        self.assertIn("scenarios.s9_4m.max_rss_mib is missing", errors)
+        self.assertIn("scenarios.rand64m.max_regression_ratio must be a positive number", errors)
+        self.assertEqual(perf_gate.threshold_errors({"scenarios": {}})[:1], ["scenario 's9_4m' has no [scenarios.s9_4m] table"])
+
+    @unittest.skipIf(perf_gate.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_deleted_scenario_stops_the_gate(self) -> None:
+        lazare = write_stub(self.root / "lazare", "exit 0")
+        thresholds = self.root / "t.toml"
+        thresholds.write_text("[scenarios.rand64m]\nmax_regression_ratio = 1.10\n")
+        code, out = run_main(perf_gate, ["--lazare", str(lazare), "--thresholds", str(thresholds)])
+        self.assertEqual(code, 2, out)
+        self.assertIn("s9_4m", out)
+        self.assertNotIn("PERF GREEN", out)
+
+    def test_d672_relative_limit_needs_a_baseline(self) -> None:
+        cfg = {"scenarios": {"rand64m": {"max_regression_ratio": 1.1}}}
+        self.assertEqual(perf_gate.baseline_errors(cfg, {"rand64m": {"median_seconds": 0.03}}), [])
+        self.assertEqual(len(perf_gate.baseline_errors(cfg, {})), 1)
+
+    def test_d675_a_hung_scan_is_killed_at_the_deadline(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("no os.wait4")
+        with time_limit(30):
+            seconds, rc, err, _peak = perf_gate.run(["sleep", "60"], timeout=0.5)
+        self.assertIsNone(rc)
+        self.assertIn("timeout", err)
+        self.assertLess(seconds, 20)
+
+
 class PerfGateOTest(unittest.TestCase):
     """D-562: Part O compares only what it measured."""
 
@@ -279,6 +318,52 @@ class PerfGateOTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_or_mistyped_key_is_an_error(self) -> None:
+        th = perf_gate_o.load_thresholds()
+        del th["synthetic"]["max_read_ratio"]
+        del th["wall"]
+        th["e01"]["max_vmhwm_mib_t2"] = "64"
+        th["synthetic"]["candidates"] = 40.5
+        errors = perf_gate_o.threshold_errors(th)
+        self.assertIn("[synthetic] max_read_ratio is missing", errors)
+        self.assertIn("table [wall] is missing", errors)
+        self.assertIn("[e01] max_vmhwm_mib_t2 must be a number", errors)
+        self.assertIn("[synthetic] candidates must be a whole number", errors)
+
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_key_exits_2_not_a_traceback(self) -> None:
+        th = perf_gate_o.load_thresholds()
+        del th["synthetic"]["max_read_ratio"]
+        with mock.patch.object(perf_gate_o, "load_thresholds", return_value=th):
+            code, out = run_main(perf_gate_o, ["--lazare", "/nonexistent/lazare"])
+        self.assertEqual(code, 2, out)
+        self.assertIn("max_read_ratio is missing", out)
+
+    def test_d673_measured_zero_peak_is_a_measurement(self) -> None:
+        failures: list[str] = []
+        notes: list[str] = []
+        perf_gate_o.check_vmhwm("O-SYNTH", {"rss_peak_mib": 0.0}, 64, failures, notes)
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, [])
+
+    def test_d671_self_check_fails_when_a_count_is_missing(self) -> None:
+        cases = [
+            # (first, second, require_counter, failures expected)
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK"}, False, 1),
+            ({"status": "OK", "read_bytes": 5}, {"status": "SKIP"}, False, 1),
+            ({"status": "SKIP"}, {"status": "SKIP"}, True, 1),
+            ({"status": "SKIP"}, {"status": "SKIP"}, False, 0),
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK", "read_bytes": 5}, True, 0),
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK", "read_bytes": 6}, False, 1),
+        ]
+        for first, second, require, expected in cases:
+            with self.subTest(first=first, second=second, require=require):
+                failures: list[str] = []
+                perf_gate_o.self_check_reads(first, second, require, failures)
+                self.assertEqual(len(failures), expected, failures)
+
+
 class ReproX26Test(unittest.TestCase):
     """D-563: exit 1 passes only with the refusal it is meant to show."""
 
@@ -292,6 +377,40 @@ class ReproX26Test(unittest.TestCase):
         self.assertFalse(repro_x26.outcome_ok(1, False, f"{refusal} ... panicked at", refusal))
         self.assertFalse(repro_x26.outcome_ok(2, True, refusal, refusal))
         self.assertFalse(repro_x26.outcome_ok(-9, True, refusal, refusal))
+
+
+class ChildDeadlineTest(TempDirTest):
+    """D-675: the gate helpers kill a scan that does not finish."""
+
+    def test_d675_x26_child_is_killed_at_the_deadline(self) -> None:
+        if not hasattr(os, "wait4") or not hasattr(os, "fork"):
+            self.skipTest("needs os.fork and os.wait4")
+        import argparse
+
+        stub = write_stub(self.root / "lazare", "exec sleep 60")
+        image = self.root / "x.img"
+        image.write_bytes(b"\0" * 512)
+        args = argparse.Namespace(
+            lazare=stub, time_budget=5, rlimit_mib=1024, max_seconds=7.0, kill_after=0.5
+        )
+        with time_limit(30), contextlib.redirect_stderr(io.StringIO()):
+            code, elapsed, _rss, _log = repro_x26.run_case(args, image, "raw")
+        self.assertEqual(code, -signal.SIGKILL)
+        self.assertLess(elapsed, 20)
+
+    def test_d675_default_deadline_is_past_the_checked_limit(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(max_seconds=7.0, kill_after=None)
+        self.assertGreater(repro_x26.child_timeout(args), args.max_seconds)
+        self.assertEqual(repro_x26.child_timeout(argparse.Namespace(max_seconds=7.0, kill_after=2.0)), 2.0)
+
+    def test_d675_no_helper_waits_without_a_deadline(self) -> None:
+        for script in ("perf_gate.py", "repro_x08b.py", "repro_x26.py"):
+            with self.subTest(script=script):
+                text = (ROOT / "scripts" / script).read_text()
+                self.assertNotRegex(text, r"os\.wait4\([^)]*,\s*0\)")
+                self.assertIn("wait4_deadline", text)
 
 
 class RenderDocsTest(TempDirTest):
