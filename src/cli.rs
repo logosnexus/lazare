@@ -544,6 +544,7 @@ fn refuse_scan_outputs_over(args: &ScanArgs, inputs: &[PathBuf]) -> Result<()> {
         if *flag == "--resume" {
             continue;
         }
+        refuse_carved_name(args, flag, path)?;
         imaging::refuse_same_file(inputs, path, "image")
             .with_context(|| format!("{flag} would overwrite the input image"))?;
     }
@@ -553,6 +554,90 @@ fn refuse_scan_outputs_over(args: &ScanArgs, inputs: &[PathBuf]) -> Result<()> {
             imaging::refuse_same_file(&[first.to_path_buf()], path, &label)
                 .with_context(|| format!("{first_flag} and {flag} name the same file"))?;
         }
+    }
+    Ok(())
+}
+
+/// D-650: whether `name` has the shape of a carved file's name,
+/// `NNNNN_<tag>_<16 hex digits>.<ext>` (see `scan::output`); a custom
+/// signature's tag may hold `_` and its extension `.`.
+fn looks_carved(name: &str) -> bool {
+    let Some((seq, rest)) = name.split_once('_') else {
+        return false;
+    };
+    if seq.len() < 5 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    (1..bytes.len()).any(|at| {
+        bytes.get(at) == Some(&b'_')
+            && bytes
+                .get(at + 1..at + 17)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            && bytes.get(at + 17) == Some(&b'.')
+            && at + 18 < bytes.len()
+    })
+}
+
+/// D-650: refuse a report, session or log path where the run writes a
+/// carved file (`OUT/NNNNN_..._<offset>.<ext>`, also under `OUT/partN/`) or
+/// the manifest (`OUT/SHA256SUMS` with `--manifest`): each is published by a
+/// rename, so one would silently replace the other. Other names inside the
+/// output directory stay allowed.
+fn refuse_carved_name(args: &ScanArgs, flag: &str, path: &Path) -> Result<()> {
+    let out = imaging::resolve_for_compare(&args.output);
+    let target = imaging::resolve_for_compare(path);
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let in_part = parent.parent() == Some(out.as_path())
+        && parent
+            .file_name()
+            .and_then(|dir| dir.to_str())
+            .and_then(|dir| dir.strip_prefix("part"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let in_out = parent == out.as_path();
+    if (in_out || in_part) && looks_carved(name) {
+        bail!(
+            "{flag} '{}' has the name of a carved file in the output directory '{}' and could \
+             replace one; choose another name",
+            path.display(),
+            args.output.display()
+        );
+    }
+    if in_out && args.manifest && name == "SHA256SUMS" {
+        bail!(
+            "{flag} '{}' is the manifest that --manifest writes; choose another name",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// D-650: the exact check, once the carved files are known: a report is
+/// never published over one of them.
+fn refuse_report_over_carved(
+    report: &scan::ScanReport,
+    out_dir: &Path,
+    flag: &str,
+    path: &Path,
+) -> Result<()> {
+    let target = imaging::resolve_for_compare(path);
+    // `files[].path` is relative to the output directory.
+    let carved = report
+        .files
+        .iter()
+        .find(|file| imaging::resolve_for_compare(&out_dir.join(&file.path)) == target);
+    if let Some(file) = carved {
+        bail!(
+            "{flag} '{}' is the carved file '{}'; it was not replaced and the report was not \
+             written; choose another name",
+            path.display(),
+            file.path
+        );
     }
     Ok(())
 }
@@ -661,6 +746,15 @@ pub(super) fn refuse_outputs_as_segments(
 }
 
 fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
+    for (flag, path) in [
+        ("--json-report", &args.json_report),
+        ("--csv-report", &args.csv_report),
+        ("--html-report", &args.html_report),
+    ] {
+        if let Some(path) = path {
+            refuse_report_over_carved(report, &args.output, flag, path)?;
+        }
+    }
     if let Some(path) = &args.json_report {
         report::write_json_with_sync(report, path, args.report_schema, args.sync)?;
         ui::info(format_args!("JSON report: {}", path.display()));
@@ -2255,6 +2349,27 @@ mod display_flag_tests {
 
     /// D-646: the HTML page's preview source and camera-line reads stay
     /// within `--max-memory`, and keep their own bounds below it.
+    #[test]
+    fn d650_carved_names_are_recognised() {
+        for name in [
+            "00001_jpg_0000000000001000.jpg",
+            "123456_png_00000000deadbeef.png",
+            "00002_my_sig_0000000000000000.tar.gz",
+        ] {
+            assert!(looks_carved(name), "{name}");
+        }
+        for name in [
+            "report.json",
+            "0001_jpg_0000000000001000.jpg",
+            "00001_jpg_000000000000100.jpg",
+            "00001_0000000000001000.jpg",
+            "00001_jpg_0000000000001000.",
+            "00001_jpg_000000000000100g.jpg",
+        ] {
+            assert!(!looks_carved(name), "{name}");
+        }
+    }
+
     #[test]
     fn d646_html_reads_stay_within_max_memory() {
         let defaults = crate::html::HtmlOptions::default();

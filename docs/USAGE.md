@@ -303,6 +303,11 @@ repaired file records, is explained in [Reports and evidence](REPORTS.md).
 | `--max-output` | Cap on bytes written by one scan (default 4 GiB). |
 | `--sync each\|batch\|none` | How often outputs are flushed to disk (default `batch`). |
 
+A report, log or session may sit inside `OUT`, but not under the name of a
+carved file (`NNNNN_<type>_<offset>.<ext>`, also in `OUT/partN/`) or, with
+`--manifest`, as `OUT/SHA256SUMS`: one would replace the other, so the run is
+refused before it starts.
+
 ### Resource limits
 
 Every limit is enforced deterministically where possible; hitting one writes

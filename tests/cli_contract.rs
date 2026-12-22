@@ -1266,3 +1266,53 @@ fn d649_a_log_that_cannot_be_written_is_reported_and_fails_the_run() {
         "{err}"
     );
 }
+
+/// D-650: a report named like a carved file in the output directory (or as
+/// its manifest) is refused before the scan, instead of replacing the
+/// carved file after it; another name inside the output directory is fine.
+#[test]
+fn d650_a_report_cannot_replace_a_carved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("col");
+    let scan = |extra: &[&str]| {
+        let mut list = vec![
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--no-fs",
+            "--mode",
+            "raw",
+        ];
+        list.extend_from_slice(extra);
+        run(&list)
+    };
+    let first = scan(&["--json-report", dir.path().join("r.json").to_str().unwrap()]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("r.json")).unwrap()).unwrap();
+    let carved = report["files"][0]["path"].as_str().unwrap().to_string();
+    let carved_path = out_dir.join(&carved);
+    let before = fs::read(&carved_path).unwrap();
+    fs::remove_dir_all(&out_dir).unwrap();
+    for flag in [
+        "--json-report",
+        "--csv-report",
+        "--html-report",
+        "--log-file",
+    ] {
+        let out = scan(&[flag, carved_path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {}", stderr(&out));
+        assert!(stderr(&out).contains("carved file"), "{}", stderr(&out));
+        assert!(!carved_path.exists(), "{flag}: the scan ran");
+    }
+    let manifest = out_dir.join("SHA256SUMS");
+    let out = scan(&["--manifest", "--json-report", manifest.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("manifest"), "{}", stderr(&out));
+    let inside = out_dir.join("report.json");
+    let out = scan(&["--json-report", inside.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(fs::read(&carved_path).unwrap(), before);
+}
