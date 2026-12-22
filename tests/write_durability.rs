@@ -1024,12 +1024,21 @@ mod write_failure {
                 .any(|warning| warning["code"] == "OUTPUT_WRITE_FAILED"),
             "report: {value}"
         );
+        // D-630 (review S16): the write stage publishes the kept files one by
+        // one in their numbered order (the names start with that number), so
+        // the files before the failing one are exactly the first three
+        // names. A failure here prints what the run did, so a repeat of the
+        // one unreproduced failure can be told apart from an order change.
         let mut expected = names[..3].to_vec();
         expected.sort();
-        assert_eq!(report_files(&report), expected);
+        let context = format!(
+            "probe names: {names:?}\nstderr: {}\nreport: {value}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(report_files(&report), expected, "{context}");
         let disk = collect_files(&out);
         assert_no_temps(&disk);
-        assert_eq!(disk.into_keys().collect::<Vec<_>>(), expected);
+        assert_eq!(disk.into_keys().collect::<Vec<_>>(), expected, "{context}");
     }
 
     #[test]
