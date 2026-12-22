@@ -1,17 +1,17 @@
 name: Test dependencies
 description: >-
-  ntfs-3g (mkntfs) and dosfstools (mkfs.vfat) on Linux and the pinned Pillow test oracle, needed by the
+  ntfs-3g (mkntfs), dosfstools (mkfs.vfat) and strace (the read counter of the Part O gate) on Linux and the pinned Pillow test oracle, needed by the
   NTFS fixtures and the image-decoding checks.
 runs:
   using: composite
   steps:
-    - name: Install ntfs-3g and dosfstools
+    - name: Install ntfs-3g, dosfstools and strace
       if: runner.os == 'Linux'
       shell: bash
       run: |
         set -euo pipefail
         for _ in 1 2 3; do
-          if sudo apt-get update && sudo apt-get install -y ntfs-3g dosfstools; then
+          if sudo apt-get update && sudo apt-get install -y ntfs-3g dosfstools strace; then
             exit 0
           fi
           sleep 10

@@ -129,6 +129,11 @@ jobs:
         run: |
           set -euo pipefail
           msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          # D-565: say why instead of handing rustup an empty toolchain name.
+          if [ -z "$msrv" ]; then
+            echo "::error::rust-version not found in Cargo.toml"
+            exit 1
+          fi
           rustup toolchain install "$msrv" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -176,6 +181,11 @@ jobs:
       LAZARE_REQUIRE_MKNTFS: "1"
       # D-147: wall-clock ratios are reported, not gated, on shared runners.
       LAZARE_TIMING_ADVISORY: "1"
+      # D-560: the only gate steps a hosted runner cannot run. The bench
+      # images need root for loop mounts (so golden, R7 and R8 cannot run),
+      # DeletedImage is not public, and X17 needs qemu-img. Any other skip
+      # fails the job; each allowed one is a warning on the run page.
+      LAZARE_GATE_ALLOW_SKIPS: "bench-images golden repro:R7 repro:R8 repro:X17 perf-o-images"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -268,11 +278,20 @@ jobs:
       - name: Execute the release exe
         shell: pwsh
         run: |
-          .\target\release\lazare.exe --version
-          .\target\release\lazare.exe info target\ci-smoke\smoke_fat32.img
+          # D-566: pwsh does not stop on a native command's exit code, so each
+          # call is checked.
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Lazare {
+            & .\target\release\lazare.exe @args
+            if ($LASTEXITCODE -ne 0) {
+              throw "lazare.exe $($args -join ' ') exited $LASTEXITCODE"
+            }
+          }
+          Invoke-Lazare --version
+          Invoke-Lazare info target\ci-smoke\smoke_fat32.img
           if (Test-Path target\windows-scan) { Remove-Item -Recurse -Force target\windows-scan }
           New-Item -ItemType Directory -Path target\windows-scan | Out-Null
-          .\target\release\lazare.exe scan target\ci-smoke\smoke_fat32.img -o target\windows-scan `
+          Invoke-Lazare scan target\ci-smoke\smoke_fat32.img -o target\windows-scan `
             --mode raw --no-fs --types jpeg --max-candidates 500 --quiet `
             --json-report target\windows-scan\report.json
           if (-not (Test-Path target\windows-scan\report.json)) {
