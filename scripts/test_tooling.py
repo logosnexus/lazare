@@ -738,6 +738,19 @@ class MkntfsTestsTest(unittest.TestCase):
         self.assertNotRegex(metadata, r'#\[ignore = "[^"]*mkntfs')
 
 
+class DocsMatchCodeTest(unittest.TestCase):
+    """D-682: the user documents name what the schema and the parser allow."""
+
+    def test_d682_reports_names_every_join_method(self) -> None:
+        schema = json.loads((ROOT / "docs/report.schema.json").read_text())
+        methods = schema["$defs"]["join_evidence"]["properties"]["method"]["enum"]
+        reports = (ROOT / "docs/REPORTS.md").read_text()
+        self.assertGreaterEqual(len(methods), 8)
+        for method in methods:
+            with self.subTest(method=method):
+                self.assertIn(f"`{method}`", reports)
+
+
 class FuzzTargetsTest(unittest.TestCase):
     """D-572: the local fuzz run and CI cover every fuzz target."""
 
