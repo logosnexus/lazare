@@ -297,31 +297,52 @@ impl Recovery<'_, '_, '_> {
     /// the used part of its table, or has no usable descriptor) skips the
     /// rest of its group at once, so the loop costs one step per group plus
     /// one per inode read, whatever the declared inode count.
+    ///
+    /// D-580: the table is read a block at a time, and `max_mft_scan_bytes`
+    /// counts the bytes of those block reads, so each block is read once
+    /// for all the inodes it holds instead of once per inode.
     fn scan_current(&mut self) -> Vec<Candidate> {
         let sb = self.volume.blocks.sb;
-        let per_inode = sb.inode_size;
-        let budget = self.limits.max_mft_scan_bytes / per_inode.max(1);
+        let base = self.volume.blocks.ctx.offset;
         let mut found = Vec::new();
         let mut scanned = 0u64;
+        let mut read_bytes = 0u64;
+        let mut cached: Option<(u64, Option<Vec<u8>>)> = None;
         let mut number = FIRST_INO;
         while number <= sb.inodes_count {
-            if scanned >= budget || self.stop() {
+            if self.stop() {
                 self.stats.mft_unscanned = sb.inodes_count + 1 - number;
                 break;
             }
-            if self.volume.inode_offset(number).is_none() {
+            let Some(at) = self.volume.inode_offset(number) else {
                 let group = (number - 1) / sb.inodes_per_group;
                 number = (group + 1)
                     .saturating_mul(sb.inodes_per_group)
                     .saturating_add(1)
                     .max(number + 1);
                 continue;
+            };
+            let block = (at - base) / sb.block_size;
+            if cached.as_ref().is_none_or(|(b, _)| *b != block) {
+                // The table scan has its own budget, `max_mft_scan_bytes`.
+                if read_bytes.saturating_add(sb.block_size) > self.limits.max_mft_scan_bytes {
+                    self.stats.mft_unscanned = sb.inodes_count + 1 - number;
+                    break;
+                }
+                read_bytes += sb.block_size;
+                cached = Some((block, self.volume.blocks.read(block).ok()));
             }
             scanned += 1;
             let current = number;
             number += 1;
-            // The table scan has its own budget, `max_mft_scan_bytes`.
-            let Some((inode, _)) = self.volume.inode(current) else {
+            let within = usize::try_from((at - base) % sb.block_size).unwrap_or(usize::MAX);
+            let len = usize::try_from(sb.inode_size).unwrap_or(usize::MAX);
+            let inode = cached
+                .as_ref()
+                .and_then(|(_, bytes)| bytes.as_deref())
+                .and_then(|bytes| bytes.get(within..within.saturating_add(len)))
+                .and_then(|raw| inode::parse(sb, current, raw));
+            let Some(inode) = inode else {
                 self.stats.mft_skipped += 1;
                 continue;
             };

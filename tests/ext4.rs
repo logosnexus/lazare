@@ -864,3 +864,25 @@ fn d579_the_directory_walk_reads_no_child_inode_past_the_work_budget() {
     let once = src.take();
     assert!(once + 75 < unbounded, "{once} vs {unbounded}");
 }
+
+#[test]
+fn d580_the_inode_table_scan_reads_each_block_once() {
+    // ext2_kernel has no group checksums, so every slot is scanned; its
+    // 1 KiB table blocks hold four 256-byte inodes each. A 64 KiB scan
+    // budget reads 64 table blocks for 256 inodes, not one block per inode.
+    let src = CountingSource::new(image("ext2_kernel"));
+    let ctx = counting_ctx(&src);
+    let run = |scan: u64| {
+        let limits = fs::MetadataLimits {
+            max_mft_scan_bytes: scan,
+            ..fs::DEFAULT_METADATA_LIMITS
+        };
+        let found = fs::ext4::deleted_entries(&ctx, None, &limits).unwrap();
+        (found.scan, src.take())
+    };
+    let (_, base) = run(0);
+    let (scan, reads) = run(64 * 1024);
+    assert!(scan.mft_scanned >= 250, "{scan:?}");
+    assert!(scan.mft_unscanned > 0, "{scan:?}");
+    assert!(reads - base <= 64, "{} reads for 256 inodes", reads - base);
+}
