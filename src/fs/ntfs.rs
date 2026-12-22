@@ -1712,7 +1712,7 @@ pub fn deleted_entries(
     boot: &[u8],
     limits: &MetadataLimits,
 ) -> Result<DeletedEntries> {
-    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, "ntfs_deleted_mft")?;
+    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, "ntfs_deleted_mft", true)?;
     // H-35: `max_entries` bounds emitted entries only.  The scan itself is
     // bounded by the size of `$MFT` and the byte budget, and every record left
     // unscanned is reported instead of disappearing silently.
@@ -1761,6 +1761,7 @@ fn open_mft_scan<'a, 'b>(
     boot: &[u8],
     limits: &'a MetadataLimits,
     source_name: &'static str,
+    with_bitmap: bool,
 ) -> Result<(MftScan<'a, 'b>, u64)> {
     let geom = parse_geometry(boot, ctx.offset, ctx.max_len)?;
     let ntfs = NtfsCtx {
@@ -1786,7 +1787,13 @@ fn open_mft_scan<'a, 'b>(
         .unwrap_or(0);
     let scan_records = total_records.min(limits.max_mft_scan_bytes / geom.record_size.max(1));
     let volume_end = ctx.offset.saturating_add(ctx.max_len);
-    let bitmap = bitmap_for_scan(ctx, &ntfs, &mft_runs, &geom, limits)?;
+    // D-606: a snapshot's `$Bitmap` says nothing about today's clusters, so
+    // its caller skips the read (and cannot lose the snapshot to it).
+    let bitmap = if with_bitmap {
+        bitmap_for_scan(ctx, &ntfs, &mft_runs, &geom, limits)?
+    } else {
+        None
+    };
     Ok((
         MftScan {
             ctx,
@@ -1898,6 +1905,68 @@ mod tests {
         assert!(super::pick_data(&[extent(8)]).is_none());
         let both = [extent(8), extent(0)];
         assert_eq!(super::pick_data(&both).unwrap().runs[0].vcn, 0);
+    }
+
+    /// Fails every read that touches `bad`.
+    struct FailingSource {
+        data: Vec<u8>,
+        bad: std::ops::Range<u64>,
+    }
+
+    impl ImageSource for FailingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset < self.bad.end && offset + buf.len() as u64 > self.bad.start {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            let start = usize::try_from(offset).unwrap().min(self.data.len());
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    /// D-606 (review 2026-12-22, S5): the shadow-copy scan opens each
+    /// snapshot without reading its `$Bitmap`, so a map that cannot be read
+    /// (here under `--on-read-error abort`) no longer loses a snapshot whose
+    /// `$MFT` is fine. The fixture's `$Bitmap` is the cluster at LCN 794.
+    #[test]
+    fn d606_an_mft_scan_without_its_bitmap_never_reads_it() {
+        use std::io::Read as _;
+        let gz = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/d153_ntfs_history.img.gz"
+        ))
+        .unwrap();
+        let mut data = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut data)
+            .unwrap();
+        let boot = data[..512].to_vec();
+        let source = FailingSource {
+            data,
+            bad: 794 * 4096..795 * 4096,
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.len(),
+            partition_index: None,
+            partition_type: None,
+            reads: crate::fs::MetadataReads {
+                on_read_error: OnReadError::Abort,
+                ..Default::default()
+            },
+            fat: None,
+        };
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        assert!(open_mft_scan(&ctx, &boot, &limits, "test", true).is_err());
+        let (scan, records) = open_mft_scan(&ctx, &boot, &limits, "test", false).unwrap();
+        assert!(scan.bitmap.is_none());
+        assert!(records > FIRST_USER_RECORD);
     }
 
     #[test]

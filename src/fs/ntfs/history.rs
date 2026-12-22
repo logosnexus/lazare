@@ -357,16 +357,17 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
             stats.unreadable += 1;
             continue;
         };
-        let Ok((mut snap, records)) = open_mft_scan(&snapshot_ctx, &boot, limits, VSS_SOURCE)
+        let Ok((mut snap, records)) =
+            open_mft_scan(&snapshot_ctx, &boot, limits, VSS_SOURCE, false)
         else {
             stats.unreadable += 1;
             continue;
         };
         // Records in use in the snapshot are files that may be gone now; its
-        // `$Bitmap` says nothing about today's clusters, and the bytes are
-        // read as the snapshot kept them, so no overwrite check applies.
+        // `$Bitmap` says nothing about today's clusters (so it is not read,
+        // D-606), and the bytes are read as the snapshot kept them, so no
+        // overwrite check applies.
         snap.include_in_use = true;
-        snap.bitmap = None;
         stats.limited |= records < snap.total_records;
         for record in FIRST_USER_RECORD..records {
             if found.full() || (record % 256 == 0 && scan.ctx.reads.stop.reached()) {
