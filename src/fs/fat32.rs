@@ -708,9 +708,16 @@ fn reused_clusters(
     let mut overwritten = 0u64;
     let mut runs = 0u64;
     let mut previous = false;
-    for index in 0..wanted.min(available) {
-        let cluster = start.saturating_add(index);
-        let foreign = fat_value(fat, cluster).is_some_and(|value| value != 0);
+    // D-607: one walk over the FAT's entries for the run, not an index
+    // computation and bounds check per cluster.
+    let take = usize::try_from(wanted.min(available)).unwrap_or(usize::MAX);
+    let entries = usize::try_from(start)
+        .ok()
+        .and_then(|s| s.checked_mul(4))
+        .and_then(|at| fat.get(at..))
+        .unwrap_or(&[]);
+    for raw in entries.as_chunks::<4>().0.iter().take(take) {
+        let foreign = u32::from_le_bytes(*raw) & 0x0FFF_FFFF != 0;
         if foreign {
             overwritten = overwritten.saturating_add(1);
             if !previous {

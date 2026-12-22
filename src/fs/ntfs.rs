@@ -1032,8 +1032,8 @@ fn bitmap_used(bitmap: &[u8], lcn: u64) -> bool {
 
 /// D-209: how many of the `count` clusters from `lcn` the bitmap marks used.
 fn bitmap_used_count(bitmap: &[u8], lcn: u64, count: u64) -> u64 {
-    let end = lcn.saturating_add(count);
-    (lcn..end).filter(|&c| bitmap_used(bitmap, c)).count() as u64
+    // D-607: a byte at a time, not a cluster at a time.
+    super::count_set_bits(bitmap, lcn, count)
 }
 
 /// A record's current sequence number and whether it is in use.

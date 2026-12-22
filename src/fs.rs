@@ -545,6 +545,34 @@ pub struct FsInfo {
     pub(crate) boot_at: Option<u64>,
 }
 
+/// D-607: how many bits of `bitmap` are set in `first..first + count`, a
+/// byte at a time where whole bytes are covered. Bits past the end of the
+/// map count as clear. The per-file overwrite checks call this once per run
+/// instead of testing every cluster of a file of up to `max_entry_bytes`.
+pub(crate) fn count_set_bits(bitmap: &[u8], first: u64, count: u64) -> u64 {
+    let total = (bitmap.len() as u64).saturating_mul(8);
+    let end = first.saturating_add(count).min(total);
+    let bit = |at: u64| {
+        usize::try_from(at / 8)
+            .ok()
+            .and_then(|i| bitmap.get(i))
+            .is_some_and(|byte| byte >> (at % 8) & 1 != 0)
+    };
+    if first >= end {
+        return 0;
+    }
+    let head_end = first.next_multiple_of(8).min(end);
+    let tail_start = (end - end % 8).max(head_end);
+    let mut set = (first..head_end).filter(|&at| bit(at)).count() as u64;
+    let bytes = usize::try_from(head_end / 8)
+        .ok()
+        .zip(usize::try_from(tail_start / 8).ok())
+        .and_then(|(from, to)| bitmap.get(from..to))
+        .unwrap_or(&[]);
+    set += bytes.iter().map(|b| u64::from(b.count_ones())).sum::<u64>();
+    set + (tail_start..end).filter(|&at| bit(at)).count() as u64
+}
+
 /// D-600: the `details` key and value that mark a volume whose allocation map
 /// could not be used: no cluster is counted as free, and the scan says so.
 pub const ALLOCATION_DETAIL: (&str, &str) = ("allocation", "unknown");
@@ -2388,6 +2416,32 @@ mod tests {
             partition_index,
             may_contain_allocated: !free && partition_index.is_some(),
         }
+    }
+
+    proptest! {
+        /// D-607: the byte-wise bit count gives the per-cluster count.
+        #[test]
+        fn d607_byte_wise_bit_count_matches_a_per_bit_count(
+            bitmap in prop::collection::vec(any::<u8>(), 0..64),
+            first in 0u64..600,
+            count in 0u64..600,
+        ) {
+            let naive = (first..first + count)
+                .filter(|&at| {
+                    bitmap
+                        .get((at / 8) as usize)
+                        .is_some_and(|b| b >> (at % 8) & 1 != 0)
+                })
+                .count() as u64;
+            prop_assert_eq!(count_set_bits(&bitmap, first, count), naive);
+        }
+    }
+
+    #[test]
+    fn d607_bit_count_saturates_at_the_end_of_the_map() {
+        assert_eq!(count_set_bits(&[0xFF; 4], u64::MAX - 3, 10), 0);
+        assert_eq!(count_set_bits(&[0xFF; 4], 3, u64::MAX), 29);
+        assert_eq!(count_set_bits(&[], 0, 100), 0);
     }
 
     proptest! {

@@ -778,13 +778,17 @@ impl Walker<'_, '_> {
             .data_len
             .min(self.limits.max_entry_bytes)
             .div_ceil(self.geom.cluster_size);
-        let mut used = 0u64;
-        for index in 0..needed.min(self.geom.cluster_count) {
-            if bitmap_used(bitmap, set.first_cluster.saturating_add(index)) == Some(true) {
-                used += 1;
-            }
-        }
-        Some(used)
+        // D-607: bit `n` of the map is cluster `n + 2`; clusters 0 and 1 are
+        // not in it. Counted a byte at a time.
+        let from = set.first_cluster.max(FIRST_DATA_CLUSTER);
+        let to = set
+            .first_cluster
+            .saturating_add(needed.min(self.geom.cluster_count));
+        Some(super::count_set_bits(
+            bitmap,
+            from - FIRST_DATA_CLUSTER,
+            to.saturating_sub(from),
+        ))
     }
 
     fn deleted_file(&mut self, set: &FileSet, record: Option<u64>) -> Result<Option<DeletedEntry>> {
