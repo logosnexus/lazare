@@ -437,8 +437,9 @@ pub(super) fn parse_log(
                 break;
             };
             // D-491: the de-duplication set is bounded too; once it is full
-            // the walk stops and says so.
-            if seen.len() >= limits.max_seen {
+            // the walk stops and says so. D-602: only at a new LSN; one
+            // already seen costs nothing more.
+            if seen.len() >= limits.max_seen && !seen.contains(&lsn) {
                 stats.limited = true;
                 break 'pages;
             }

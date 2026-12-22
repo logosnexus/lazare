@@ -407,3 +407,76 @@ fn d154_history_recovers_every_deleted_office_and_zip_file_by_content() {
     }
     assert_eq!(rows.len(), ZIP_FAMILY.len());
 }
+
+/// D-600 (review 2026-12-22, R6): zeroing the first 512 bytes of `$Bitmap`
+/// (LCN 794 in this fixture) used to make detection drop the volume, so
+/// `info` failed and `--recover metadata` could not run. The volume is now
+/// kept with no cluster counted as free; `info` and every scan mode say so
+/// (exit 3), `--mode unallocated` reads none of it, `--mode auto` reads it
+/// whole, and the metadata pass still recovers the ZIP with its allocation
+/// state unknown.
+#[test]
+fn d600_untrusted_bitmap_keeps_the_ntfs_volume_with_allocation_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = zip_family_image(dir.path());
+    let mut bytes = fs::read(&img).unwrap();
+    let bitmap = 794 * 4096;
+    assert_ne!(bytes[bitmap], 0, "the fixture's $Bitmap moved");
+    bytes[bitmap..bitmap + 512].fill(0);
+    fs::write(&img, &bytes).unwrap();
+
+    let info = Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .args(["info", &img])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&info.stderr);
+    assert_eq!(info.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("VOLUME_ALLOCATION_UNKNOWN"), "{stderr}");
+    assert!(stderr.contains("cannot be trusted"), "{stderr}");
+
+    let code_of = |report: &Value| {
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "VOLUME_ALLOCATION_UNKNOWN")
+    };
+    let (out, report) = run_image(dir.path(), &img, "unalloc", &["--mode", "unallocated"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(code_of(&report), "{:#?}", report["warnings"]);
+    assert_eq!(
+        report["volumes"][0]["fs"], "NTFS",
+        "{:#?}",
+        report["volumes"]
+    );
+    assert!(report["files"].as_array().unwrap().is_empty());
+    let regions = report["regions"].as_array().unwrap();
+    assert!(
+        regions
+            .iter()
+            .all(|r| r["kind"] != "free" && r["scanned"] == false),
+        "{regions:#?}"
+    );
+
+    let (out, report) = run_image(dir.path(), &img, "auto", &["--recover=metadata"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(code_of(&report), "{:#?}", report["warnings"]);
+    let regions = report["regions"].as_array().unwrap();
+    assert!(
+        regions
+            .iter()
+            .all(|r| r["scanned"] == true && r["may_contain_allocated"] == true),
+        "{regions:#?}"
+    );
+    let (name, _, hash) = ZIP_FAMILY[3];
+    let rows = metadata_rows(&report);
+    let row = rows
+        .iter()
+        .find(|r| r["original_name"] == name)
+        .unwrap_or_else(|| panic!("{name} not recovered: {rows:#?}"));
+    assert_eq!(row["sha256"], hash);
+    assert_eq!(
+        row["validity_reason"], "allocation_state_unknown",
+        "{row:#}"
+    );
+}

@@ -34,11 +34,22 @@ impl ImageSource for MemSource {
     }
 }
 
+/// Byte offset of `$MFT` in [`ntfs_image`]: LCN 1 with 512-byte clusters.
+pub const NTFS_MFT_OFFSET: usize = 512;
+
+/// Smallest [`ntfs_image`]: room for the first 16 `$MFT` records.
+pub const NTFS_MIN_IMAGE: usize = NTFS_MFT_OFFSET + 16 * 1024;
+
 /// Build an NTFS-looking image whose bytes after the boot sector are the
 /// fuzzer-controlled `$MFT` area.  The boot fields are plausible so the parser
 /// reaches the MFT/attribute code instead of rejecting at the signature.
+/// D-608: the area starts where the boot sector puts `$MFT` (LCN 1 of
+/// 512-byte clusters, byte 512); it used to start at byte 4096, so record 0
+/// read as zeros and no input reached the record parser.
 pub fn ntfs_image(mft: &[u8]) -> Vec<u8> {
-    let mut image = vec![0u8; 4096 + mft.len()];
+    // Zeros after a short input, so the volume holds the first records.
+    let len = (NTFS_MFT_OFFSET + mft.len()).max(NTFS_MIN_IMAGE);
+    let mut image = vec![0u8; len];
     image[3..7].copy_from_slice(b"NTFS");
     image[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes/sector
     image[0x0D] = 1; // sectors/cluster
@@ -47,6 +58,6 @@ pub fn ntfs_image(mft: &[u8]) -> Vec<u8> {
     image[0x38..0x40].copy_from_slice(&1u64.to_le_bytes()); // $MFTMirr LCN
     image[0x40] = 0xF6; // 1024-byte MFT records (-10)
     image[510..512].copy_from_slice(&[0x55, 0xAA]);
-    image[4096..].copy_from_slice(mft);
+    image[NTFS_MFT_OFFSET..NTFS_MFT_OFFSET + mft.len()].copy_from_slice(mft);
     image
 }

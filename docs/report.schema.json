@@ -277,7 +277,7 @@
         "len": { "type": "integer", "minimum": 0 },
         "scanned": { "type": "boolean" },
         "partition_index": { "type": ["integer", "null"], "minimum": 1 },
-        "may_contain_allocated": { "type": "boolean", "description": "True when a failed filesystem parse leaves allocated and unallocated bytes mixed in this raw region" },
+        "may_contain_allocated": { "type": "boolean", "description": "True when a failed filesystem parse or an unusable allocation map leaves allocated and unallocated bytes mixed in this region" },
         "extent_id": { "type": ["integer", "null"], "minimum": 0, "description": "Scanner extent whose bytes this region represents; null for unread or summarised rows" },
         "summarized": { "type": "boolean", "description": "True when --max-regions merged multiple detailed extents into this row" }
       }

@@ -285,24 +285,34 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         ntfs.read_logical(&bitmap_attr.runs, 0, bitmap_data_size.min(needed))?
     };
     let needed_bitmap = geom.total_clusters.div_ceil(8) as usize;
-    if bitmap.len() < needed_bitmap {
-        bail!(
-            "NTFS: $Bitmap is too small ({} bytes, {} required)",
+    // D-600: a map that is too short or frees the volume's own metadata says
+    // nothing about allocation, but the volume and its $MFT are still there:
+    // keep the volume, count no cluster as free, and say why.
+    let untrusted = if bitmap.len() < needed_bitmap {
+        Some(format!(
+            "$Bitmap is too small ({} bytes, {} required)",
             bitmap.len(),
             needed_bitmap
-        );
+        ))
+    } else {
+        bitmap_problem(&bitmap, &mft_runs, &bitmap_attr.runs)
+            .map(|problem| format!("$Bitmap cannot be trusted: {problem}"))
+    };
+    let (free_clusters, extents) = if untrusted.is_some() {
+        (0, Vec::new())
+    } else {
+        bitmap_free_extents(
+            &bitmap,
+            geom.total_clusters,
+            ntfs.cluster_size,
+            ctx.offset,
+            geom.volume_len,
+        )?
+    };
+    let mut details = ntfs_details(&geom, mft_data_size, mft_records, bitmap.len());
+    if let Some(why) = &untrusted {
+        super::mark_allocation_unknown(&mut details, why);
     }
-    if let Some(problem) = bitmap_problem(&bitmap, &mft_runs, &bitmap_attr.runs) {
-        bail!("NTFS: $Bitmap cannot be trusted: {problem}");
-    }
-
-    let (free_clusters, extents) = bitmap_free_extents(
-        &bitmap,
-        geom.total_clusters,
-        ntfs.cluster_size,
-        ctx.offset,
-        geom.volume_len,
-    )?;
 
     // Optional nicety: volume label from $Volume (MFT record 3), attribute 0x60.
     let label = ntfs
@@ -324,7 +334,7 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         partition_index: ctx.partition_index,
         partition_type: ctx.partition_type.clone(),
         label,
-        details: ntfs_details(&geom, mft_data_size, mft_records, bitmap.len()),
+        details,
         fat_cache: None,
         boot_at: None,
     })
@@ -610,6 +620,14 @@ fn read_int_le(b: &[u8]) -> i64 {
     }
 }
 
+/// D-601: bytes of a metadata stream read between two polls of the stop.
+const READ_SLICE: u64 = 4 << 20;
+
+/// D-601: the error of a metadata read cut short by the deadline or an
+/// interrupt, which the pass reports as its stop, not as damage.
+pub(crate) const STOPPED_READ: &str =
+    "NTFS: metadata read stopped by the time budget or an interrupt";
+
 impl NtfsCtx<'_> {
     fn read_logical(&self, runs: &[Run], byte_off: u64, len: u64) -> Result<Vec<u8>> {
         if len > 512 * 1024 * 1024 {
@@ -682,12 +700,26 @@ impl NtfsCtx<'_> {
                     if phys_end > self.volume_offset.saturating_add(self.volume_len) {
                         bail!("NTFS: run points outside the volume");
                     }
-                    let take = usize::try_from(take).unwrap_or(usize::MAX);
-                    let Some(bytes) = read_or_unreadable(self.source, self.reads, phys, take)?
-                    else {
-                        bail!("NTFS: unreadable metadata range at byte {phys}");
-                    };
-                    out.extend_from_slice(&bytes);
+                    // D-601: a long stream (`$Bitmap`, `$LogFile`, the USN
+                    // journal) is read in slices, and the pass's deadline and
+                    // interrupt are polled between them, so one read no longer
+                    // outlasts `--time-budget` or Ctrl-C by its whole length.
+                    let mut at = phys;
+                    let mut left = take;
+                    while left > 0 {
+                        if self.reads.stop.reached() {
+                            bail!("{STOPPED_READ}");
+                        }
+                        let n = left.min(READ_SLICE);
+                        let len = usize::try_from(n).unwrap_or(usize::MAX);
+                        let Some(bytes) = read_or_unreadable(self.source, self.reads, at, len)?
+                        else {
+                            bail!("NTFS: unreadable metadata range at byte {at}");
+                        };
+                        out.extend_from_slice(&bytes);
+                        at = at.saturating_add(n);
+                        left -= n;
+                    }
                 }
                 None => out.resize(out.len().saturating_add(take as usize), 0),
             }
@@ -1022,8 +1054,8 @@ fn bitmap_used(bitmap: &[u8], lcn: u64) -> bool {
 
 /// D-209: how many of the `count` clusters from `lcn` the bitmap marks used.
 fn bitmap_used_count(bitmap: &[u8], lcn: u64, count: u64) -> u64 {
-    let end = lcn.saturating_add(count);
-    (lcn..end).filter(|&c| bitmap_used(bitmap, c)).count() as u64
+    // D-607: a byte at a time, not a cluster at a time.
+    super::count_set_bits(bitmap, lcn, count)
 }
 
 /// A record's current sequence number and whether it is in use.
@@ -1196,6 +1228,8 @@ struct NtfsRunSpecCtx<'a, 'b> {
     bitmap: Option<&'a [u8]>,
     limits: &'a MetadataLimits,
     volume_end: u64,
+    /// D-605: most pieces this entry may hold.
+    pieces_left: u64,
 }
 
 fn ntfs_nonresident_pieces(
@@ -1236,6 +1270,12 @@ fn ntfs_nonresident_pieces(
         let declared = raw_len.min(data.data_size.saturating_sub(offset));
         if declared == 0 {
             continue;
+        }
+        // D-605: the pieces kept by one scan are bounded as a whole; the
+        // entry keeps the prefix that fits, as at the per-entry byte cap.
+        if entry.pieces.len() as u64 >= spec.pieces_left {
+            clipped = true;
+            break;
         }
         // D-151: keep the prefix the per-entry cap allows. The file used to be
         // dropped whole, with nothing but an anonymous counter to show for it.
@@ -1345,7 +1385,14 @@ struct MftScan<'a, 'b> {
     /// `max_mft_scan_bytes`, so extension records cannot multiply the I/O
     /// of one scan.
     extra_reads: std::cell::Cell<u64>,
+    /// D-605: pieces the entries this scan keeps may still hold, from
+    /// `max_work_bytes` (itself within `--max-memory`); shared with the
+    /// snapshot scans of the history pass.
+    pieces_left: std::cell::Cell<u64>,
 }
+
+/// D-605: what one kept [`MetadataPiece`] costs against the piece budget.
+const PIECE_COST: u64 = std::mem::size_of::<MetadataPiece>() as u64;
 
 impl MftScan<'_, '_> {
     /// D-252: take `bytes` from the extension-read budget.
@@ -1612,6 +1659,21 @@ struct RecordSpec {
 
 /// Build the deleted entry for one fixed-up record image.
 fn record_entry(scan: &MftScan<'_, '_>, rec: &[u8], spec: &RecordSpec) -> Result<RecordOutcome> {
+    let outcome = build_record_entry(scan, rec, spec)?;
+    // D-605: an entry that is kept takes its pieces from the scan's budget.
+    if let RecordOutcome::Entry(entry) = &outcome {
+        let used = entry.pieces.len() as u64;
+        scan.pieces_left
+            .set(scan.pieces_left.get().saturating_sub(used));
+    }
+    Ok(outcome)
+}
+
+fn build_record_entry(
+    scan: &MftScan<'_, '_>,
+    rec: &[u8],
+    spec: &RecordSpec,
+) -> Result<RecordOutcome> {
     let limits = scan.limits;
     let geom = &scan.geom;
     let index = spec.index;
@@ -1674,6 +1736,7 @@ fn record_entry(scan: &MftScan<'_, '_>, rec: &[u8], spec: &RecordSpec) -> Result
         bitmap: scan.bitmap.as_deref(),
         limits,
         volume_end: scan.volume_end,
+        pieces_left: scan.pieces_left.get(),
     };
     let (head, head_unreadable) = ntfs_nonresident_pieces(&run_spec, data, &mut entry)?;
     if entry.pieces.is_empty() {
@@ -1702,7 +1765,7 @@ pub fn deleted_entries(
     boot: &[u8],
     limits: &MetadataLimits,
 ) -> Result<DeletedEntries> {
-    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, "ntfs_deleted_mft")?;
+    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, "ntfs_deleted_mft", true)?;
     // H-35: `max_entries` bounds emitted entries only.  The scan itself is
     // bounded by the size of `$MFT` and the byte budget, and every record left
     // unscanned is reported instead of disappearing silently.
@@ -1721,7 +1784,8 @@ pub fn deleted_entries(
                 .saturating_add(scan_records.saturating_sub(index));
             break;
         }
-        if out.len() >= limits.max_entries {
+        // D-605: so are the records left once the piece budget is spent.
+        if out.len() >= limits.max_entries || record_scan.pieces_left.get() == 0 {
             // D-210 (Low 5): the records left at the entry limit are
             // unscanned too, so the run warns instead of stopping silently.
             scan.mft_unscanned = scan
@@ -1751,6 +1815,7 @@ fn open_mft_scan<'a, 'b>(
     boot: &[u8],
     limits: &'a MetadataLimits,
     source_name: &'static str,
+    with_bitmap: bool,
 ) -> Result<(MftScan<'a, 'b>, u64)> {
     let geom = parse_geometry(boot, ctx.offset, ctx.max_len)?;
     let ntfs = NtfsCtx {
@@ -1776,7 +1841,13 @@ fn open_mft_scan<'a, 'b>(
         .unwrap_or(0);
     let scan_records = total_records.min(limits.max_mft_scan_bytes / geom.record_size.max(1));
     let volume_end = ctx.offset.saturating_add(ctx.max_len);
-    let bitmap = bitmap_for_scan(ctx, &ntfs, &mft_runs, &geom, limits)?;
+    // D-606: a snapshot's `$Bitmap` says nothing about today's clusters, so
+    // its caller skips the read (and cannot lose the snapshot to it).
+    let bitmap = if with_bitmap {
+        bitmap_for_scan(ctx, &ntfs, &mft_runs, &geom, limits)?
+    } else {
+        None
+    };
     Ok((
         MftScan {
             ctx,
@@ -1791,6 +1862,7 @@ fn open_mft_scan<'a, 'b>(
             source_name,
             include_in_use: false,
             extra_reads: std::cell::Cell::new(limits.max_mft_scan_bytes),
+            pieces_left: std::cell::Cell::new(limits.max_work_bytes / PIECE_COST),
         },
         scan_records,
     ))
@@ -1888,6 +1960,68 @@ mod tests {
         assert!(super::pick_data(&[extent(8)]).is_none());
         let both = [extent(8), extent(0)];
         assert_eq!(super::pick_data(&both).unwrap().runs[0].vcn, 0);
+    }
+
+    /// Fails every read that touches `bad`.
+    struct FailingSource {
+        data: Vec<u8>,
+        bad: std::ops::Range<u64>,
+    }
+
+    impl ImageSource for FailingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset < self.bad.end && offset + buf.len() as u64 > self.bad.start {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            let start = usize::try_from(offset).unwrap().min(self.data.len());
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    /// D-606 (review 2026-12-22, S5): the shadow-copy scan opens each
+    /// snapshot without reading its `$Bitmap`, so a map that cannot be read
+    /// (here under `--on-read-error abort`) no longer loses a snapshot whose
+    /// `$MFT` is fine. The fixture's `$Bitmap` is the cluster at LCN 794.
+    #[test]
+    fn d606_an_mft_scan_without_its_bitmap_never_reads_it() {
+        use std::io::Read as _;
+        let gz = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/d153_ntfs_history.img.gz"
+        ))
+        .unwrap();
+        let mut data = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut data)
+            .unwrap();
+        let boot = data[..512].to_vec();
+        let source = FailingSource {
+            data,
+            bad: 794 * 4096..795 * 4096,
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.len(),
+            partition_index: None,
+            partition_type: None,
+            reads: crate::fs::MetadataReads {
+                on_read_error: OnReadError::Abort,
+                ..Default::default()
+            },
+            fat: None,
+        };
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        assert!(open_mft_scan(&ctx, &boot, &limits, "test", true).is_err());
+        let (scan, records) = open_mft_scan(&ctx, &boot, &limits, "test", false).unwrap();
+        assert!(scan.bitmap.is_none());
+        assert!(records > FIRST_USER_RECORD);
     }
 
     #[test]
@@ -2028,5 +2162,67 @@ mod tests {
         let err = ntfs.read_logical(&runs, 0, 400 << 20).unwrap_err();
         assert!(err.to_string().contains("does not cover"), "{err}");
         assert_eq!(ntfs.read_logical(&runs, 0, 8192).unwrap().len(), 8192);
+    }
+
+    /// Zeros that request the interrupt on their first read and count reads.
+    struct StopAfterFirst<'a> {
+        len: u64,
+        interrupt: &'a crate::scan::Interrupt,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ImageSource for StopAfterFirst<'_> {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.interrupt.request();
+            let n = buf.len().min(self.len.saturating_sub(offset) as usize);
+            buf[..n].fill(0);
+            Ok(n)
+        }
+    }
+
+    /// D-601 (review 2026-12-22, R5): a long metadata stream is read in
+    /// slices with the stop polled between them, so a `$Bitmap` or
+    /// `$LogFile` read ends at the next slice after Ctrl-C or the deadline
+    /// instead of reading the whole stream first.
+    #[test]
+    fn d601_a_long_metadata_read_stops_between_slices() {
+        let interrupt = crate::scan::Interrupt::new();
+        let source = StopAfterFirst {
+            len: 32 << 20,
+            interrupt: &interrupt,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let ntfs = NtfsCtx {
+            source: &source,
+            volume_offset: 0,
+            volume_len: 32 << 20,
+            cluster_size: 4096,
+            bytes_per_sector: 512,
+            reads: MetadataReads {
+                stop: crate::fs::MetadataStop {
+                    deadline: None,
+                    interrupt: Some(&interrupt),
+                },
+                ..MetadataReads::default()
+            },
+        };
+        let runs = [Run {
+            vcn: 0,
+            lcn: Some(0),
+            clusters: (16 << 20) / 4096,
+        }];
+        let err = ntfs.read_logical(&runs, 0, 16 << 20).unwrap_err();
+        assert_eq!(err.to_string(), STOPPED_READ);
+        assert_eq!(
+            source.reads.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "slices read after the stop"
+        );
     }
 }

@@ -391,7 +391,7 @@ fn read_bitmap(
     geom: &Geometry,
     fat: &mut FatReader<'_, '_>,
     root: &RootInfo,
-) -> Result<Vec<u8>> {
+) -> Result<std::result::Result<Vec<u8>, String>> {
     let needed = geom.declared_clusters.div_ceil(8);
     if root.bitmap_len < needed || root.bitmap_len > MAX_BITMAP_BYTES {
         bail!(
@@ -427,7 +427,7 @@ fn read_bitmap(
     let mut bytes = read_clusters(ctx, geom, &clusters, MAX_BITMAP_BYTES + geom.cluster_size)?;
     let want = usize::try_from(root.bitmap_len).context("exFAT: bitmap length")?;
     if bytes.len() < usize::try_from(needed).unwrap_or(usize::MAX) {
-        bail!("exFAT: allocation bitmap is not readable");
+        return Ok(Err("the allocation bitmap is not readable".into()));
     }
     bytes.truncate(want);
     // D-492: the bitmap's own first cluster and the root directory's are in
@@ -438,10 +438,12 @@ fn read_bitmap(
         ("the root directory cluster", geom.root_cluster),
     ] {
         if bitmap_used(&bytes, cluster) != Some(true) {
-            bail!("exFAT: allocation bitmap cannot be trusted: {what} {cluster} is marked free");
+            return Ok(Err(format!(
+                "the allocation bitmap cannot be trusted: {what} {cluster} is marked free"
+            )));
         }
     }
-    Ok(bytes)
+    Ok(Ok(bytes))
 }
 
 fn bitmap_used(bitmap: &[u8], cluster: u64) -> Option<bool> {
@@ -558,9 +560,17 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
     let mut fat = FatReader::new(ctx, &geom);
     let root = read_root_info(ctx, &geom, &mut fat, &super::DEFAULT_METADATA_LIMITS)
         .context("exFAT: root directory unreadable")?;
-    let bitmap = read_bitmap(ctx, &geom, &mut fat, &root)?;
     let volume_end = ctx.offset.saturating_add(geom.volume_len);
-    let (free_clusters, extents) = bitmap_free_extents(&bitmap, &geom, volume_end)?;
+    let mut details = details(&geom);
+    // D-600: a map that cannot be used leaves the volume and its directories
+    // readable; keep the volume, count no cluster as free, and say why.
+    let (free_clusters, extents) = match read_bitmap(ctx, &geom, &mut fat, &root)? {
+        Ok(bitmap) => bitmap_free_extents(&bitmap, &geom, volume_end)?,
+        Err(why) => {
+            super::mark_allocation_unknown(&mut details, &why);
+            (0, Vec::new())
+        }
+    };
     Ok(FsInfo {
         kind: FsKind::ExFat,
         offset: ctx.offset,
@@ -575,7 +585,7 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         partition_index: ctx.partition_index,
         partition_type: ctx.partition_type.clone(),
         label: root.label,
-        details: details(&geom),
+        details,
         fat_cache: None,
         boot_at: None,
     })
@@ -768,13 +778,17 @@ impl Walker<'_, '_> {
             .data_len
             .min(self.limits.max_entry_bytes)
             .div_ceil(self.geom.cluster_size);
-        let mut used = 0u64;
-        for index in 0..needed.min(self.geom.cluster_count) {
-            if bitmap_used(bitmap, set.first_cluster.saturating_add(index)) == Some(true) {
-                used += 1;
-            }
-        }
-        Some(used)
+        // D-607: bit `n` of the map is cluster `n + 2`; clusters 0 and 1 are
+        // not in it. Counted a byte at a time.
+        let from = set.first_cluster.max(FIRST_DATA_CLUSTER);
+        let to = set
+            .first_cluster
+            .saturating_add(needed.min(self.geom.cluster_count));
+        Some(super::count_set_bits(
+            bitmap,
+            from - FIRST_DATA_CLUSTER,
+            to.saturating_sub(from),
+        ))
     }
 
     fn deleted_file(&mut self, set: &FileSet, record: Option<u64>) -> Result<Option<DeletedEntry>> {
@@ -872,7 +886,9 @@ pub fn deleted_entries(
     let geom = parse_geometry(boot, ctx.offset, ctx.max_len)?;
     let mut fat = FatReader::new(ctx, &geom);
     let root = read_root_info(ctx, &geom, &mut fat, limits)?;
-    let bitmap = read_bitmap(ctx, &geom, &mut fat, &root).ok();
+    let bitmap = read_bitmap(ctx, &geom, &mut fat, &root)
+        .ok()
+        .and_then(std::result::Result::ok);
     let mut walker = Walker {
         ctx,
         geom: &geom,

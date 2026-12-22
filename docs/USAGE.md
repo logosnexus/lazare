@@ -197,6 +197,16 @@ and the report says so with `FS_BOOT_BACKUP_USED`. A partition that is
 recognised but cannot be parsed raises `VOLUME_PARSE_FAILED` and is scanned
 raw; its regions carry `may_contain_allocated: true`.
 
+When a volume parses but its allocation map cannot be used (an NTFS `$Bitmap`
+or exFAT allocation bitmap that is too short, or that marks the volume's own
+metadata as free, as a zeroed map does), the volume is kept and no cluster in
+it is counted as free. `info` and `scan` say so with
+`VOLUME_ALLOCATION_UNKNOWN` and exit 3. `--mode auto` then scans the whole
+volume, live files included, and its region carries
+`may_contain_allocated: true`; `--mode unallocated` scans none of it;
+`--mode allocated` scans all of it. `--recover metadata` still reads the
+volume's deleted entries, each with an unknown allocation state.
+
 ### File types
 
 Without `--types`, every signature is searched: JPEG, PNG, PDF, DOCX, XLSX,

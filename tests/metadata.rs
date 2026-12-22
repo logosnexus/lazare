@@ -1490,9 +1490,11 @@ fn d490_overflowing_run_vcn_spoils_only_its_own_record() {
 
 /// D-492: a `$Bitmap` that marks the volume's own boot sector, `$MFT` and
 /// `$Bitmap` clusters free is refused, instead of reporting every cluster as
-/// free and carving allocated space as if it were unallocated.
+/// free and carving allocated space as if it were unallocated. D-600: the
+/// volume is kept, with no cluster counted as free and allocation unknown,
+/// instead of vanishing from detection.
 #[test]
-fn d492_zeroed_ntfs_bitmap_is_refused_not_all_free() {
+fn d600_zeroed_ntfs_bitmap_keeps_the_volume_not_all_free() {
     let mut image = synthetic_ntfs_image();
     let source = common::MemSource::new(image.clone());
     lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
@@ -1505,14 +1507,24 @@ fn d492_zeroed_ntfs_bitmap_is_refused_not_all_free() {
     let image = common::mbr_image(&[(2048, 0x07, &image)]);
     let source = common::MemSource::new(image.clone());
     let set = lazare::fs::detect_all(&source, image.len() as u64).unwrap();
-    assert!(set.volumes.is_empty(), "{:?}", set.volumes);
-    assert!(
-        set.errors
-            .iter()
-            .any(|e| e.reason.contains("cannot be trusted")),
-        "{:?}",
-        set.errors
-    );
+    assert!(set.errors.is_empty(), "{:?}", set.errors);
+    let [volume] = set.volumes.as_slice() else {
+        panic!("{:?}", set.volumes);
+    };
+    assert!(volume.allocation_unknown(), "{:?}", volume.details);
+    assert!(volume.free_extents.is_empty());
+    assert_eq!(volume.free_clusters, 0);
+    assert!(volume.details["warning"].contains("cannot be trusted"));
+    // Unallocated mode reads none of it; auto reads it whole.
+    let len = image.len() as u64;
+    let (_, none) =
+        lazare::scan::plan_extents(lazare::scan::ScanMode::Unallocated, &set.volumes, &[], len)
+            .unwrap();
+    assert!(none.is_empty(), "{none:?}");
+    let (_, all) =
+        lazare::scan::plan_extents(lazare::scan::ScanMode::Auto, &set.volumes, &[], len).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].offset, all[0].len), (volume.offset, volume.length));
 }
 
 /// D-495: a long name whose slots start at the end of one directory cluster
@@ -2848,4 +2860,166 @@ fn d577_ntfs_runs_from_vcn_zero_keep_their_piece() {
         .notes
         .iter()
         .any(|note| note == "runlist_not_contiguous_from_start"));
+}
+
+/// D-603 (review 2026-12-22, R10): long-name slots left by a set whose short
+/// entry is gone must not be glued onto the next set's name. A new set starts
+/// at a live slot with the 0x40 bit, at a slot whose checksum differs from
+/// the one before (the only sign left on deleted slots), or where a live
+/// sequence does not count down.
+#[test]
+fn d603_fat_long_name_slots_of_an_orphaned_set_are_not_merged() {
+    let payload = png_1x1();
+    let name = "real name.png";
+    for deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = fat_image_ex(&payload, Some(name), true, false, deleted);
+        let mut orphan_chars: Vec<u16> = "orphan.txt".encode_utf16().collect();
+        orphan_chars.push(0);
+        orphan_chars.resize(13, 0xFFFF);
+        let orphan = lfn_entry(0x41, 0x5A, &orphan_chars, deleted);
+        let set: Vec<u8> = image[DATA_START..DATA_START + 64].to_vec();
+        image[DATA_START..DATA_START + 32].copy_from_slice(&orphan);
+        image[DATA_START + 32..DATA_START + 96].copy_from_slice(&set);
+        let scan = scan(&image, dir.path(), true);
+        let row = row_by_hash(&scan.report, &sha256(&payload));
+        assert_eq!(
+            row["original_name"], name,
+            "deleted slots: {deleted}; {row}"
+        );
+    }
+}
+
+/// D-604 (review 2026-12-22, R11): on a truncated FAT32 image whose root
+/// directory cluster is inside the declared data area but past the readable
+/// one, the volume is refused (the FAT, read only as far as the image holds
+/// clusters, cannot hold the root's entry) with that reason, not as a FAT
+/// whose root cluster "is marked free".
+#[test]
+fn d604_fat32_root_beyond_the_readable_image_names_the_cause() {
+    let mut image = fat32_volume_sectors_spc(2048, 8);
+    image[0x2C..0x30].copy_from_slice(&250u32.to_le_bytes());
+    image[512 + 250 * 4..512 + 251 * 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    let source = common::MemSource::new(image.clone());
+    lazare::fs::probe(&source, 0, image.len() as u64, None, None)
+        .unwrap()
+        .expect("whole, the volume parses");
+    image.truncate(1024 * 512);
+    let source = common::MemSource::new(image.clone());
+    let err = lazare::fs::probe(&source, 0, image.len() as u64, None, None).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("beyond the readable image"), "{text}");
+    assert!(!text.contains("marked free"), "{text}");
+}
+
+#[path = "../fuzz/fuzz_targets/common.rs"]
+mod fuzz_common;
+
+/// D-608 (review 2026-12-22, S18): the `ntfs_mft` fuzz target put its input
+/// at byte 4096 while its boot sector puts `$MFT` at byte 512, so record 0
+/// read as zeros and every input stopped at "$MFT record 0 has bad
+/// signature". The committed seeds that start with `FILE` now reach the
+/// record parser.
+#[test]
+fn d608_ntfs_mft_fuzz_seeds_reach_the_record_parser() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/ntfs_mft");
+    let mut reached = 0;
+    let mut seeds = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let seed = fs::read(entry.unwrap().path()).unwrap();
+        if !seed.starts_with(b"FILE") {
+            continue;
+        }
+        seeds += 1;
+        let image = fuzz_common::ntfs_image(&seed);
+        assert_eq!(&image[fuzz_common::NTFS_MFT_OFFSET..][..4], b"FILE");
+        let src = fuzz_common::MemSource::new(image);
+        let result = lazare::fs::probe(&src, 0, src.len(), None, None);
+        let text = match &result {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        let stopped = [
+            "record 0 has bad signature",
+            "cannot read $MFT record 0",
+            "is outside the volume",
+        ];
+        if !stopped.iter().any(|s| text.contains(s)) {
+            reached += 1;
+        }
+    }
+    assert!(seeds > 0, "no FILE seed in the corpus");
+    assert_eq!(
+        reached, seeds,
+        "seeds that stopped before the record parser"
+    );
+}
+
+/// D-605 (review 2026-12-22, S3): one `$MFT` record may hold 4096 runs, each
+/// kept as a piece, and the scan budget counted records, so 4096 entries
+/// could retain about 1 GiB of pieces outside `--max-memory`. The pieces
+/// one scan keeps now come out of `max_work_bytes` (within `--max-memory`):
+/// the entry that reaches the budget keeps the pieces that fit, marked as
+/// truncated, and the records after it are counted as unscanned.
+#[test]
+fn d605_ntfs_pieces_kept_by_one_scan_are_bounded() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    let mut runs = runlist(1, 100);
+    for _ in 1..8 {
+        runs.extend(runlist(1, 2));
+    }
+    runs.push(0);
+    let size = 8 * CLUSTER as u64;
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("fragments.png")),
+            nonresident_attr(0x80, &runs, size, 0),
+        ],
+        false,
+    );
+    insert_mft_record(
+        &mut image,
+        9,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("after.png")),
+            resident_attr(0x80, &payload),
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let run = |limits: &lazare::fs::MetadataLimits| {
+        lazare::fs::ntfs::deleted_entries(&ctx, image.get(..512).unwrap(), limits).unwrap()
+    };
+    let named = |deleted: &lazare::fs::DeletedEntries, name: &str| {
+        deleted
+            .entries
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .cloned()
+    };
+
+    let full = run(&DEFAULT_METADATA_LIMITS);
+    assert_eq!(named(&full, "fragments.png").unwrap().pieces.len(), 8);
+    assert!(named(&full, "after.png").is_some());
+
+    let mut tight = DEFAULT_METADATA_LIMITS;
+    tight.max_work_bytes = 3 * std::mem::size_of::<lazare::fs::MetadataPiece>() as u64;
+    let cut = run(&tight);
+    let entry = named(&cut, "fragments.png").expect("the entry keeps what fits");
+    assert_eq!(entry.pieces.len(), 3);
+    assert!(
+        entry.notes.iter().any(|n| n == "truncated_by_limits"),
+        "{entry:?}"
+    );
+    assert_eq!(entry.clipped_from, Some(size));
+    assert!(named(&cut, "after.png").is_none());
+    assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
 }

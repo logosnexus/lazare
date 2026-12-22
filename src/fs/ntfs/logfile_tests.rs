@@ -489,3 +489,28 @@ fn d496_log_walk_polls_the_deadline() {
     assert!(parsed.stats.limited);
     assert!(parsed.ops.is_empty());
 }
+
+// D-602: a full de-duplication set stops the walk at a new LSN only; a page
+// that repeats records already seen (here: a copy of the only page) does not
+// end the walk or mark it cut short.
+#[test]
+fn d602_a_full_seen_set_skips_a_duplicate_lsn_without_stopping() {
+    let image = file_record(42, 2, true, &[data_attr(&[(10, 1)], 4096)]);
+    let mut log = build_log(
+        &[
+            (30, log_record(30, &dealloc(42, &image))),
+            (31, log_record(31, &dealloc(43, &image))),
+        ],
+        0,
+    );
+    let page = log[2 * PAGE..3 * PAGE].to_vec();
+    log.truncate(3 * PAGE);
+    log.extend_from_slice(&page);
+    let tight = LogLimits {
+        max_seen: 2,
+        ..limits()
+    };
+    let parsed = parse_log(&mut log, &geom(), &tight, &MetadataStop::default());
+    assert_eq!(parsed.stats.records, 2);
+    assert!(!parsed.stats.limited, "{:?}", parsed.stats);
+}
