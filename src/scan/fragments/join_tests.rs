@@ -246,3 +246,93 @@ fn d622_join_enumeration_ends_at_the_fragment_deadline() {
         "nothing read past the deadline"
     );
 }
+
+fn png_stitch(sha256: &str) -> CarvedData {
+    CarvedData {
+        candidate: Candidate {
+            offset: 0,
+            extent_end: 1 << 20,
+            extent_id: 0,
+            kind: FileType::Png,
+        },
+        payload: PayloadSpec::Join {
+            fragments: Vec::new(),
+        },
+        output_len: 4096,
+        analysis: Analysis {
+            end: 4096,
+            complete: true,
+            score: 100,
+            width: None,
+            height: None,
+            notes: Vec::new(),
+            repair_suffix: &[],
+            integrity_checks: Vec::new(),
+            validated_prefix: 0,
+        },
+        sha256: sha256.to_string(),
+        sha256_original: None,
+        repaired: false,
+        repair_suffix: Vec::new(),
+        crop_repair: false,
+        recovered_rows: None,
+        total_rows: None,
+        validation: Validation::Decoded,
+        validity: Validity::Verified,
+        tail_trimmed_bytes: 0,
+        validation_notes: Vec::new(),
+        validated_bytes: 4096,
+        validation_checks: Vec::new(),
+        fragments: Vec::new(),
+        checks: None,
+        confidence: Some(100),
+        alternatives: None,
+        join: None,
+        join_alternatives: None,
+        custom: None,
+    }
+}
+
+fn oracle_join(cut: u64, gap: u64) -> FragmentJoin {
+    FragmentJoin {
+        cut,
+        tail_start: cut + gap * CLUSTER,
+        footer_end: 1 << 16,
+        gap_clusters: gap,
+        gap_matches: gap,
+        png_oracle: true,
+    }
+}
+
+fn oracle_result(stitches: &[(FragmentJoin, &str)]) -> CarvedData {
+    let mut state = JoinAttemptState::new(100);
+    for (join, sha256) in stitches {
+        let data = png_stitch(sha256);
+        state.note_oracle(join, &data);
+        state.alternatives += 1;
+        state.checks += 1;
+        state.note_success(join, data);
+    }
+    finish_oracle_join(state).unwrap()
+}
+
+/// D-624 (review R18): two PNG chunk-CRC stitches with other geometry but the
+/// same bytes are one solution, so the result stays `verified` with a single
+/// row; other bytes still make it `suspect`.
+#[test]
+fn d624_png_oracle_stitches_with_the_same_bytes_are_one_solution() {
+    let same = oracle_result(&[
+        (oracle_join(CLUSTER, 1), "aa"),
+        (oracle_join(2 * CLUSTER, 2), "aa"),
+    ]);
+    assert_eq!(same.validity, Validity::Verified);
+    assert!(same.join.as_ref().unwrap().unique);
+    assert!(same.join_alternatives.is_none());
+
+    let other = oracle_result(&[
+        (oracle_join(CLUSTER, 1), "aa"),
+        (oracle_join(2 * CLUSTER, 2), "bb"),
+    ]);
+    assert_eq!(other.validity, Validity::Suspect);
+    assert_eq!(other.join_alternatives.as_ref().unwrap().len(), 2);
+}
