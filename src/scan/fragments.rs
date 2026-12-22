@@ -223,6 +223,9 @@ struct FragmentHeadClassification {
     png_crc_limit: bool,
 }
 
+/// Per head (offset, type): whether the head pass visits it.
+pub(in crate::scan) type HeadFlags = HashMap<(u64, FileType), bool>;
+
 /// D-204/D-314: the PNG heads whose first bytes hold a chunk-CRC oracle gap.
 /// Each probe reads up to [`png_oracle_cap`] bytes into one buffer charged to
 /// `--max-memory`; a stop ends the probing.
@@ -241,7 +244,7 @@ struct FragmentHeadClassification {
 /// that the allowance ran out (the stage then reports its candidate limit).
 pub(in crate::scan) fn png_crc_join_heads(
     source: &dyn ImageSource,
-    (candidates, volumes, required): (&[Candidate], &[FsInfo], &HashMap<(u64, FileType), bool>),
+    (candidates, volumes, required): (&[Candidate], &[FsInfo], &HeadFlags),
     (opts, stop, deadline): (&ScanOptions, &Stop, Instant),
     budget: &MemoryBudget,
     warnings: &mut Vec<Warning>,
@@ -280,15 +283,13 @@ pub(in crate::scan) fn png_crc_join_heads(
     }
     let _guard = BudgetGuard::assume(budget, cap);
     let mut found = HashSet::new();
-    let mut probes = 0usize;
-    for cand in candidates.iter().filter(probed) {
+    for (probes, cand) in candidates.iter().filter(probed).enumerate() {
         if stop.check() || Instant::now() >= deadline {
             break;
         }
         if probes >= opts.max_frag_candidates {
             return (found, true);
         }
-        probes += 1;
         if png_head_needs_crc_join(source, cand, opts, (&mut head, cap)) {
             found.insert((cand.offset, cand.kind));
         }
