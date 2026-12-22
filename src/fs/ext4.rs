@@ -158,9 +158,18 @@ impl<'a, 'b> Volume<'a, 'b> {
                 meta: MetaIndex::default(),
                 journal: JournalState::None,
             };
+            // D-578: what the replay keeps comes out of the memory one
+            // metadata read may take under `--max-memory`.
+            let budget = journal::ReplayBudget {
+                read_bytes: MAX_REPLAY_BYTES,
+                memory: match ctx.reads.max_read_bytes {
+                    0 => journal::MAX_REPLAY_MEMORY,
+                    n => n.min(journal::MAX_REPLAY_MEMORY),
+                },
+            };
             match probe
                 .journal()
-                .map(|j| journal::replay_overlay(&probe.blocks, &j, MAX_REPLAY_BYTES))
+                .map(|j| journal::replay_overlay(&probe.blocks, &j, budget))
             {
                 Ok(overlay) => {
                     let state = JournalState::Replayed {

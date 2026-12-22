@@ -709,3 +709,63 @@ fn d478_an_external_journal_is_reported_and_not_read() {
     assert_within_oracle(&info, "ext4_kernel", 4096);
     survives(&bytes, "external journal");
 }
+
+/// `ext4_dirty`'s journal: log block `pos` lives at this file-system block
+/// (the journal inode's extents, as `debugfs` prints them).
+fn dirty_journal_block(pos: u64) -> u64 {
+    match pos {
+        0..=9 => 8 + pos,
+        10..=24 => 19 + pos - 10,
+        _ => 163 + pos - 25,
+    }
+}
+
+#[test]
+fn d578_journal_revoke_records_stay_inside_the_replay_memory() {
+    // The transaction the replay starts at (sequence 2, log block 1) is
+    // replaced by 60 full revoke blocks (510 64-bit records each, about
+    // 30 000 in all) and a commit block. Under a 1 MiB memory allowance the
+    // replay stops at them and says so; with the default allowance it reads
+    // the whole transaction.
+    let mut bytes = image("ext4_dirty");
+    let block = 4096usize;
+    let at = |pos: u64| dirty_journal_block(pos) as usize * block;
+    let jsb = at(0);
+    assert_eq!(&bytes[jsb..jsb + 4], &0xC03B_3998u32.to_be_bytes());
+    assert_eq!(&bytes[jsb + 0x18..jsb + 0x20], &[0, 0, 0, 2, 0, 0, 0, 1]);
+    assert_eq!(&bytes[at(1)..at(1) + 4], &0xC03B_3998u32.to_be_bytes());
+    // The kernel sets the revoke feature with the first revoke it logs.
+    bytes[jsb + 0x2B] |= 0x1;
+    let header = |buf: &mut [u8], kind: u32| {
+        buf[..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+        buf[4..8].copy_from_slice(&kind.to_be_bytes());
+        buf[8..12].copy_from_slice(&2u32.to_be_bytes());
+    };
+    let mut next = 1_000_000u64;
+    for pos in 1..=60u64 {
+        let buf = &mut bytes[at(pos)..at(pos) + block];
+        buf.fill(0);
+        header(buf, 5);
+        buf[12..16].copy_from_slice(&(block as u32).to_be_bytes());
+        for record in buf[16..].as_chunks_mut::<8>().0 {
+            record.copy_from_slice(&next.to_be_bytes());
+            next += 1;
+        }
+    }
+    let commit = &mut bytes[at(61)..at(61) + block];
+    commit.fill(0);
+    header(commit, 2);
+    let src = MemSource::new(bytes);
+    let journal = |max_read_bytes: u64| {
+        let mut ctx = ctx_for(&src);
+        ctx.reads.max_read_bytes = max_read_bytes;
+        fs::ext4::parse(&ctx).unwrap().details
+    };
+    let limited = journal(1 << 20);
+    assert!(
+        limited["journal"].contains("replay stopped before the end of the log"),
+        "{limited:?}"
+    );
+    let full = journal(0);
+    assert!(!full["journal"].contains("replay stopped"), "{full:?}");
+}
