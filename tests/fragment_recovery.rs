@@ -602,10 +602,15 @@ fn d258_png_crc_join_tail_must_be_free_up_to_its_footer() {
     );
 }
 
+/// D-624 (review R18): a chunk whose missing bytes appear twice yields two
+/// CRC-valid geometries, but both give the original's bytes, so they are one
+/// solution: one `verified` row with a unique join, not a `suspect` one with
+/// two identical alternatives (as H-30 reported it before). Stitches with
+/// other bytes still make the row `suspect` with every alternative listed;
+/// the library test `d624_png_oracle_stitches_with_the_same_bytes_are_one_solution`
+/// checks both, since no PNG gives two decodable stitches with other bytes.
 #[test]
-fn h30_ambiguous_png_crc_joins_are_suspect() {
-    // A chunk whose missing bytes appear more than once in the tail yields two
-    // CRC-valid geometries. H-30 must emit one suspect row, not pick a winner.
+fn d624_png_crc_joins_with_the_same_bytes_are_one_verified_row() {
     let data = corpus_png("png_05_1bit_400x300.png");
     let split = 1;
     let gap = 1;
@@ -618,18 +623,11 @@ fn h30_ambiguous_png_crc_joins_are_suspect() {
         .files
         .iter()
         .find(|f| f.source == lazare::scan::file_source::JOINED)
-        .expect("a splice must still be reported");
-    // D-576: the alternatives and the demotion are separate promises; a
-    // regression that kept one and dropped the other passed the old `||`.
-    assert!(
-        joined.join_alternatives.is_some(),
-        "an ambiguous join must expose its alternatives: {joined:#?}"
-    );
-    assert_eq!(
-        joined.validity,
-        Validity::Suspect,
-        "an ambiguous join must be suspect"
-    );
+        .expect("the splice is reported");
+    assert_eq!(joined.sha256, lazare::util::sha256_hex(&data));
+    assert_eq!(joined.validity, Validity::Verified, "{joined:#?}");
+    assert!(joined.join.as_ref().expect("join evidence").unique);
+    assert!(joined.join_alternatives.is_none(), "{joined:#?}");
 }
 
 /// D-576: the shared PNG fixture refuses a cluster it cannot fill instead of
