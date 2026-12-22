@@ -2889,3 +2889,25 @@ fn d603_fat_long_name_slots_of_an_orphaned_set_are_not_merged() {
         );
     }
 }
+
+/// D-604 (review 2026-12-22, R11): on a truncated FAT32 image whose root
+/// directory cluster is inside the declared data area but past the readable
+/// one, the volume is refused (the FAT, read only as far as the image holds
+/// clusters, cannot hold the root's entry) with that reason, not as a FAT
+/// whose root cluster "is marked free".
+#[test]
+fn d604_fat32_root_beyond_the_readable_image_names_the_cause() {
+    let mut image = fat32_volume_sectors_spc(2048, 8);
+    image[0x2C..0x30].copy_from_slice(&250u32.to_le_bytes());
+    image[512 + 250 * 4..512 + 251 * 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    let source = common::MemSource::new(image.clone());
+    lazare::fs::probe(&source, 0, image.len() as u64, None, None)
+        .unwrap()
+        .expect("whole, the volume parses");
+    image.truncate(1024 * 512);
+    let source = common::MemSource::new(image.clone());
+    let err = lazare::fs::probe(&source, 0, image.len() as u64, None, None).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("beyond the readable image"), "{text}");
+    assert!(!text.contains("marked free"), "{text}");
+}

@@ -143,6 +143,15 @@ fn parse_geometry(boot: &[u8], offset: u64, max_len: u64) -> Result<Fat32Geometr
     if root_cluster < 2 || root_cluster >= declared_clusters.saturating_add(2) {
         bail!("FAT32: root directory cluster {root_cluster} is outside the data area");
     }
+    // D-604: the FAT is read, and the directories walked, only as far as the
+    // image holds clusters; a root past them would be reported as "marked
+    // free" by the FAT check, so name the real cause.
+    if root_cluster >= total_clusters.saturating_add(2) {
+        bail!(
+            "FAT32: root directory cluster {root_cluster} lies beyond the readable image \
+             ({total_clusters} of {declared_clusters} clusters are present)"
+        );
+    }
 
     let fat_entries = total_clusters
         .checked_add(2)
