@@ -491,3 +491,40 @@ fn d501_custom_reason_follows_a_lowered_validity() {
         "{file:?}"
     );
 }
+
+/// D-499 (review P-S2, C3): the custom carve records are charged to
+/// `--max-memory` as they are kept; a pool that cannot hold them all stops
+/// the pass with a warning that names the limit, instead of growing them
+/// past it unseen.
+#[test]
+fn d499_custom_carve_records_are_held_to_max_memory() {
+    let sigs = "[[signature]]\nname = \"aa\"\nextension = \"bin\"\nheader = \"41 41\"\n\
+                max-size = \"1K\"\n";
+    let img = vec![0x41u8; 4 * MIB];
+    let (out, report) = scan_image(
+        sigs,
+        &img,
+        &[
+            "--max-truncated-size",
+            "256",
+            "--max-memory",
+            "16M",
+            "--types",
+            "jpeg",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    let carved = carve_offsets(&report).len();
+    assert!(carved > 0 && carved < 4 * MIB / 256, "{carved} carves");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("custom-signature carve(s)"))),
+        "{}",
+        report["warnings"]
+    );
+}
