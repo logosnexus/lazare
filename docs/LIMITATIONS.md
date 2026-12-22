@@ -233,7 +233,11 @@ behind it where one exists.
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the
   report marks such a stop as `nondeterministic_stop: true`. All of them exit
-  with code 3 and a coded warning. `--max-work-per-candidate` counts the bytes
+  with code 3 and a coded warning. During `--recover metadata` the deadline
+  and Ctrl-C are checked between records, directory clusters, log pages and
+  4 MiB slices of a long metadata read, not inside one step: the runs of one
+  `$MFT` record, and the indexing of a USN journal already read into memory,
+  finish before the stop is seen. `--max-work-per-candidate` counts the bytes
   each analyzer and validator reads; the pixels a JPEG or PNG check decodes
   are bounded by `--max-validator-memory` instead.
 - **Panic containment.** A panic in one candidate's analysis is contained and

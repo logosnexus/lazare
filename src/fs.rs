@@ -212,7 +212,9 @@ pub struct MetadataLimits {
     pub max_candidates: u64,
     /// Effective `--max-output` cap (`u64::MAX` means unlimited).
     pub max_output_bytes: u64,
-    /// Overall metadata wall-clock budget; zero means unlimited.
+    /// Overall metadata wall-clock budget; zero means unlimited. The
+    /// parsers never read it: the metadata pass turns it into the deadline
+    /// of [`MetadataReads::stop`], which they poll (D-290, D-601).
     pub time_budget: Duration,
     /// NTFS history sources read by `--metadata-history` (D-153). All off by
     /// default, so a plain `--metadata` scan is unchanged.

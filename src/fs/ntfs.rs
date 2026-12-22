@@ -620,6 +620,14 @@ fn read_int_le(b: &[u8]) -> i64 {
     }
 }
 
+/// D-601: bytes of a metadata stream read between two polls of the stop.
+const READ_SLICE: u64 = 4 << 20;
+
+/// D-601: the error of a metadata read cut short by the deadline or an
+/// interrupt, which the pass reports as its stop, not as damage.
+pub(crate) const STOPPED_READ: &str =
+    "NTFS: metadata read stopped by the time budget or an interrupt";
+
 impl NtfsCtx<'_> {
     fn read_logical(&self, runs: &[Run], byte_off: u64, len: u64) -> Result<Vec<u8>> {
         if len > 512 * 1024 * 1024 {
@@ -692,12 +700,26 @@ impl NtfsCtx<'_> {
                     if phys_end > self.volume_offset.saturating_add(self.volume_len) {
                         bail!("NTFS: run points outside the volume");
                     }
-                    let take = usize::try_from(take).unwrap_or(usize::MAX);
-                    let Some(bytes) = read_or_unreadable(self.source, self.reads, phys, take)?
-                    else {
-                        bail!("NTFS: unreadable metadata range at byte {phys}");
-                    };
-                    out.extend_from_slice(&bytes);
+                    // D-601: a long stream (`$Bitmap`, `$LogFile`, the USN
+                    // journal) is read in slices, and the pass's deadline and
+                    // interrupt are polled between them, so one read no longer
+                    // outlasts `--time-budget` or Ctrl-C by its whole length.
+                    let mut at = phys;
+                    let mut left = take;
+                    while left > 0 {
+                        if self.reads.stop.reached() {
+                            bail!("{STOPPED_READ}");
+                        }
+                        let n = left.min(READ_SLICE);
+                        let len = usize::try_from(n).unwrap_or(usize::MAX);
+                        let Some(bytes) = read_or_unreadable(self.source, self.reads, at, len)?
+                        else {
+                            bail!("NTFS: unreadable metadata range at byte {at}");
+                        };
+                        out.extend_from_slice(&bytes);
+                        at = at.saturating_add(n);
+                        left -= n;
+                    }
                 }
                 None => out.resize(out.len().saturating_add(take as usize), 0),
             }
@@ -2140,5 +2162,67 @@ mod tests {
         let err = ntfs.read_logical(&runs, 0, 400 << 20).unwrap_err();
         assert!(err.to_string().contains("does not cover"), "{err}");
         assert_eq!(ntfs.read_logical(&runs, 0, 8192).unwrap().len(), 8192);
+    }
+
+    /// Zeros that request the interrupt on their first read and count reads.
+    struct StopAfterFirst<'a> {
+        len: u64,
+        interrupt: &'a crate::scan::Interrupt,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ImageSource for StopAfterFirst<'_> {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.interrupt.request();
+            let n = buf.len().min(self.len.saturating_sub(offset) as usize);
+            buf[..n].fill(0);
+            Ok(n)
+        }
+    }
+
+    /// D-601 (review 2026-12-22, R5): a long metadata stream is read in
+    /// slices with the stop polled between them, so a `$Bitmap` or
+    /// `$LogFile` read ends at the next slice after Ctrl-C or the deadline
+    /// instead of reading the whole stream first.
+    #[test]
+    fn d601_a_long_metadata_read_stops_between_slices() {
+        let interrupt = crate::scan::Interrupt::new();
+        let source = StopAfterFirst {
+            len: 32 << 20,
+            interrupt: &interrupt,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let ntfs = NtfsCtx {
+            source: &source,
+            volume_offset: 0,
+            volume_len: 32 << 20,
+            cluster_size: 4096,
+            bytes_per_sector: 512,
+            reads: MetadataReads {
+                stop: crate::fs::MetadataStop {
+                    deadline: None,
+                    interrupt: Some(&interrupt),
+                },
+                ..MetadataReads::default()
+            },
+        };
+        let runs = [Run {
+            vcn: 0,
+            lcn: Some(0),
+            clusters: (16 << 20) / 4096,
+        }];
+        let err = ntfs.read_logical(&runs, 0, 16 << 20).unwrap_err();
+        assert_eq!(err.to_string(), STOPPED_READ);
+        assert_eq!(
+            source.reads.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "slices read after the stop"
+        );
     }
 }

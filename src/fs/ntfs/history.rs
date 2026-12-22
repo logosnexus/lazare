@@ -211,7 +211,12 @@ fn logfile_entries(
     let want = size.min(work / 2);
     stats.limited |= want < size;
     let Ok(mut log) = scan.ntfs.read_logical(&runs, 0, want) else {
-        stats.unreadable += 1;
+        // D-601: a read cut short by the stop is a limit, not damage.
+        if scan.ctx.reads.stop.reached() {
+            stats.limited = true;
+        } else {
+            stats.unreadable += 1;
+        }
         return Ok(());
     };
     let record_size = scan.geom.record_size;
@@ -379,7 +384,8 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
         for record in FIRST_USER_RECORD..records {
             if found.full()
                 || snap.pieces_left.get() == 0
-                || (record % 256 == 0 && scan.ctx.reads.stop.reached())
+                // D-601: every record, as the live walk does (D-496).
+                || scan.ctx.reads.stop.reached()
             {
                 stats.limited = true;
                 break;
@@ -547,7 +553,10 @@ fn read_usn_journal(scan: &MftScan<'_, '_>, stats: &mut HistoryStats) -> Option<
 
 fn usn_pass(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistoryStats) {
     let Some(journal) = read_usn_journal(scan, stats) else {
-        if !stats.usn_absent {
+        if scan.ctx.reads.stop.reached() {
+            // D-601: stopped, not unreadable.
+            stats.limited = true;
+        } else if !stats.usn_absent {
             stats.unreadable += 1;
         }
         return;

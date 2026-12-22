@@ -555,6 +555,9 @@ fn deleted_entries_for_volume(
             }
             Some(deleted.entries)
         }
+        // D-601: a volume whose reads the deadline or Ctrl-C cut short is
+        // reported by the pass's own stop, not as a parse failure.
+        Ok(Err(_)) if metadata_stop_reached(ctx, state.stats) => None,
         Ok(Err(_)) => {
             state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
             None
