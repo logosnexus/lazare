@@ -443,6 +443,7 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
     check_destination(spec.output, spec.force)?;
     make_parent(spec.output)?;
     let paths = resume_paths(spec.output);
+    refuse_aux_over_source(spec, &paths)?;
     let _lock = resume::Lock::acquire(&paths.lock)?;
     let start = resume::start(spec, format, &paths)?;
     let resumed_at = start.offset;
@@ -485,6 +486,28 @@ pub fn image_to_file_as(spec: &ImageSpec<'_>, format: &OutputFormat) -> Result<I
             None => Err(error),
         },
     }
+}
+
+/// D-527 (P-I2): the partial copy, its state and the lock are created,
+/// written, truncated or removed by a run, so none may be one of the source's
+/// files (`lazare image out.lazare-partial -o out` would delete its source).
+fn refuse_aux_over_source(spec: &ImageSpec<'_>, paths: &ResumePaths) -> Result<()> {
+    let sources: Vec<PathBuf> = spec
+        .resume
+        .source_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    for aux in [&paths.partial, &paths.state, &paths.lock] {
+        refuse_same_file(&sources, aux, "source").with_context(|| {
+            format!(
+                "the output '{}' keeps its unfinished copy in '{}'",
+                spec.output.display(),
+                aux.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// How a copy loop ended.
@@ -563,7 +586,11 @@ impl<'a> StateSaver<'a> {
         state.done = done;
         state.sha256 = hex(&hasher.clone().finalize());
         state.unreadable = snapshot(regions);
-        state.elapsed_secs = (self.earlier + self.started.elapsed()).as_secs_f64();
+        // P-I1/D-526: saturating, whatever the earlier run recorded.
+        state.elapsed_secs = self
+            .earlier
+            .saturating_add(self.started.elapsed())
+            .as_secs_f64();
         state.e01 = e01;
         state.save(&self.paths.state)?;
         self.saved.set(Some(done));
@@ -791,7 +818,7 @@ fn copy_chunks(
         sha256,
         md5,
         sha1,
-        elapsed: plan.elapsed + started.elapsed(),
+        elapsed: plan.elapsed.saturating_add(started.elapsed()),
     }))
 }
 
@@ -825,18 +852,46 @@ fn publish(temp: &Path, output: &Path, force: bool) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 bail!("the output '{}' appeared during the copy", output.display())
             }
-            Err(_) => {
-                ensure!(
-                    std::fs::symlink_metadata(output).is_err(),
-                    "the output '{}' appeared during the copy",
-                    output.display()
-                );
-            }
+            // D-533 (N-I4): no hard links here (FAT, exFAT, some network
+            // file systems); an exclusive rename still never replaces a file.
+            Err(_) => return rename_no_replace(temp, output),
         }
     }
     if cfg!(windows) && output.exists() {
         std::fs::remove_file(output)
             .with_context(|| format!("cannot replace '{}'", output.display()))?;
+    }
+    std::fs::rename(temp, output)
+        .with_context(|| format!("cannot move the image to '{}'", output.display()))?;
+    sync_parent(output)
+}
+
+/// D-533: move `temp` to `output` only if `output` does not exist, in one
+/// step where the system has one (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `RENAME_EXCL` on macOS). Elsewhere, or where the file system refuses the
+/// flag, the name is checked first, which leaves a short race.
+fn rename_no_replace(temp: &Path, output: &Path) -> Result<()> {
+    let appeared = || anyhow::anyhow!("the output '{}' appeared during the copy", output.display());
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, temp, CWD, output, RenameFlags::NOREPLACE) {
+            Ok(()) => return sync_parent(output),
+            Err(rustix::io::Errno::EXIST) => return Err(appeared()),
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {}
+            Err(error) => {
+                return Err(std::io::Error::from(error))
+                    .with_context(|| format!("cannot move the image to '{}'", output.display()))
+            }
+        }
+    }
+    if std::fs::symlink_metadata(output).is_ok() {
+        return Err(appeared());
     }
     std::fs::rename(temp, output)
         .with_context(|| format!("cannot move the image to '{}'", output.display()))?;
@@ -907,6 +962,22 @@ pub fn check_map_path(path: &Path, force: bool) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn d533_the_fallback_rename_never_replaces_an_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("t.partial");
+        let output = dir.path().join("t.raw");
+        std::fs::write(&temp, b"new").unwrap();
+        std::fs::write(&output, b"someone else's").unwrap();
+        let error = rename_no_replace(&temp, &output).unwrap_err().to_string();
+        assert!(error.contains("appeared during the copy"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"someone else's");
+        std::fs::remove_file(&output).unwrap();
+        rename_no_replace(&temp, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
 
     struct Mem(Vec<u8>);
 

@@ -387,6 +387,7 @@ fn info(args: InfoArgs) -> Result<i32> {
             .unwrap_or_default();
         imaging::refuse_same_file(&backing, log, "image")
             .context("--log-file would overwrite the image")?;
+        refuse_outputs_as_segments(&[("--log-file", log.as_path())], image.format, &backing)?;
     }
     ui::release_log()?;
     for notice in &image.warnings {
@@ -568,7 +569,11 @@ fn refuse_scan_outputs_over_backing_files(
         .map(|identity| identity.files().iter().map(|f| f.path.clone()).collect())
         .unwrap_or_default();
     refuse_scan_outputs_over(args, &backing)?;
-    refuse_scan_outputs_as_segments(args, image.format, &backing)
+    let written: Vec<(&'static str, &Path)> = scan_file_paths(args)
+        .into_iter()
+        .filter(|(flag, _)| *flag != "--resume")
+        .collect();
+    refuse_outputs_as_segments(&written, image.format, &backing)
 }
 
 /// D-293: whether a file with extension `ext` beside the opened set would be
@@ -603,9 +608,10 @@ fn extends_segment_set(format: crate::io::InputFormat, backing: &[PathBuf], ext:
 /// D-293: refuse a report, session or log path that the next open of the
 /// image would read as one more segment (`disk.E02` beside `disk.E01`,
 /// `t.003` beside `t.001` and `t.002`): it would be added to the evidence, or
-/// make the set fail to open.
-fn refuse_scan_outputs_as_segments(
-    args: &ScanArgs,
+/// make the set fail to open. D-527: also `image`'s image, map and log and
+/// `info`'s log, each `(option, path)` in `written`.
+pub(super) fn refuse_outputs_as_segments(
+    written: &[(&str, &Path)],
     format: crate::io::InputFormat,
     backing: &[PathBuf],
 ) -> Result<()> {
@@ -619,10 +625,7 @@ fn refuse_scan_outputs_as_segments(
         .iter()
         .map(|path| imaging::resolve_for_compare(path))
         .collect();
-    for (flag, path) in scan_file_paths(args) {
-        if flag == "--resume" {
-            continue;
-        }
+    for &(flag, path) in written {
         let target = imaging::resolve_for_compare(path);
         let Some(ext) = target.extension().and_then(|ext| ext.to_str()) else {
             continue;
@@ -634,6 +637,9 @@ fn refuse_scan_outputs_as_segments(
             segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
         });
         if let Some(segment) = beside {
+            if flag == "--log-file" {
+                ui::refuse_held_log();
+            }
             bail!(
                 "{flag} '{}' would be read as a segment of the image '{}' the next time it \
                  is opened; choose another name",

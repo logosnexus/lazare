@@ -37,6 +37,8 @@ pub struct HtmlOptions {
     pub max_decoded_bytes: u64,
     /// D-135: most memory one preview decode may use.
     pub max_decode_memory: u64,
+    /// D-537 (R1): most bytes read in total to find camera (EXIF) lines.
+    pub max_exif_bytes: u64,
     /// D-144 (LZ-15): the `--sync` durability policy for the page.
     pub sync: crate::scan::SyncMode,
 }
@@ -49,6 +51,7 @@ impl Default for HtmlOptions {
             max_source_bytes: 64 * 1024 * 1024,
             max_decoded_bytes: 256 * 1024 * 1024,
             max_decode_memory: thumb::DEFAULT_PREVIEW_MEMORY,
+            max_exif_bytes: 256 * 1024 * 1024,
             sync: crate::scan::SyncMode::default(),
         }
     }
@@ -63,6 +66,9 @@ pub struct HtmlSummary {
     pub thumbnails: usize,
     /// Image files left without a preview because a bound was reached.
     pub budget_skipped: usize,
+    /// JPEG files whose camera details were not read because the EXIF read
+    /// bound was reached.
+    pub exif_skipped: usize,
     /// Sections of the page.
     pub groups: usize,
 }
@@ -204,16 +210,34 @@ fn group_key(card: &Card<'_>) -> GroupKey {
     }
 }
 
-fn gather<'a>(report: &'a ScanReport, opts: &HtmlOptions) -> (Vec<Card<'a>>, usize) {
+/// What `gather` left out because a bound was reached.
+struct Skipped {
+    previews: usize,
+    exif: usize,
+}
+
+fn gather<'a>(report: &'a ScanReport, opts: &HtmlOptions) -> (Vec<Card<'a>>, Skipped) {
+    // D-537 (R1): the EXIF reads share one total bound, as previews do, so a
+    // run with many JPEGs does not read 128 KiB of each to build the page.
+    let (mut exif_used, mut exif_skipped) = (0u64, 0usize);
     let mut cards: Vec<Card<'a>> = report
         .files
         .iter()
         .map(|file| {
             let path = locate(file, report);
-            let exif = (file.file_type == FileType::Jpeg)
-                .then(|| path.as_deref().and_then(|p| read_prefix(p, EXIF_PREFIX)))
-                .flatten()
-                .and_then(|bytes| contained(|| exif::parse_jpeg(&bytes)));
+            let mut exif = None;
+            if file.file_type == FileType::Jpeg {
+                if let Some(p) = path.as_deref() {
+                    let want = file.carved_size.clamp(1, EXIF_PREFIX);
+                    if exif_used.saturating_add(want) > opts.max_exif_bytes {
+                        exif_skipped += 1;
+                    } else {
+                        exif_used = exif_used.saturating_add(want);
+                        exif = read_prefix(p, want)
+                            .and_then(|bytes| contained(|| exif::parse_jpeg(&bytes)));
+                    }
+                }
+            }
             Card {
                 file,
                 path,
@@ -263,7 +287,13 @@ fn gather<'a>(report: &'a ScanReport, opts: &HtmlOptions) -> (Vec<Card<'a>>, usi
         });
         made += usize::from(card.thumb.is_some());
     }
-    (cards, skipped)
+    (
+        cards,
+        Skipped {
+            previews: skipped,
+            exif: exif_skipped,
+        },
+    )
 }
 
 /// D-163: run one preview step on carved (hostile) bytes so that a panic in
@@ -348,12 +378,25 @@ fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, o
         escape(&report.started_at),
         summary.cards
     );
-    if let (Some(case), examiner) = (report.case_id.as_deref(), report.examiner.as_deref()) {
+    // D-537 (N-U7): an examiner given without a case number is shown too.
+    let case_line: Vec<String> = [
+        report
+            .case_id
+            .as_deref()
+            .map(|c| format!("case {}", escape(c))),
+        report
+            .examiner
+            .as_deref()
+            .map(|e| format!("examiner {}", escape(e))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !case_line.is_empty() {
         let _ = writeln!(
             out,
-            "<p class=\"meta\">case {}{}</p>",
-            escape(case),
-            examiner.map_or_else(String::new, |e| format!(" &middot; examiner {}", escape(e)))
+            "<p class=\"meta\">{}</p>",
+            case_line.join(" &middot; ")
         );
     }
     for warning in &report.warnings {
@@ -374,6 +417,13 @@ fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, o
             opts.max_thumbnails,
             opts.max_source_bytes,
             opts.max_decoded_bytes
+        );
+    }
+    if summary.exif_skipped > 0 {
+        let _ = writeln!(
+            out,
+            "<div class=\"note\">{} JPEG file(s) have no camera details because at most {} bytes are read in total to find them; the files are still listed and linked.</div>",
+            summary.exif_skipped, opts.max_exif_bytes
         );
     }
 }
@@ -447,7 +497,7 @@ fn write_card(out: &mut String, card: &Card<'_>, page_dir: &Path) {
 /// Render the report page.  `page_dir` is the directory the page will live
 /// in; links to carved files are relative to it.
 pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (String, HtmlSummary) {
-    let (cards, budget_skipped) = gather(report, opts);
+    let (cards, skipped) = gather(report, opts);
     let mut sections: BTreeMap<GroupKey, Vec<&Card<'_>>> = BTreeMap::new();
     for card in &cards {
         sections.entry(group_key(card)).or_default().push(card);
@@ -458,7 +508,8 @@ pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (Stri
     let summary = HtmlSummary {
         cards: cards.len(),
         thumbnails: cards.iter().filter(|c| c.thumb.is_some()).count(),
-        budget_skipped,
+        budget_skipped: skipped.previews,
+        exif_skipped: skipped.exif,
         groups: sections
             .keys()
             .map(|k| (k.class, k.title.as_str()))

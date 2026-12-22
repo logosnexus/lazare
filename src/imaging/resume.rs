@@ -45,6 +45,12 @@ pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(120);
 pub const SAMPLE_WINDOWS: u64 = 16;
 /// Length of one compared window.
 pub const WINDOW: u64 = 1 << 20;
+/// D-526: the largest resume state read. A state is a few KiB unless the
+/// source had many unreadable ranges; even [`super::MAX_REGIONS`] of them fit.
+pub const MAX_STATE_BYTES: u64 = 256 << 20;
+/// D-526: the longest copying time a state may record (100 years); a larger,
+/// negative or non-numeric value is damage and counts as no time.
+const MAX_ELAPSED: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// How a copy starts (D-440).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +137,25 @@ pub struct FileStamp {
     pub modified_unix: Option<u64>,
     /// A regular file (its time is compared).
     pub regular: bool,
+    /// D-528: the device and inode of the file (Unix), compared when both
+    /// runs recorded them, so a copy with the same size and time is not
+    /// taken for the original.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device: Option<u64>,
+    /// See `device`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub inode: Option<u64>,
+}
+
+impl FileStamp {
+    /// Whether `self` (now) is the file `then` recorded.
+    fn same_file(&self, then: &Self) -> bool {
+        let identity = |a: Option<u64>, b: Option<u64>| a.zip(b).is_none_or(|(a, b)| a == b);
+        self.size == then.size
+            && (!(self.regular && then.regular) || self.modified_unix == then.modified_unix)
+            && identity(self.device, then.device)
+            && identity(self.inode, then.inode)
+    }
 }
 
 /// What `<output>.lazare-resume.json` holds.
@@ -170,11 +195,20 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
-    /// Read a state file.
+    /// Read a state file. D-526: it sits beside the output, maybe in a
+    /// shared directory, so only a regular file that is not a link is read,
+    /// and no more than [`MAX_STATE_BYTES`] of it.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read(path)
-            .with_context(|| format!("cannot read the resume state '{}'", path.display()))?;
-        let state: Self = serde_json::from_slice(&text)
+        let cannot = || format!("cannot read the resume state '{}'", path.display());
+        let file = crate::util::open_regular_file(path, false).with_context(cannot)?;
+        let size = file.metadata().with_context(cannot)?.len();
+        ensure!(
+            size <= MAX_STATE_BYTES,
+            "the resume state '{}' is {size} bytes, more than the {MAX_STATE_BYTES} a state can \
+             be; start again with --force",
+            path.display()
+        );
+        let state: Self = serde_json::from_reader(BufReader::new(file.take(MAX_STATE_BYTES)))
             .with_context(|| format!("the resume state '{}' is damaged", path.display()))?;
         ensure!(
             state.format == STATE_FORMAT && state.version == STATE_VERSION,
@@ -208,12 +242,29 @@ impl ResumeState {
 pub fn stamps(files: &[SourceFile]) -> Vec<FileStamp> {
     files
         .iter()
-        .map(|file| FileStamp {
-            size: file.size,
-            modified_unix: file.modified_unix,
-            regular: std::fs::metadata(&file.path).is_ok_and(|meta| meta.is_file()),
+        .map(|file| {
+            let meta = std::fs::metadata(&file.path).ok();
+            let (device, inode) = meta.as_ref().map_or((None, None), file_id);
+            FileStamp {
+                size: file.size,
+                modified_unix: file.modified_unix,
+                regular: meta.as_ref().is_some_and(std::fs::Metadata::is_file),
+                device,
+                inode,
+            }
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    use std::os::unix::fs::MetadataExt;
+    (Some(meta.dev()), Some(meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 /// Where a copy starts.
@@ -431,11 +482,14 @@ fn check_matches(spec: &ImageSpec<'_>, format: &OutputFormat, state: &ResumeStat
     }
     let now = stamps(spec.resume.source_files);
     let same_files = now.len() == state.source_files.len()
-        && now.iter().zip(&state.source_files).all(|(a, b)| {
-            a.size == b.size && (!(a.regular && b.regular) || a.modified_unix == b.modified_unix)
-        });
+        && now
+            .iter()
+            .zip(&state.source_files)
+            .all(|(now, then)| now.same_file(then));
     if !same_files {
-        return refuse("the source files changed size or modification time since the first run");
+        return refuse(
+            "the source files changed size, modification time or identity since the first run",
+        );
     }
     ensure!(
         state.done < spec.len
@@ -443,7 +497,28 @@ fn check_matches(spec: &ImageSpec<'_>, format: &OutputFormat, state: &ResumeStat
         "the resume state '{}' is inconsistent",
         state.source
     );
+    // D-526: the unreadable ranges are copied into this run's log; a state
+    // may only list as many as a copy keeps, each inside the source.
+    ensure!(
+        state.unreadable.len() <= spec.max_regions
+            && state.unreadable.iter().all(|region| {
+                region
+                    .offset
+                    .checked_add(region.len)
+                    .is_some_and(|end| end <= spec.len)
+            }),
+        "the resume state '{}' lists unreadable ranges that do not fit the source",
+        state.source
+    );
     Ok(())
+}
+
+/// D-526: the time a state records, within [`MAX_ELAPSED`].
+fn recorded_elapsed(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|elapsed| *elapsed <= MAX_ELAPSED)
+        .unwrap_or(Duration::ZERO)
 }
 
 fn continue_partial(
@@ -452,16 +527,7 @@ fn continue_partial(
     state: &ResumeState,
     check: ResumeCheck,
 ) -> Result<Start> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&paths.partial)
-        .with_context(|| {
-            format!(
-                "the partial copy '{}' is missing; start again with --force",
-                paths.partial.display()
-            )
-        })?;
+    let mut file = open_partial(&paths.partial)?;
     let file_len = state
         .e01
         .as_ref()
@@ -516,10 +582,50 @@ fn continue_partial(
         file,
         offset: state.done,
         hasher,
-        elapsed: Duration::from_secs_f64(state.elapsed_secs.max(0.0)),
+        elapsed: recorded_elapsed(state.elapsed_secs),
         resumes: state.resumes.saturating_add(1),
         e01,
     })
+}
+
+/// F11/D-526: the partial copy is written in place, so it must be the
+/// regular file an earlier run left, not a link to another file (on Unix the
+/// open itself refuses a link).
+fn open_partial(path: &Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits();
+        options.custom_flags(i32::try_from(nofollow).unwrap_or(0));
+    }
+    let link = || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let refused = || {
+        anyhow::anyhow!(
+            "the partial copy '{}' is not a regular file; start again with --force",
+            path.display()
+        )
+    };
+    if cfg!(not(unix)) && link() {
+        return Err(refused());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(_) if link() => return Err(refused()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "the partial copy '{}' is missing; start again with --force",
+                    path.display()
+                )
+            })
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(refused());
+    }
+    Ok(file)
 }
 
 fn replay_raw<R: Read>(
@@ -557,12 +663,22 @@ struct SourceCheck<'a> {
 
 impl<'a> SourceCheck<'a> {
     fn new(spec: &'a ImageSpec<'_>, state: &ResumeState, check: ResumeCheck) -> Self {
-        let mut known_bad: Vec<(u64, u64)> = state
+        let mut ranges: Vec<(u64, u64)> = state
             .unreadable
             .iter()
+            .filter(|r| r.len > 0)
             .map(|r| (r.offset, r.offset.saturating_add(r.len)))
             .collect();
-        known_bad.sort_unstable();
+        ranges.sort_unstable();
+        // D-529: merged into disjoint ranges, so a compared block is split
+        // at them in one pass.
+        let mut known_bad: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            match known_bad.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => known_bad.push((lo, hi)),
+            }
+        }
         let windows = match check {
             ResumeCheck::Full => None,
             ResumeCheck::Sample => Some(sample_windows(state.done)),
@@ -614,26 +730,19 @@ impl<'a> SourceCheck<'a> {
             return Ok(());
         }
         let end = offset + kept.len() as u64;
+        // D-529: compare the parts between the ranges the first run could not
+        // read, each as one slice; `known_bad` is sorted and disjoint.
         let first_bad = self.known_bad.partition_point(|&(_, hi)| hi <= offset);
-        let bad: Vec<(u64, u64)> = self
-            .known_bad
-            .iter()
-            .skip(first_bad)
-            .take_while(|&&(lo, _)| lo < end)
-            .copied()
-            .collect();
-        for (index, (a, b)) in kept.iter().zip(&self.buf).enumerate() {
-            let at = offset + index as u64;
-            if bad.iter().any(|&(lo, hi)| (lo..hi).contains(&at)) {
-                continue;
+        let mut at = offset;
+        for &(lo, hi) in self.known_bad.iter().skip(first_bad) {
+            if at >= end {
+                break;
             }
-            if a != b {
-                bail!(
-                    "the source no longer matches the partial copy at byte {at}, so the copy \
-                     cannot be continued; start again with --force (without --resume)"
-                );
-            }
-            self.compared += 1;
+            self.compared += compare_part(&self.buf, offset, kept, at, lo.clamp(at, end))?;
+            at = at.max(hi);
+        }
+        if at < end {
+            self.compared += compare_part(&self.buf, offset, kept, at, end)?;
         }
         Ok(())
     }
@@ -649,6 +758,25 @@ impl<'a> SourceCheck<'a> {
         );
         Ok(())
     }
+}
+
+/// Compare bytes `[from, to)` of the block that starts at `offset`, as read
+/// back (`kept`) and from the source (`now`); the bytes compared.
+fn compare_part(now: &[u8], offset: u64, kept: &[u8], from: u64, to: u64) -> Result<u64> {
+    if from >= to {
+        return Ok(0);
+    }
+    let range = usize::try_from(from - offset)?..usize::try_from(to - offset)?;
+    let ours = kept.get(range.clone()).context("read-back range")?;
+    let theirs = now.get(range).context("read-back range")?;
+    if let Some(index) = ours.iter().zip(theirs).position(|(a, b)| a != b) {
+        let at = from + index as u64;
+        bail!(
+            "the source no longer matches the partial copy at byte {at}, so the copy \
+             cannot be continued; start again with --force (without --resume)"
+        );
+    }
+    Ok(to - from)
 }
 
 /// `(entries, length of the last)`: changes when the reader logs a range.

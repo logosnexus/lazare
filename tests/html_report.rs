@@ -457,3 +457,37 @@ fn a_partially_overwritten_jpeg_gets_a_preview_of_what_survives() {
     assert_eq!(summary.cards, report.files.len());
     assert!(page.contains("</html>"));
 }
+
+#[test]
+fn d537_examiner_alone_is_shown_and_exif_reads_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut report = scan(&raw_image(&photo_set()), dir.path());
+    assert_eq!(report.files.len(), 5, "{:?}", report.warnings);
+    report.case_id = None;
+    report.examiner = Some("J. Doe".to_string());
+    let (page, summary) = html::render(&report, dir.path(), &HtmlOptions::default());
+    assert!(
+        page.contains("<p class=\"meta\">examiner J. Doe</p>"),
+        "{page}"
+    );
+    assert_eq!(summary.exif_skipped, 0);
+    report.case_id = Some("C-1".to_string());
+    let (page, _) = html::render(&report, dir.path(), &HtmlOptions::default());
+    assert!(page.contains("<p class=\"meta\">case C-1 &middot; examiner J. Doe</p>"));
+
+    // With room for only the first JPEG's bytes, the other three are left
+    // without camera details and the page says so; they are still listed.
+    let first = report.files[0].carved_size;
+    let opts = HtmlOptions {
+        max_exif_bytes: first,
+        ..HtmlOptions::default()
+    };
+    let (page, summary) = html::render(&report, dir.path(), &opts);
+    assert_eq!(summary.cards, 5);
+    assert_eq!(summary.exif_skipped, 3);
+    assert!(page.contains(&format!(
+        "3 JPEG file(s) have no camera details because at most {first} bytes are read in total"
+    )));
+    assert!(page.contains("Canon EOS 5D"));
+    assert!(!page.contains("NIKON D850"));
+}

@@ -103,12 +103,12 @@ backtraces:
 | `--no-color` | off | same as `--color never`, and wins over `--color` (all commands) |
 | `--no-banner` | off | omit the logo, tagline and disclaimer (also the way out if the automatic character-set choice is wrong for a console); also on `info` and `image` (D-138) |
 | `--json` | off | NDJSON on stdout: one object per finding, then a summary object |
-| `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); an unwritable path is an error |
+| `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); a new file is owner-only (0600), a symbolic link at the path is refused, an unwritable path is an error |
 
 `scan --help` is grouped into **Input**, **Volumes**, **Find**, **Keep**,
 **Recovery**, **Output**, **Reports**, **Limits**, **Display** and **Misc**
-(`image --help` into **Input**, **Output**, **Reports**, **E01**, **Limits**,
-**Display** and **Misc**), with a short usage line and examples; its text feeds the option
+(`image --help` into **Input**, **Output**, **Resume**, **Reports**, **E01**,
+**Limits**, **Display** and **Misc**), with a short usage line and examples; its text feeds the option
 table in [`USAGE.md`](USAGE.md) (`bench/render_docs.py`).
 
 **Streams.** Banner, log lines, status line, tables and footer go to
@@ -128,8 +128,17 @@ keeps its data on stdout; the banner is on stderr.
 `[*]` log lines, a `Summary` block ending with `ending @ ...` and
 `warning[IMAGE_UNREADABLE_RANGES]` when ranges could not be read. Its `--json`
 prints the map document on stdout instead of NDJSON; `-q`, `-v` and
-`--log-file` work as they do for `info`. Writing an E01 adds a `Format` and an `MD5` row to the summary,
-and `warning[IMAGE_E01_PADDED]` when the source is not whole sectors.
+`--log-file` work as they do for `info`. Writing an E01 adds a `Format`, an `MD5` and a `SHA-1` row to the summary,
+and `warning[IMAGE_E01_PADDED]` when the source is not whole sectors. A source
+that is an E01 storing an MD5 or SHA-1 adds `MD5` and `SHA-1` rows computed
+from the data read, and `Stored MD5` and `Stored SHA-1` rows that say whether
+each stored hash matches. A run continued with `--resume` adds a `Resumed` row
+(how many times, and the offset it last continued from). `--hash-only` prints
+a summary of `Source`, `Size`, `SHA-256`, `MD5`, `SHA-1`, any stored-hash rows
+and `Unreadable`; with `--json` it prints, instead of a map, a document with
+`"format": "lazare-hash"` and `"version": 1` that holds the source, its format
+and size, the three hashes, `source_stored_hashes`, `complete`,
+`unreadable_bytes` and `unreadable_regions`.
 
 **`--json`** lines are built from the final report (exactly its `files[]`,
 free-stream and metadata results included) and printed after the scan. A run

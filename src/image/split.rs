@@ -90,12 +90,9 @@ impl ImageSource for SplitRaw {
             if pos >= self.len {
                 break;
             }
-            let idx = match self.starts.binary_search(&pos) {
-                Ok(i) => i,
-                Err(i) => i.checked_sub(1).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "split index out of range")
-                })?,
-            };
+            let idx = segment_index(&self.starts, pos).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "split index out of range")
+            })?;
             let start = *self.starts.get(idx).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "split index out of range")
             })?;
@@ -114,6 +111,15 @@ impl ImageSource for SplitRaw {
         }
         Ok(done)
     }
+}
+
+/// D-535 (N-I2): the segment that holds `pos`: the last one that starts at
+/// or before it. An empty segment shares its start with the next one, so it
+/// is never chosen while a later segment holds `pos` (a binary search could
+/// land on it and end the read early). `open` refuses an empty segment today
+/// (`RawFile::open`); this keeps the read right if that ever changes.
+fn segment_index(starts: &[u64], pos: u64) -> Option<usize> {
+    starts.partition_point(|&start| start <= pos).checked_sub(1)
 }
 
 /// Whether `path` uses the conventional numeric split-file extension.
@@ -257,6 +263,23 @@ mod tests {
         assert!(looks_like_split(Path::new("disk.00012")));
         assert!(!looks_like_split(Path::new("disk.img")));
         assert!(!looks_like_split(Path::new("disk.E01")));
+    }
+
+    #[test]
+    fn d535_an_empty_segment_is_never_the_one_read() {
+        // Segments of 10, 0 and 20 bytes.
+        let starts = [0, 10, 10];
+        assert_eq!(segment_index(&starts, 0), Some(0));
+        assert_eq!(segment_index(&starts, 9), Some(0));
+        assert_eq!(segment_index(&starts, 10), Some(2));
+        assert_eq!(segment_index(&starts, 29), Some(2));
+        // An empty segment is refused at open, with its name.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.001"), [1u8; 10]).unwrap();
+        std::fs::write(dir.path().join("t.002"), []).unwrap();
+        std::fs::write(dir.path().join("t.003"), [3u8; 20]).unwrap();
+        let error = SplitRaw::open(&dir.path().join("t.001")).err().unwrap();
+        assert!(format!("{error:#}").contains("t.002"), "{error:#}");
     }
 
     #[test]

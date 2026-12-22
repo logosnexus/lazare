@@ -458,6 +458,27 @@ fn the_format_follows_the_name_and_e01_options_need_an_e01() {
     assert_eq!(left, ["raw.E01", "s.raw"], "a refused run writes nothing");
 }
 
+/// D-539: `--hash-only` writes no image and conflicts with
+/// `--output-format`, so an E01 option given with it is refused without
+/// suggesting a flag that cannot be added.
+#[test]
+fn d539_hash_only_with_an_e01_option_names_no_conflicting_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("s.raw");
+    fs::write(&source, pattern(4096, 3)).unwrap();
+    let o = run(&[
+        "image",
+        path(&source),
+        "--hash-only",
+        "--compression",
+        "best",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert!(err.contains("--hash-only writes no image"), "{err}");
+    assert!(!err.contains("--output-format"), "{err}");
+}
+
 #[test]
 fn a_scan_of_the_e01_finds_what_the_raw_scan_finds() {
     let dir = tempfile::tempdir().unwrap();

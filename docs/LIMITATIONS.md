@@ -62,7 +62,9 @@ behind it where one exists.
   ESX/COWD and compressed streamOptimized VMDK are refused with an error. There
   is no decryption, and no claim is made that every encrypted variant is
   detected before parsing. The dynamic VHD reader ignores the per-sector
-  presence bitmap unless `--vhd-sector-bitmap honour` is given.
+  presence bitmap unless `--vhd-sector-bitmap honour` is given. A VMDK
+  descriptor may list at most 4096 extents (8 TiB of the 2 GiB extents of a
+  split image) and be at most 1 MiB long; a larger one is refused.
 - **Container fixtures.** The E01 reader was checked against `ewfacquire`
   output (one segment and a seven-segment set); both read back with the same
   SHA-256 as the source. The VHD and VMDK readers were verified with generated
@@ -81,8 +83,10 @@ behind it where one exists.
   `--checkpoint-every` bytes, 1 GiB by default, at least every two minutes,
   and at a stop). The default check compares 16 samples of the copied part
   with the source; a change elsewhere in a source that also kept its size and
-  modification time is only found with `--resume-check full`. A device has no
-  modification time, so only the samples guard it. The case fields of an E01
+  modification time is only found with `--resume-check full`. On Unix each
+  source file must also still be the same file (device and inode), so a copy
+  put in its place is refused even with the same size and time. A device has
+  no modification time, so only the samples and its identity guard it. The case fields of an E01
   cannot be changed on a resume. Stdin cannot be resumed.
 - **E01 checksums.** A segment either stores every section checksum or none;
   one that mixes stored and empty checksums is refused.

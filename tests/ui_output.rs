@@ -1539,3 +1539,56 @@ fn d170_a_directory_input_is_named_in_the_error() {
         assert!(e.contains(dir.path().to_str().unwrap()), "{e}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn d523_a_new_log_is_owner_only_and_a_link_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // The normal path (the log is released once the image is checked).
+    let log = dir.path().join("run.log");
+    let o = Command::new(bin())
+        .args([
+            "image",
+            image.to_str().unwrap(),
+            "--hash-only",
+            "--log-file",
+        ])
+        .arg(&log)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(mode(&log), 0o600);
+    // A run that fails before the image is checked creates the held log at
+    // shutdown: owner-only as well.
+    let early = dir.path().join("early.log");
+    let o = Command::new(bin())
+        .args(["scan", "/nonexistent/lazare.img", "-o"])
+        .arg(dir.path().join("out"))
+        .arg("--log-file")
+        .arg(&early)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(early.exists(), "the error is logged");
+    assert_eq!(mode(&early), 0o600);
+    // A link at the log path is refused, and its target is left alone.
+    let target = dir.path().join("target.txt");
+    fs::write(&target, b"keep\n").unwrap();
+    let link = dir.path().join("link.log");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for command in ["info", "image"] {
+        let mut cmd = Command::new(bin());
+        cmd.args([command, image.to_str().unwrap(), "--log-file"])
+            .arg(&link);
+        if command == "image" {
+            cmd.arg("--hash-only");
+        }
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{command}: {}", err(&o));
+        assert!(err(&o).contains("symbolic link"), "{command}: {}", err(&o));
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+}

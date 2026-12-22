@@ -21,7 +21,6 @@ use crate::signatures::FileType;
 use crate::util::{create_private_temp, sha256_hex};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -554,9 +553,16 @@ pub fn load_within(
     (current, max_bytes): (&Discovery, u64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Loaded> {
-    let file =
-        File::open(path).with_context(|| format!("cannot open session '{}'", path.display()))?;
-    let size = file.metadata().map_or(0, |m| m.len());
+    // D-525: the session is untrusted input. Only a regular file is read (a
+    // FIFO would block the open forever and a device stream without end),
+    // its size is taken from the opened handle, and no more than the smaller
+    // limit is read even if it grows meanwhile.
+    let file = crate::util::open_regular_file(path, true)
+        .with_context(|| format!("cannot open session '{}'", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("cannot open session '{}'", path.display()))?
+        .len();
     ensure!(
         size <= MAX_SESSION_BYTES,
         "session '{}' is {size} bytes; the limit is {MAX_SESSION_BYTES}",
@@ -569,7 +575,7 @@ pub fn load_within(
         path.display()
     );
     load_checked(
-        BufReader::new(file),
+        BufReader::new(file.take(max_bytes.min(MAX_SESSION_BYTES))),
         path,
         (source, image_len),
         (current, max_bytes),
