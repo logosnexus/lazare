@@ -181,11 +181,13 @@ jobs:
       LAZARE_REQUIRE_MKNTFS: "1"
       # D-147: wall-clock ratios are reported, not gated, on shared runners.
       LAZARE_TIMING_ADVISORY: "1"
-      # D-560: the only gate steps a hosted runner cannot run. The bench
-      # images need root for loop mounts (so golden, R7 and R8 cannot run),
-      # DeletedImage is not public, and X17 needs qemu-img. Any other skip
-      # fails the job; each allowed one is a warning on the run page.
-      LAZARE_GATE_ALLOW_SKIPS: "bench-images golden repro:R7 repro:R8 repro:X17 perf-o-images"
+      # D-560/D-670: the only gate step a hosted runner cannot run is the
+      # DeletedImage scenario set (the image is not public). The bench images
+      # are built below with sudo (loop device + ntfs-3g), so golden, R7 and
+      # R8 must run, and X17 gets qemu-img. Any other skip fails the job; the
+      # allowed one is a warning on the run page.
+      LAZARE_GATE_ALLOW_SKIPS: "perf-o-images"
+      LAZARE_REQUIRE_IMAGES: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,6 +196,25 @@ jobs:
         with:
           cache-key: gate
       - uses: ./.github/actions/test-deps
+      - name: Install the bench image tools and qemu-img
+        run: |
+          set -euo pipefail
+          for _ in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y parted mtools qemu-utils; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
+      - name: Build the bench images
+        # D-670: FAT32 is written with mtools; NTFS needs a loop device and an
+        # ntfs-3g mount, so the script runs as root. The images are not
+        # byte-reproducible (volume serials, timestamps); golden, R7 and R8
+        # check carved files against the tracked corpus hashes, which are.
+        run: |
+          set -euo pipefail
+          sudo python3 bench/make_images.py --force
+          sudo chown -R "$(id -u):$(id -g)" bench/images
       - name: Run scripts/gate.sh --ci
         id: gate
         run: |

@@ -192,14 +192,15 @@ echo "== review repro =="
 NTFS_IMG=bench/images/all-deleted_ntfs.img
 FAT32_IMG=bench/images/all-deleted_fat32.img
 # D-560: build the bench images when they are missing.  make_images.py needs
-# root (loop mounts) and the mkfs tools; without them the step is a skip with
-# its reason, and with them a failure fails the gate instead of being hidden.
+# root (the NTFS loop mount) and the mkfs tools; without them the step is a
+# skip with its reason, and with them a failure fails the gate instead of
+# being hidden.  D-670: CI builds them with sudo before the gate and sets
+# LAZARE_REQUIRE_IMAGES=1, so there this skip fails the job.
 if ! bench_images_present; then
     if [ "$(id -u)" != 0 ]; then
-        skip bench-images "bench/make_images.py needs root for loop mounts"
-    elif ! command -v mkfs.vfat >/dev/null || ! command -v mkntfs >/dev/null \
-        || ! command -v parted >/dev/null || ! command -v losetup >/dev/null; then
-        skip bench-images "mkfs.vfat, mkntfs, parted or losetup missing"
+        skip bench-images "bench/make_images.py needs root for the NTFS loop mount"
+    elif ! bench_image_tools_present; then
+        skip bench-images "parted, losetup, mkfs.vfat, mtools, mkntfs or ntfs-3g missing"
     else
         python3 bench/make_images.py --lazare target/release/lazare
     fi

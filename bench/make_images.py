@@ -2,7 +2,13 @@
 """Build MBR-partitioned FAT32/NTFS images containing the benchmark corpus,
 copy the files, delete the selected subset, and write a ground-truth manifest.
 
-Must run as root (loop mount). Only the generated image is modified.
+D-670: the FAT32 images are written with mtools (no mount, no root); the NTFS
+images are written through a loop device and an ntfs-3g (FUSE) mount, which
+needs root. The partition is attached by offset, so no udev partition node is
+needed. The images are not byte-reproducible (filesystem serials and
+timestamps differ per build); the golden and review checks compare carved
+files against the tracked corpus hashes, which are. Only the generated image
+is modified.
 """
 import argparse
 import hashlib
@@ -17,6 +23,12 @@ from datetime import datetime, timezone
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CORPUS = os.path.join(ROOT, "corpus")
 DEFAULT_IMAGES = os.path.join(ROOT, "images")
+
+# D-670: the tools each filesystem needs; root only for the NTFS loop mount.
+TOOLS = {
+    "fat32": ["parted", "mkfs.vfat", "mmd", "mcopy", "mdel", "mdir"],
+    "ntfs": ["parted", "losetup", "mkntfs", "ntfs-3g", "mount", "umount", "sync"],
+}
 
 
 def sha256(path):
@@ -33,16 +45,127 @@ def run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-def check_tools():
-    needed = ["parted", "losetup", "mkfs.vfat", "mkntfs", "mount", "umount", "sync"]
+def check_tools(filesystems):
+    needed = sorted({t for fs in filesystems for t in TOOLS[fs]})
     missing = [t for t in needed if not shutil.which(t)]
     if missing:
         sys.exit(f"missing tools: {', '.join(missing)}")
-    if os.geteuid() != 0:
-        sys.exit("this script needs root for loop mounts; run with sudo")
+    if "ntfs" in filesystems and os.geteuid() != 0:
+        sys.exit("the NTFS images need root for a loop mount; run with sudo")
 
 
-def make_image(path, size_mb, fs):
+def partition_extent(path):
+    """(start, length) in bytes of the first MBR partition of `path`."""
+    with open(path, "rb") as f:
+        mbr = f.read(512)
+    if len(mbr) != 512 or mbr[510:512] != b"\x55\xaa":
+        sys.exit(f"{path}: parted wrote no MBR")
+    entry = mbr[446:462]
+    start = int.from_bytes(entry[8:12], "little")
+    sectors = int.from_bytes(entry[12:16], "little")
+    if entry[4] == 0 or sectors == 0:
+        sys.exit(f"{path}: parted wrote no partition")
+    return start * 512, sectors * 512
+
+
+class FatVolume:
+    """A FAT32 partition written in place with mtools (no mount)."""
+
+    def __init__(self, image, start, length):
+        self.target = f"{image}@@{start}"
+        self.env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+        self.dirs = set()
+        run(["mkfs.vfat", "-F32", "-n", "LAZAREFAT", "-h", str(start // 512),
+             f"--offset={start // 512}", image, str(length // 1024)],
+            stdout=subprocess.DEVNULL)
+
+    def _mtools(self, *args):
+        run(list(args), env=self.env, stdout=subprocess.DEVNULL)
+
+    def copy(self, src, rel):
+        parent = os.path.dirname(rel)
+        if parent and parent not in self.dirs:
+            self._mtools("mmd", "-i", self.target, "::/" + parent)
+            self.dirs.add(parent)
+        self._mtools("mcopy", "-m", "-i", self.target, src, "::/" + rel)
+
+    def delete(self, rel):
+        self._mtools("mdel", "-i", self.target, "::/" + rel)
+
+    def listing(self):
+        out = run(["mdir", "-/", "-b", "-i", self.target, "::/"], env=self.env,
+                  capture_output=True, text=True)
+        return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+    def close(self):
+        pass
+
+    def abort(self):
+        pass
+
+
+class NtfsVolume:
+    """An NTFS partition on a loop device, written through ntfs-3g."""
+
+    def __init__(self, image, start, length, images_dir):
+        self.loop_dev = None
+        self.mounted = False
+        self.mount_dir = tempfile.mkdtemp(prefix="lazare_mnt_", dir=images_dir)
+        loop = run(
+            ["losetup", "-f", "--show", "--offset", str(start), "--sizelimit", str(length), image],
+            capture_output=True, text=True,
+        )
+        self.loop_dev = loop.stdout.strip()
+        if not self.loop_dev:
+            self.abort()
+            sys.exit("losetup did not return a device")
+        try:
+            run(["mkntfs", "-F", "-q", "-L", "LAZARENTFS", "-p", str(start // 512),
+                 "-H", "255", "-S", "63", self.loop_dev],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            run(["mount", "-t", "ntfs-3g", self.loop_dev, self.mount_dir])
+            self.mounted = True
+        except BaseException:
+            self.abort()
+            raise
+
+    def copy(self, src, rel):
+        dst = os.path.join(self.mount_dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
+    def delete(self, rel):
+        run(["sync"])
+        os.remove(os.path.join(self.mount_dir, rel))
+
+    def listing(self):
+        run(["sync"])
+        names = []
+        for root, _dirs, files in os.walk(self.mount_dir):
+            names.extend(os.path.relpath(os.path.join(root, n), self.mount_dir) for n in files)
+        return sorted(names)
+
+    def close(self):
+        run(["sync"])
+        run(["umount", self.mount_dir])
+        self.mounted = False
+        run(["losetup", "-d", self.loop_dev])
+        self.loop_dev = None
+        shutil.rmtree(self.mount_dir, ignore_errors=True)
+
+    def abort(self):
+        # Best-effort cleanup, including on failure.
+        if self.mounted:
+            subprocess.run(["umount", self.mount_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.mounted = False
+        if self.loop_dev:
+            subprocess.run(["losetup", "-d", self.loop_dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.loop_dev = None
+        shutil.rmtree(self.mount_dir, ignore_errors=True)
+
+
+def make_image(path, size_mb, fs, images_dir=None):
+    """Partition a fresh image and return a writer for its filesystem."""
     if os.path.exists(path):
         os.remove(path)
     with open(path, "wb") as f:
@@ -51,21 +174,10 @@ def make_image(path, size_mb, fs):
     run(["parted", "-s", path, "mklabel", "msdos"])
     fstype = "fat32" if fs == "fat32" else "ntfs"
     run(["parted", "-s", path, "mkpart", "primary", fstype, "1MiB", f"{end_mb}MiB"])
-    loop = run(["losetup", "-Pf", "--show", path], capture_output=True, text=True, check=True)
-    loop_dev = loop.stdout.strip()
-    if not loop_dev:
-        sys.exit("losetup did not return a device")
-    part = loop_dev + "p1"
-    try:
-        if fs == "fat32":
-            run(["mkfs.vfat", "-F32", "-n", "LAZAREFAT", part], stdout=subprocess.DEVNULL)
-        else:
-            run(["mkntfs", "-F", "-q", "-L", "LAZARENTFS", part],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return loop_dev, part
-    except Exception:
-        subprocess.run(["losetup", "-d", loop_dev], check=False)
-        raise
+    start, length = partition_extent(path)
+    if fs == "fat32":
+        return FatVolume(path, start, length)
+    return NtfsVolume(path, start, length, images_dir or os.path.dirname(path))
 
 
 def destination(corpus_dir, rel):
@@ -89,15 +201,9 @@ def build_one(scenario, fs, corpus_dir, manifest, images_dir, size_mb, lazare, f
     if os.path.exists(image):
         os.remove(image)
     print(f"\n=== {stem} ===")
-    loop_dev = None
-    mount_dir = tempfile.mkdtemp(prefix="lazare_mnt_", dir=images_dir)
+    volume = None
     try:
-        loop_dev, part = make_image(image, size_mb, fs)
-        if fs == "fat32":
-            run(["mount", part, mount_dir])
-        else:
-            run(["mount", "-t", "ntfs-3g", part, mount_dir])
-
+        volume = make_image(image, size_mb, fs, images_dir)
         files = manifest["files"]
         deleted = []
         kept = []
@@ -105,26 +211,14 @@ def build_one(scenario, fs, corpus_dir, manifest, images_dir, size_mb, lazare, f
             rel = entry["path"]
             is_deleted = scenario == "all-deleted" or (scenario == "mixed" and i % 3 != 0)
             (deleted if is_deleted else kept).append(entry)
-            src = os.path.join(corpus_dir, rel)
-            dst_rel = destination(corpus_dir, rel)
-            dst = os.path.join(mount_dir, dst_rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
-        run(["sync"])
-
+            volume.copy(os.path.join(corpus_dir, rel), destination(corpus_dir, rel))
         for entry in deleted:
-            dst = os.path.join(mount_dir, destination(corpus_dir, entry["path"]))
-            os.remove(dst)
-        run(["sync"])
-
+            volume.delete(destination(corpus_dir, entry["path"]))
         # Show the resulting directory tree for the log.
-        for root, _dirs, names in os.walk(mount_dir):
-            for n in names:
-                p = os.path.join(root, n)
-                print("  on-image:", os.path.relpath(p, mount_dir))
-        run(["umount", mount_dir])
-        subprocess.run(["losetup", "-d", loop_dev], check=True)
-        loop_dev = None
+        for name in volume.listing():
+            print("  on-image:", name)
+        volume.close()
+        volume = None
 
         meta = {
             "image": os.path.basename(image),
@@ -161,11 +255,8 @@ def build_one(scenario, fs, corpus_dir, manifest, images_dir, size_mb, lazare, f
         print(f"wrote {meta_path}: deleted={len(deleted)} kept={len(kept)}")
         return meta_path
     finally:
-        # Best-effort cleanup, including on failure.
-        subprocess.run(["umount", mount_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if loop_dev:
-            subprocess.run(["losetup", "-d", loop_dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        shutil.rmtree(mount_dir, ignore_errors=True)
+        if volume is not None:
+            volume.abort()
 
 
 def main():
@@ -178,7 +269,6 @@ def main():
     ap.add_argument("--lazare", default="")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
-    check_tools()
     corpus_dir = os.path.abspath(args.corpus)
     images_dir = os.path.abspath(args.out)
     os.makedirs(images_dir, exist_ok=True)
@@ -189,6 +279,7 @@ def main():
         manifest = json.load(f)
     scenarios = args.scenario or ["all-deleted", "mixed"]
     filesystems = args.fs or ["fat32", "ntfs"]
+    check_tools(filesystems)
     lazare = args.lazare
     if not lazare:
         for cand in ("target/release/lazare", "target/debug/lazare"):

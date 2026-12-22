@@ -88,6 +88,15 @@ bench_images_present() {
     [ "$found" = 1 ]
 }
 
+# bench_image_tools_present: true when bench/make_images.py finds every tool
+# it runs (D-670: FAT32 is written with mtools, NTFS through ntfs-3g).
+bench_image_tools_present() {
+    local tool
+    for tool in parted losetup mkfs.vfat mmd mcopy mdel mdir mkntfs ntfs-3g mount umount; do
+        command -v "$tool" >/dev/null || return 1
+    done
+}
+
 gate_summary() {
     if [ "${#GATE_SKIPS[@]}" -eq 0 ]; then
         echo "GATE GREEN"

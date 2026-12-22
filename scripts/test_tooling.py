@@ -396,6 +396,36 @@ class MakeImagesTest(TempDirTest):
         self.assertEqual(meta, str(self.root / "mixed_fat32.json"))
 
 
+    def test_d670_fat32_images_need_no_root(self) -> None:
+        with mock.patch.object(make_images.shutil, "which", return_value="/usr/bin/tool"), mock.patch.object(
+            make_images.os, "geteuid", return_value=1000
+        ):
+            make_images.check_tools(["fat32"])
+            with self.assertRaises(SystemExit) as raised:
+                make_images.check_tools(["fat32", "ntfs"])
+        self.assertIn("root", str(raised.exception))
+
+    @unittest.skipUnless(
+        all(shutil.which(t) for t in make_images.TOOLS["fat32"]), "parted, dosfstools or mtools missing"
+    )
+    def test_d670_fat32_image_is_written_without_a_mount(self) -> None:
+        image = str(self.root / "t.img")
+        payload = self.root / "a.jpg"
+        payload.write_bytes(b"\xff\xd8\xff" + bytes(range(256)) * 40)
+        with contextlib.redirect_stdout(io.StringIO()):
+            volume = make_images.make_image(image, 64, "fat32")
+            self.assertEqual(make_images.partition_extent(image)[0], 1024 * 1024)
+            volume.copy(str(payload), "photos/a.jpg")
+            volume.copy(str(payload), "photos/b.jpg")
+            volume.delete("photos/a.jpg")
+            listing = volume.listing()
+            volume.close()
+        self.assertTrue(any(line.endswith("b.jpg") for line in listing), listing)
+        self.assertFalse(any(line.endswith("a.jpg") for line in listing), listing)
+        # The deleted file's bytes stay in the image for the carver.
+        self.assertIn(payload.read_bytes()[:1024], Path(image).read_bytes())
+
+
 class GateSkipsTest(TempDirTest):
     """D-560: a gate skip passes only when it is allowed, and is named."""
 
@@ -464,6 +494,23 @@ class GateSkipsTest(TempDirTest):
                     self.assertIn(f'"{key[6:]}"', (ROOT / "scripts/review_repro.py").read_text())
                 else:
                     self.assertRegex(gate, rf"skip {re.escape(key)}\b")
+
+    def test_d670_ci_builds_and_requires_the_bench_images(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        gate_job = ci[ci.index("  release-gate:"):ci.index("  musl-smoke:")]
+        allowed = re.search(r'LAZARE_GATE_ALLOW_SKIPS:\s*"([^"]*)"', gate_job).group(1).split()
+        self.assertEqual(allowed, ["perf-o-images"])
+        self.assertRegex(gate_job, r'LAZARE_REQUIRE_IMAGES:\s*"1"')
+        self.assertIn("sudo python3 bench/make_images.py", gate_job)
+        self.assertIn("qemu-utils", gate_job)
+        self.assertLess(gate_job.index("bench/make_images.py"), gate_job.index("bash scripts/gate.sh --ci"))
+
+    def test_d670_image_tool_check_lists_what_make_images_runs(self) -> None:
+        skips = (ROOT / "scripts/gate_skips.sh").read_text()
+        line = re.search(r"for tool in ([^;]+); do", skips[skips.index("bench_image_tools_present()"):]).group(1)
+        listed = set(line.split())
+        needed = {t for tools in make_images.TOOLS.values() for t in tools} - {"sync"}
+        self.assertEqual(needed - listed, set())
 
     def test_d560_gate_script_parses(self) -> None:
         for script in ("scripts/gate.sh", "scripts/gate_skips.sh", "scripts/fuzz.sh", "scripts/check-msrv.sh"):

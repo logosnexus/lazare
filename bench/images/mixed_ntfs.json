@@ -2,7 +2,7 @@
   "image": "mixed_ntfs.img",
   "image_path": "mixed_ntfs.img",
   "image_size": 67108864,
-  "image_sha256": "feeca25ccf8b7b23f6ceb355f9761e1c5963cc1e812cac4cd8ac1d6b27f0c520",
+  "image_sha256": "b2eb419f51e6984c83ea796869eb3bd0fd6c4bb3a730f6f5eb4105efdc0642de",
   "scenario": "mixed",
   "filesystem": "ntfs",
   "partition_offset": 1048576,
@@ -255,15 +255,16 @@
   "deleted_bytes": 6327552,
   "kept_bytes": 7932438,
   "corpus_manifest": "bench/corpus/manifest.json",
-  "created_at": "2026-11-18T03:15:38.351377+00:00",
+  "created_at": "2026-12-22T19:08:45.275061+00:00",
   "fs_info": {
     "kind": "ntfs",
     "offset": 1048576,
-    "length": 65011200,
+    "length": 65011712,
     "bytes_per_sector": 512,
     "sectors_per_cluster": 8,
     "cluster_size": 4096,
-    "total_clusters": 15871,
+    "data_start": 1048576,
+    "total_clusters": 15872,
     "free_clusters": 13281,
     "free_extents": [
       {
@@ -309,8 +310,8 @@
       "mft_mirror_lcn": "7935",
       "mft_record_size": "1024",
       "mft_records": "96",
-      "total_sectors": "126975",
-      "volume_serial": "75FE0C33236E50BE"
+      "total_sectors": "126976",
+      "volume_serial": "171A689A7F090EF3"
     }
   }
 }
