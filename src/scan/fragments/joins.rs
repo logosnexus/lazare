@@ -391,7 +391,10 @@ fn png_boundary_joins(
     }
 }
 
-fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Result<Vec<FragmentJoin>> {
+pub(super) fn png_crc_joins(
+    ctx: &CandidateJoinsCtx<'_>,
+    footers: &[u64],
+) -> Result<Vec<FragmentJoin>> {
     let mut out = Vec::new();
     if ctx.cand.kind != FileType::Png
         || footers.is_empty()

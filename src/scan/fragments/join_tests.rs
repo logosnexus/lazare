@@ -336,3 +336,103 @@ fn d624_png_oracle_stitches_with_the_same_bytes_are_one_solution() {
     assert_eq!(other.validity, Validity::Suspect);
     assert_eq!(other.join_alternatives.as_ref().unwrap().len(), 2);
 }
+
+/// D-632 (review R35): the D-502 regression. The gap-flag cache's charge is
+/// held for as long as the cache, and both end together when it is dropped.
+#[test]
+fn d632_gap_flag_charge_lives_as_long_as_the_cache() {
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let source = CountingSource::new(noise(64 * CLUSTER as usize));
+    let held = HeldGapFlags::new(&budget);
+    let request = GapFlagRequest {
+        key: (0, CLUSTER, 64 * CLUSTER),
+        head: 0,
+        span: 64 * CLUSTER,
+        deadline: later(),
+    };
+    let (flags, guard) = held
+        .cache
+        .borrow_mut()
+        .fetch(&source, &budget, &Stop::never(), &request)
+        .unwrap();
+    assert!(guard.is_none(), "the whole extent is cached");
+    let weak = Arc::downgrade(&flags);
+    drop(flags);
+    let bytes = held.cache.borrow().bytes;
+    assert!(bytes > 0);
+    // Nothing returns the charge while the cache holds the flags.
+    assert_eq!(*budget.used.lock().unwrap(), bytes);
+    assert!(weak.upgrade().is_some());
+    drop(held);
+    assert!(weak.upgrade().is_none(), "the flags are freed");
+    assert_eq!(*budget.used.lock().unwrap(), 0, "and their charge returned");
+}
+
+/// D-632 (review R35): the D-504 regression. The PNG CRC tail probes share
+/// one buffer charged to `--max-memory`: when the pool holds the head but not
+/// that buffer, no tail is read and no CRC join is offered; with one byte
+/// more the join is found, and every charge is returned afterwards. An
+/// expired fragment deadline reads nothing.
+#[test]
+fn d632_png_crc_tail_buffer_is_charged_and_the_deadline_ends_the_probes() {
+    let mut file = png_start();
+    let idat_len = CLUSTER as usize - 1 - (file.len() + 8);
+    file.extend_from_slice(&chunk(b"IDAT", &noise(idat_len)));
+    file.extend_from_slice(&chunk(b"IEND", &[]));
+    let cut = CLUSTER as usize;
+    let mut data = file[..cut].to_vec();
+    data.extend_from_slice(&noise(CLUSTER as usize));
+    data.extend_from_slice(&file[cut..]);
+    let footer_end = data.len() as u64;
+    data.resize(8 * CLUSTER as usize, 0);
+    let mut fixture = Fixture::new(data, FileType::Png);
+    // The head is the whole 4 KiB extent; the longest tail is the three CRC
+    // bytes behind the cut.
+    let limit = 16 * 1024u64;
+    let head = 8 * CLUSTER;
+    let tail = 3u64;
+    fixture.budget = MemoryBudget::new(limit);
+    let probe = |fixture: &Fixture, free: u64, deadline: Instant| {
+        let held = limit - free;
+        assert!(fixture.budget.try_reserve(held, "test").unwrap());
+        let joins = png_crc_joins(
+            &CandidateJoinsCtx {
+                source: &fixture.source,
+                cand: &fixture.cand,
+                fs: &fixture.fs,
+                extents: &fixture.extents,
+                opts: &fixture.opts,
+                budget: &fixture.budget,
+                stop: &fixture.stop,
+                frag_deadline: deadline,
+                gap_flags: &fixture.gap_flags,
+                declared: None,
+            },
+            &[footer_end],
+        )
+        .unwrap();
+        fixture.budget.release(held);
+        assert_eq!(*fixture.budget.used.lock().unwrap(), 0, "charges returned");
+        joins
+    };
+
+    let reads = fixture.source.reads();
+    assert!(probe(&fixture, head + tail - 1, later()).is_empty());
+    assert_eq!(fixture.source.reads(), reads + 1, "only the head is read");
+
+    let joins = probe(&fixture, head + tail, later());
+    assert!(
+        joins
+            .iter()
+            .any(|join| join.png_oracle && join.cut == CLUSTER && join.tail_start == 2 * CLUSTER),
+        "{joins:?}"
+    );
+
+    let reads = fixture.source.reads();
+    assert!(probe(&fixture, limit, Instant::now()).is_empty());
+    assert_eq!(
+        fixture.source.reads(),
+        reads,
+        "nothing read past the deadline"
+    );
+}
