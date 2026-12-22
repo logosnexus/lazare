@@ -45,6 +45,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inodes that kept their extent records or block map tree, with names from
   their directories.
 
+### Changed
+
+- `scripts/fuzz.sh` fuzzes every target in `fuzz/Cargo.toml` (`--list` prints
+  them).
+- The tests that need `mkntfs` or an exFAT fixture run in a nightly workflow.
+
 ### Fixed
 
 - `--max-memory` now covers the memory a scan keeps outside its working
@@ -156,6 +162,94 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before the image was checked is released once and says what it dropped.
 - `perf_gate.py`, `check-msrv.sh` and `fetch_cfreds.sh` fail when something
   they need is missing.
+- ext4: a superblock declaring a huge number of groups or inodes no longer makes Lazare allocate or scan far beyond what the image holds.
+- ext4: group descriptors that point outside their group, at another group's metadata, or at the superblock or descriptor blocks are refused, and a block bitmap that does not mark its own group's metadata in use is not trusted.
+- ext4: free space on a truncated volume counts only the clusters inside the image, and groups past its end are reported.
+- ext4: deleted-file recovery charges every metadata read to the work budget and stops on it, and counts the candidates it did not reach.
+- ext4: names are gathered on ext2 volumes whose directory entries carry no file type.
+- ext4: a journal replay that stopped early, or skipped block copies with a bad checksum, is reported as partial.
+- ext4: an old extent-tree node with no journal copy is read from disk instead of being dropped.
+- XFS: the log check finds the head the way the kernel does, so a wrapped or partly written log is no longer reported as cleanly unmounted when it is not.
+- XFS: volumes using the metadata directory tree or zoned realtime devices are refused instead of being read with the wrong layout.
+- XFS: deleted names are matched by the whole inode number, so a file no longer takes another file's name when inode numbers share their low 32 bits.
+- XFS: the deleted-inode scan stops at its budget and reports every inode and group it did not read; a directory can no longer hold more names than the candidate cap.
+- XFS: an image that declares many more allocation groups than it holds is read quickly, and free space on a truncated volume matches the extents reported.
+- XFS: files recovered on a volume with a realtime section are marked unsupported.
+- NTFS: one deleted file with a malformed data run no longer makes
+  `--recover metadata` drop every file already found on the volume.
+- NTFS `$LogFile` history stays within its work budget: log pages are fixed
+  up in place and the list of log records already seen is bounded.
+- NTFS and exFAT: an allocation map that marks the volume's own metadata as
+  free (for example a zeroed `$Bitmap`) is refused with a warning, and
+  allocation is treated as unknown instead of the whole volume being free.
+- FAT32: a boot sector whose root directory cluster is outside the data area
+  is refused instead of giving an empty metadata pass.
+- NTFS: an attribute too short for its non-resident header is refused
+  instead of borrowing the next attribute's bytes as its sizes.
+- FAT: a deleted file's long name that starts at the end of one directory
+  cluster keeps its whole name.
+- `--time-budget` is checked inside long NTFS record and attribute-list
+  walks, the `$LogFile` walk and long FAT and exFAT directories, not only
+  between them.
+- A valid file under the default `--max-size` is no longer refused for work:
+  the default `--max-work-per-candidate` is eight times `--max-size`, at
+  least 256 MiB.
+- Custom signatures: overlapping header matches are all tried, `--align`
+  applies, a `--max-size` shorter than the header carves nothing, Ctrl-C and
+  `--time-budget` stop footer searches and hashing, a space inside a hex pair
+  is an error, a required footer that cannot fit is refused, and a repeated
+  header without its footer no longer makes the pass slow.
+- Custom-signature carves and the files kept by fragment recovery and
+  index-guided reassembly count against `--max-memory`; the custom pass stops
+  with a warning when it is full.
+- `lazare signatures` shows each definition's description.
+- A custom carve lowered to `suspect` by an unreadable region gives that
+  reason in `validity_reason`.
+- Fragment recovery: memory held by its gap cache is no longer counted as
+  free before the cache is gone; a growing head reads only its new bytes;
+  PNG chunk-CRC probes read only heads the pass can try, reuse one buffer
+  counted against `--max-memory`, and stop at `--fragment-time-limit`.
+- Index-guided reassembly no longer waits indefinitely for memory when
+  `--max-memory` is too small for a file; the file is reported as not placed.
+- A memory allocation that fails during fragment recovery after the memory
+  was granted now ends the scan with an error instead of silently skipping
+  the recovery.
+- `lazare verify` no longer holds a whole manifest and report in memory: lines are checked and printed as they are read, and what a run keeps is bounded.
+- `lazare verify` reports a manifest of only malformed lines, or an overlong line, as `ERROR` lines (exit 5) instead of aborting, and refuses a report with no files (exit 1) instead of passing.
+- `lazare verify` reads `sha256sum` manifests for names with a backslash or a line break, keeps names that are not UTF-8 exactly, and matches `./name` with `name` under `--strict`.
+- `lazare verify` opens each listed file beneath the directory without following a link swapped in after a check, and an unreadable subdirectory under `--strict` is one `ERROR` line instead of ending the run.
+- A log file created when a run ends early is now owner-only like any other log, and a symbolic link at the `--log-file` path is refused instead of followed.
+- `lazare man --output DIR` writes pages readable by everyone (0644) again.
+- A FIFO or device given as a session or config file is refused instead of blocking or streaming, and a session is never read past the `--max-memory` limit.
+- `lazare image --resume`: a damaged state file (too large, a link, a bad time or unreadable ranges outside the source) is refused instead of read whole or panicking; a corrupt elapsed time no longer panics.
+- `lazare image` refuses a source that is its own unfinished copy or resume state, instead of deleting it.
+- `lazare image` and `lazare info` refuse an image, map or log named as the next segment of a split or E01 source.
+- `lazare image --resume` refuses a different file with the same size and time as the source (Unix).
+- Resuming an image whose first run had many unreadable ranges no longer takes very long to check the source.
+- `lazare image --resume` accepts an E01 copy that was killed just after a group of chunks was finished, and refuses a damaged state instead of crashing.
+- E01 compression no longer holds a second copy of a whole read in memory.
+- The E01 `error2` list no longer writes a wrong entry for an unreadable range past 2 TiB.
+- Publishing an image on a file system without hard links can no longer replace an output created during the copy.
+- A VMDK descriptor file longer than 64 KiB is read whole (up to 1 MiB) instead of silently losing its later extents; a longer one is refused.
+- A finding line no longer runs past the terminal width for a long type name or a large offset.
+- The HTML report shows the examiner when no case number is given.
+- The HTML report bounds the total bytes read for camera details, and a scan bounds how many unreadable ranges it lists.
+- `lazare image --hash-only` with an E01 option no longer suggests adding a flag that cannot be used with it.
+- The usage table now describes `--partition` and `--types`.
+- SECURITY.md lists the ext4 and XFS readers and the current fuzz targets;
+  README lists XFS among the inputs; the FAQ describes PNG chain recovery;
+  the developer guide counts three `unsafe` blocks in the Windows I/O crate.
+- The JSON report schema lists `custom` among the internal-error types.
+- The release gate no longer ends green when a step it skipped was not
+  allowed to skip; it names every skipped step, and CI allows only the steps
+  a hosted runner cannot run. The bench-image builder rebuilds an image whose
+  manifest is present but whose image is missing.
+- The golden, Part O, perf, status, X26 and review-scenario checks fail
+  instead of passing when their binary, images, measurements or lists are
+  missing; the A/B benchmark harnesses no longer hang on a verbose child or
+  count a crash as a match.
+- The Windows smoke steps fail when `lazare` exits non-zero; the MSRV and
+  release checks print their message instead of stopping silently.
 
 ### Security
 

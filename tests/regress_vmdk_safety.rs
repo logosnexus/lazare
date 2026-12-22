@@ -284,3 +284,34 @@ fn d307_grain_directory_and_table_cache_are_reported() {
     assert!(held >= 4 * 4 + 16 * 2048, "{held}");
     assert!(image.source.retained_bytes(3) > held);
 }
+
+/// D-534: a separate descriptor longer than 64 KiB is read whole, so every
+/// extent counts; one past the descriptor limit is refused, never cut.
+#[test]
+fn d534_a_long_descriptor_is_read_whole_or_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut descriptor = String::from("# Disk DescriptorFile\nversion=1\n# Extent description\n");
+    // About 100 KiB of comment before 3000 one-sector extents.
+    for _ in 0..2000 {
+        descriptor.push_str("# a long comment line that pads the descriptor file out\n");
+    }
+    for _ in 0..3000 {
+        descriptor.push_str("RW 1 ZERO\n");
+    }
+    assert!(descriptor.len() > 64 * 1024);
+    let path = dir.path().join("long.vmdk");
+    fs::write(&path, &descriptor).unwrap();
+    let image = lazare::io::open_image_with_options(&path, InputFormat::Vmdk, &Default::default())
+        .expect("a long descriptor opens");
+    assert_eq!(image.len, 3000 * 512, "every extent after 64 KiB counts");
+    // Past 1 MiB the descriptor is refused with its size.
+    descriptor.insert_str(
+        descriptor.find("RW").unwrap(),
+        &"# padding\n".repeat(110_000),
+    );
+    fs::write(&path, &descriptor).unwrap();
+    let err = lazare::io::open_image_with_options(&path, InputFormat::Vmdk, &Default::default())
+        .err()
+        .expect("an overlong descriptor is refused");
+    assert!(format!("{err:#}").contains("bytes are read"), "{err:#}");
+}

@@ -9,6 +9,9 @@
 # Scenario arguments are `--mode raw --no-fs` with one thread unless stated.
 # The image files are not in the repository; perf_gate_o.py prints SKIP for the
 # image scenarios when LAZARE_BENCH_E01 / --image is absent.
+#
+# D-562: perf_gate_o.py refuses a key it does not read (THRESHOLD_KEYS), so an
+# entry here cannot be a limit that is silently never checked.
 
 [meta]
 part = "O"
@@ -24,7 +27,6 @@ candidates = 40
 # enforces the read ratio and A/B identity but prints a WARN instead of
 # checking the basename+bytes digest below.
 fixture_sha256 = "0f9e0de56b2ad9d0ccdb71ca2479888fd7e90bc7401506eae20e1c67050d9aff"
-run_fixture_sha256 = "a98712942c7043326c93ec51917c2bf3e0dd34b0eb884b22be8440c14d7a2deb"
 expected_files = 40
 expected_digest = "8c9d5607ae9abcba9d988730f398ebc695204dd236634f217fe545cc8b8a160a"
 # H-47 acceptance was 1.25x + K x 256 KiB. H-48 delta reads and the 16 KiB
@@ -60,7 +62,6 @@ expected_digest = "6b40d71666f165cc20e02d37d4d84671470243c985890cf1d245be6ec6316
 # H-48 measured 1.119x (was 1.191x after H-51); tighten to 1.15x (D-100).
 max_read_ratio = 1.15
 max_vmhwm_mib_t1 = 32
-max_vmhwm_mib_t2 = 96
 
 [e01]
 name = "O-E01-T1"
@@ -85,6 +86,5 @@ max_vmhwm_mib_t2 = 96
 [wall]
 # Ratios only, compared inside one interleaved session (rule 2/rule 11).
 # Advisory in CI; --strict turns these into hard gates.
-synthetic_speedup_min = 1.0
 raw_speedup_min = 8.0
 e01_speedup_min = 12.0

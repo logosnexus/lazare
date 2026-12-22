@@ -7864,3 +7864,613 @@ with the heads of the fixtures.
 `lazare scan` on an XFS image reports the volume, scans its free space by
 default and, with `--recover=metadata`, writes every deleted file of the
 fixture byte for byte, with the original name where its directory kept one.
+
+## D-470. ext4: keep only the group descriptors the image holds (2026-12-21)
+
+A superblock can declare billions of groups. The descriptor table was sized from that count before any block was read, so a tiny hostile image could ask for gigabytes. Descriptors are now materialised only from descriptor blocks that are present, gaps filled only when a later block exists. Free clusters are counted from the clusters actually inside the image, so `free_clusters` and `free_extents` agree on a truncated volume, and groups past the readable end are counted and reported once ("group(s) past the end of the image counted as in use").
+
+## D-471. ext4: check where a descriptor points, as the kernel does (2026-12-21)
+
+A descriptor with a valid checksum could still name any block as its bitmap or inode table. Following `ext4_check_descriptors`, the block bitmap, inode bitmap and inode table must lie inside the volume, inside their own group unless flex_bg is on, and outside the holder group's superblock and descriptor blocks; two groups whose metadata ranges overlap are both refused. A bitmap that does not mark its own group's metadata in use (`ext4_valid_block_bitmap`) is not trusted: the group counts as in use and the report says how many. A refused descriptor drives no bitmap read and no inode read.
+
+## D-472. ext4: scan inode tables group by group (2026-12-21)
+
+The deleted-inode scan walked inode numbers up to the declared count, charging reads for groups whose descriptor was unusable. A huge declared inode count with default limits took about 20 s on a small image. The scan now skips a whole group when its descriptor is not usable and stops on the scan budget, so the declared count no longer drives the work.
+
+## D-473. ext4: every candidate costs work, and the loop stops on it (2026-12-21)
+
+Only extent runs were charged to `max_work_bytes`, and the candidate loop never looked at the budget. Tree nodes read for a map, inode reads for candidates and bitmap reads are now charged, and the loop ends when the work budget, the deadline or the entry cap is reached; candidates it did not reach are counted as unscanned.
+
+## D-474. ext4: names on volumes without file types in directory entries (2026-12-21)
+
+The name walk descended only into entries whose file type said "directory", so on classic ext2 (`^filetype`) it never left the root. An entry with an unknown type is now resolved through its inode, with the visited set bounded by the candidate cap.
+
+## D-475. ext4: bitmap reads in recovery are cached and charged (2026-12-21)
+
+The allocation check cleared its bitmap cache and re-read bitmaps without charging them. A small FIFO cache now holds recent bitmaps and every bitmap read is charged to the work budget.
+
+## D-476. ext4: a journal replay that stopped early is reported as partial (2026-12-21)
+
+A replay could end at the deadline, the read budget or the transaction limit and still be reported as if complete. The journal reader now records that it stopped (and refuses reads past the budget or after the stop), the details say the replay stopped before the end of the log, and block copies whose tag checksum failed are counted. A warning says free space and deleted files may be as last written to disk.
+
+## D-477. ext4: a tree node with no old-enough journal copy is read from disk (2026-12-21)
+
+When a historical view of an inode needed an extent-tree node and the journal had no copy old enough, the node was not read at all, so the old map was lost. It now falls back to the on-disk block, as the current view does.
+
+## D-478. ext4: fixtures for 64 KiB blocks, ext2 without file types, external journals (2026-12-21)
+
+Added `ext4_64k` (64 KiB blocks) and `ext2_nofiletype` fixtures, a test that an external journal is reported and not read, and invariant checks in the mutation test (extents sorted and non-overlapping, free clusters matching free bytes, free not above total). A checksum-v2 journal, backup superblock with meta_bg and 1 KiB bigalloc through a backup were not added: the first needs a kernel-written journal, the fixture for the second has a single group, and the third is not reachable because backups of bigalloc volumes are not searched (documented in LIMITATIONS).
+
+## D-479. XFS: the name walk stops at the candidate cap and charges what it reads (2026-12-21)
+
+`read_directory` gathered every name of every directory block before applying the cap, so one hostile directory could hold several times the work budget in names. The block loop now stops once the names held reach `max_candidates`, the walk stops when the cap is full, and the work budget is charged per directory block actually read instead of per block attempted.
+
+## D-480. XFS: the inode scan ends at its budget and counts what it left (2026-12-21)
+
+The scan broke out of one group at the budget or cap but went on reading every later group's inode tree, and slots past the cap were dropped without a count. The scan now ends at the scan budget, the work budget or the cap; free slots it did not read and every slot of the groups it did not reach count as unscanned, and groups starting past the image are counted once. Inode tree records whose chunk does not fit the group (`xfs_verify_agino`) are skipped, inode tree reads are charged, and a freed inode's possible tree roots read each child pointer once (the sizes overlap) with the stop polled between sizes.
+
+## D-481. XFS: groups past the image counted once; free clusters from clamped runs (2026-12-21)
+
+A tiny image declaring 2^20 groups drove a million failed AGF reads and set inserts. Groups lie in order, so the first group starting past the image marks it and every later group unknown in one step, with its own warning. `free_clusters` is now counted from the runs as clamped to the image, so it matches `free_extents`.
+
+## D-482. XFS: refuse the metadata directory tree and zoned devices (2026-12-21)
+
+The accepted incompat mask (0x3ff) included features the reader only named. The metadata directory tree (0x100) and zoned realtime devices (0x200) move structures the reader uses, so such volumes are refused, as a kernel that does not know a feature refuses to mount. File range exchange (0x40) adds only log items, which are not replayed, and parent pointers (0x80) are extended attributes, which are not read; both stay accepted.
+
+## D-483. XFS: removed names keyed by the whole inode number (2026-12-21)
+
+Only the first entry of a free region loses the high half of its inode number, yet every removed name was stored under the low 32 bits, one name per key, and a number that did not fit 32 bits was dropped. Removed entries that kept the whole number are now keyed by it; low-half-only entries are kept apart and give no name when two candidates share the low half; two different names for one key give none. On a volume whose inode numbers need more than 32 bits, a name matched by the low half carries the note `xfs_name_from_low_inode_bits`.
+
+## D-484. XFS: find the log head as the kernel does (2026-12-21)
+
+The head was a binary search for the first block whose cycle differs from block 0's, which is not monotone in a wrapped ring, and the state was taken from whatever record lay before it. The check now ports `xlog_find_head`: zeroed and partly zeroed logs, the binary search for the last cycle, the scan of the in-flight window for a hole of the previous cycle (in two parts when it wraps round the end), and the step back over a record that does not end at the head. The volume is clean only when the newest record before the head is an unmount record that ends exactly at the head. Record checksums are not verified, so a torn last write reads as dirty where the kernel would drop it.
+
+## D-485. XFS: files of a volume with a realtime section are unsupported (2026-12-21)
+
+A freed inode's realtime flag is cleared with the rest of its core, and extent start blocks are only checked against the data device, so on a volume with a realtime section a map may name realtime blocks. Entries recovered there are marked unsupported, with the note `xfs_realtime_volume`.
+
+## D-490. One bad NTFS runlist spoils only its own record (2026-12-21)
+
+Review, fix-first 3: a deleted record whose `$DATA` run starts at a VCN whose
+byte offset overflows (`vcn × cluster size`) returned an error that left
+`deleted_entries` and threw away every entry already found on the volume,
+with only a generic parse warning. The overflow is now a malformed run of
+that one record: its pieces are cleared and it is marked as a bad run, as
+other broken runs are, and the walk goes on with the next record.
+
+## D-491. The `$LogFile` reader stays inside its budget (2026-12-21)
+
+The history reader split its work budget into log, operations and replay,
+but copied every log page again to fix it up and kept an unbounded set of
+the LSNs it had seen. The page fixups are now applied in place in the log
+buffer, each kept operation is charged its redo and undo bytes plus its own
+overhead, and the de-duplication set is bounded like the operations: once
+it is full the walk stops and says so, instead of growing past the budget.
+
+## D-492. An allocation map that frees its own metadata is no map (2026-12-21)
+
+Review, fix-first 5: a zeroed `$Bitmap` or exFAT allocation bitmap made the
+whole volume look free, the boot sector and the map itself included, and the
+scan then treated allocated space as free. NTFS now requires the boot
+cluster, the first run of `$MFT` and the runs of `$Bitmap` to be marked used,
+and exFAT the bitmap's own first cluster and the root directory's; otherwise
+the map is refused with a warning and allocation is treated as unknown, as
+when the map cannot be read.
+
+## D-493. A FAT32 root directory must be in the data area (2026-12-21)
+
+A FAT32 boot sector whose root cluster is 0 or 1 (reserved FAT entries) or
+past the last cluster was accepted, after which the root directory could
+never be read and `--recover metadata` returned nothing without a word. The
+geometry now refuses such a root cluster, as exFAT already did.
+
+## D-494. A non-resident NTFS attribute must hold its own header (2026-12-21)
+
+An attribute only 0x18 bytes long was accepted, and its non-resident fields
+(start VCN, runlist offset, sizes) were then read from the bytes of the next
+attribute. A non-resident attribute shorter than its 0x40-byte header is now
+refused, in the live and the deleted-record parsers alike.
+
+## D-495. FAT long names carry across directory clusters (2026-12-21)
+
+Long-name slots were collected per directory cluster, so a deleted file
+whose slots began at the end of one cluster kept only the part in the next,
+and the checksum still matched, so the cut name looked whole. The slots read
+so far now live in the directory walk's state (at most 20, cleared by any
+other entry) and carry over to the next cluster.
+
+## D-496. The metadata walks poll the deadline inside a volume (2026-12-21)
+
+Review, fix-first 6: the metadata pass carried its deadline into the
+filesystem readers, but the NTFS record walk polled it only every 256
+records, and a long directory, attribute list or `$LogFile` walk not at all.
+The NTFS record walk now polls it per record (one record can pull in an
+attribute list of more), the attribute-list extension reads and the log walk
+per step, and the FAT and exFAT directory walks per entry and per cluster.
+What is left is counted as unscanned, as before.
+
+## D-497. The default work limit follows `--max-size` (2026-12-21)
+
+Review, fix-first 1: a valid 48 MiB PNG, under the default 64 MiB
+`--max-size`, was refused by the fixed 256 MiB `--max-work-per-candidate`,
+because validation reads a file more than once. When the option is not
+given, the work limit is now eight times `--max-size`, never below 256 MiB;
+an explicit value still wins.
+
+## D-498. Custom signatures: every anchor, `--align` and stops (2026-12-21)
+
+The custom-signature pass collected anchor hits without overlaps (so `41 41`
+in a run of `41` missed every other start) into a vector of up to a million
+offsets per window; it ignored `--align`; it carved a file whose header did
+not fit `--max-size`; Ctrl-C and the time budget were not polled inside a
+footer search or a hash; a space inside a hex pair regrouped the digits; and
+a `require-footer` definition whose footer could never fit was accepted. The
+hits are now walked one by one, overlaps included, with no vector; `--align`
+applies to a custom file's start; a size limit shorter than the header
+leaves no file; the stop is polled between footer and hash windows; a split
+pair and an unfit required footer are usage errors. A run of a repeated
+header without its footer stays linear: the stretch already searched for a
+footer is not searched again for the next header.
+
+## D-499. Custom and rejoined carve records are charged (2026-12-21)
+
+The kept carve records are charged to `--max-memory` until the write stage,
+but the charge was set before fragment recovery, index-guided reassembly and
+the custom pass, which all add or replace records. Each custom carve is now
+charged as it is kept, and the pass stops with a warning when the pool
+cannot hold the next one; after fragment recovery and reassembly the charge
+follows what is kept, and a growth that does not fit is reported.
+
+## D-500. `lazare signatures` shows a definition's description (2026-12-21)
+
+The `description` of a custom signature was parsed, checked and reported
+but never shown by `lazare signatures`, though its field said it was. It is
+now printed under the definition's row.
+
+## D-501. A lowered custom carve gives the lowered reason (2026-12-21)
+
+A custom carve over an unreadable region is lowered to `suspect`, but its
+`validity_reason` still gave the custom footer reason. A later check that
+lowered the validity now gives its own reason, as for the built-in types.
+
+## D-502. The gap-flag cache's charge outlives the cache (2026-12-21)
+
+The fragment pass returned the gap-flag cache's bytes to the pool before
+image reassembly reserved its own buffers, while the cache was still alive,
+so the peak could pass `--max-memory` by the cache's size. The cache and its
+charge are now held together: dropping them frees the flags first and then
+returns their bytes, also when the pass ends early with an error.
+
+## D-503. A growing fragment head reads only its new tail (2026-12-21)
+
+`deep_validate_head` grew its buffer by re-reading and re-charging the head
+from its first byte at every step. It now keeps the bytes read so far and
+reads only the new tail into the larger buffer, so a head costs its own
+length in reads and work.
+
+## D-504. PNG CRC tail probes: one charged buffer, the stage deadline (2026-12-21)
+
+`png_broken_joins` allocated a new, uncharged tail of up to 1 MiB for every
+cut and gap, and did not poll the fragment stage's deadline. One tail
+buffer, sized for the longest tail and charged to `--max-memory`, now serves
+every probe of a head (none are tried when it does not fit, as for the PNG
+head itself), and the loop ends at the fragment deadline.
+
+## D-505. The head pass's PNG CRC probes are bounded (2026-12-21)
+
+The classification of PNG heads for a chunk-CRC join read up to 8 MiB for
+every PNG candidate before the fragment pass's own limits applied. It now
+probes only candidates the head pass can visit (in a volume, on a cluster
+boundary), stops at the fragment stage's deadline (the head pass then
+reports the time limit), and stops once `--max-frag-candidates` heads are
+found, since each costs the head pass a work unit and it could not try more.
+
+## D-506. Index reassembly does not wait for memory it holds itself (2026-12-21)
+
+`follow_head` held the planning window while it blocked for the assembled
+file's buffer. The stage is serial, so when the window and the file did not
+fit the pool together the wait could only end at Ctrl-C. The buffer is now
+tried once beside the window, and a head that cannot fit is a miss counted
+"over --max-memory", as a window that does not fit already was (D-312).
+
+## D-507. Refused fragment allocations end the scan (2026-12-21)
+
+The gap flags of the fragment pass, the PNG CRC head and its tail buffer are
+charged to `--max-memory` before they are allocated. An allocator that still
+refuses them is the system running out of memory below the limit; as for a
+fragment head (D-346), that is now an allocation failure that ends the scan,
+instead of a gap left unexplained or a head passed over without a word.
+
+## D-508. A file type's registry entry is checked at build time (2026-12-21)
+
+`FileType::spec()` searched the format registry and fell back to its first
+entry (JPEG) when a type was missing, so a registry mistake would have
+silently carved one type as another. The lookup now goes through an
+exhaustive slot per type, and a compile-time check fails the build when a
+registry entry is not at its type's slot. The rest of the architecture debt
+the review lists (`ScanOptions::default()` versus the CLI, the mixed modules,
+the process-global UI sink, interrupts aimed at the newest scan) is a
+redesign and stays as recorded.
+
+## D-509. The signature-file fuzz target reaches the custom pass (2026-12-21)
+
+The `signatures_file` fuzz target parsed definitions and matched headers
+only, so the anchor walk, the footer search, the size limits and the hashing
+had no fuzz coverage. The input is now a signature file, a NUL byte and an
+image; the target runs the custom pass over that image with tiny and large
+limits picked from its first byte, and checks that every carve lies inside
+the image and that the pass returns all the memory it took.
+
+## D-520. `lazare verify` bounds and streams its lists (2026-12-21)
+
+Review (2026-12-21), P-V1, P-V2, P-V5, N-U3, F5: `verify` held the whole
+manifest and the whole deserialized report before checking anything (a 40 MiB
+manifest peaked near 255 MiB), a manifest of only malformed lines or an empty
+`{"files":[]}` report either aborted with exit 1 or passed with "0 ok", and one
+overlong line aborted the run. The manifest and the report are now read only
+when they are regular files (not links, FIFOs or devices), the report's
+`files[]` entries are taken one at a time through a deserializer seed, and what
+a run keeps (each listed path, its digests and the unusable lines) is charged
+against about 1 GiB, past which the run stops with an error. A list that names
+nothing is refused (exit 1); a list whose every line is unusable, or an
+overlong line, is an `ERROR` line per bad line with exit 5; lines are printed
+as they are decided instead of being collected first.
+
+## D-521. A listed path has one normal form, and `sha256sum` escapes are read (2026-12-21)
+
+Review (2026-12-21), T1, T5, P-V3, F5: `./a` and `a` were different keys, so
+`--strict` flagged a listed file as `UNLISTED`; a GNU `sha256sum` line for a
+name with a backslash or a line break (a leading `\`, `\\`, `\n` in the name)
+was rejected; raw non-UTF-8 bytes were converted lossily, so a real file was
+`MISSING` and two names could share a key; and on Windows a drive prefix was
+dropped, so `C:evil.bin` could hide a real `evil.bin` from `--strict`. Listed
+and walked paths are now compared as bytes in one normal form (`/`-separated,
+no `.` parts); escaped lines are decoded as coreutils writes them; on Unix any
+byte but NUL is a legal name byte (a backslash too). An absolute path, `..`, a
+NUL and, on Windows, a backslash, a drive or stream colon or a non-UTF-8 name
+are refused before they become a key, so a refused entry can never hide a real
+file.
+
+## D-522. Listed files are opened beneath DIR, and an unlistable directory is one line (2026-12-21)
+
+Review (2026-12-21), P-V4, P-V6: each component was checked with
+`symlink_metadata` and the file then reopened by path, leaving a window for a
+link swapped in; an unreadable subdirectory under `--strict` made the walk
+fail and the run exit 1 without the lines it had already found. On Unix DIR is
+opened once and every listed path is opened from it one component at a time
+with `O_NOFOLLOW` (and `O_NONBLOCK` for the last), and the opened handle must
+be a regular file. A directory the walk cannot list is an `ERROR` line and the
+walk goes on. Links, special files and directories too deep to search stay
+`UNLISTED` under `--strict`, each with a note: they are content no list names,
+and the documentation now says so instead of promising "any file".
+
+## D-523. The log file is created owner-only on every path and a link at it is refused (2026-12-21)
+
+Review (2026-12-21), N-U1, F3, T4: the held log written when a run ended before
+it was released was opened with no mode, so `scan /nonexistent -o out
+--log-file run.log` left a 0664 log, and `--log-file` followed a symbolic link
+at the named path. Every log open now goes through one opener: a new log is
+created 0600 (before the umask), a link at the path is refused (on Unix by
+`O_NOFOLLOW` in the open itself), and an existing file is appended to and keeps
+its mode, since the user created it and chose who may read it.
+
+## D-524. Manual pages are published readable by everyone (2026-12-21)
+
+Review (2026-12-21), F4: `lazare man --output DIR` published through the
+private temporary-file rule, so every page was 0600. The page is still written
+to a private temporary file and renamed, but its mode is set to 0644 before
+the rename; a failed mode change removes the temporary file.
+
+## D-525. A session or config file is read only if it is a regular file (2026-12-21)
+
+Review (2026-12-21), N-U4: `--resume-session` and `--config` opened the path
+before any check, so a FIFO blocked the run forever and a device streamed
+without end; the session's size check used pre-open metadata while the read
+was capped at the larger fixed limit, not `--max-memory`. Both now open
+without blocking and check the opened handle is a regular file, take the size
+from that handle, and read no more than the smaller of the two limits even if
+the file grows.
+
+## D-526. The resume state is bounded and checked, and its time never panics (2026-12-21)
+
+Review (2026-12-21), P-PR2, P-I1, N-I6, F11: the resume state was read whole
+with no size limit, its `unreadable` list was copied into the region log
+unchecked, a huge `elapsed_secs` was clamped to `Duration::MAX` and then
+overflowed on the first addition (exit 101, at two sites), and `--resume`
+followed a symbolic link at the partial copy. The state is read only when it
+is a regular file that is not a link, and at most 256 MiB of it; its ranges
+must be no more than a copy keeps and each inside the source; a recorded time
+that is negative, non-numeric or over 100 years counts as no time, and every
+addition of times saturates. The partial copy is opened with `O_NOFOLLOW` on
+Unix and must be a regular file.
+
+## D-527. Nothing `image` or `info` writes can be the source or its next segment (2026-12-21)
+
+Review (2026-12-21), P-I2, N-U2: `lazare image out.lazare-partial -o out`
+deleted its own source (and `--force` did the same through the state path),
+and `image -o t.003`, `image --map t.003` or `info t.001 --log-file t.003`
+planted a file the next open of `t.001` read as one more segment. The
+partial copy, its state and its lock are refused when they are one of the
+source's files, before anything is removed; `image`'s image, map and log and
+`info`'s log go through the same next-segment refusal as `scan`'s outputs. A
+held log whose path was refused is never created at shutdown either.
+
+## D-528. The resume state records the source's identity (2026-12-21)
+
+Review (2026-12-21), P-I6: a source was recognized by size and modification
+time, so a same-size copy with matching sampled windows was taken for the
+original. On Unix the state now also records each source file's device and
+inode, compared when both runs recorded them; an older state without them is
+still accepted on the other checks.
+
+## D-529. A resume compares the source in one pass over its known-bad ranges (2026-12-21)
+
+Review (2026-12-21), N-I5: each compared byte searched every recorded
+unreadable range, so a state with many ranges made a 16 MiB sample cost
+billions of comparisons. The ranges are merged into disjoint sorted ranges
+once and a compared window is split at them, so the parts between are compared
+as whole slices.
+
+## D-530. An E01 resume survives a crash after a group close and refuses a misplaced open group (2026-12-21)
+
+Review (2026-12-21), P-I3, P-I4: a group closed after the last checkpoint and
+before a SIGKILL left its finished descriptor where the state expected an
+all-zero placeholder, so `--resume` refused an intact partial; and a crafted
+state with an empty open group, or one whose base lay past the checkpoint's
+end, underflowed in `put_chunk`. A descriptor that is a valid `sectors`
+descriptor ending at or past the checkpoint is now accepted as the same file
+and turned back into a placeholder on resume; an open group must have at least
+one chunk, sit right after its placeholder and start before the checkpoint's
+end, or the state is refused.
+
+## D-531. E01 compression works in bounded batches (2026-12-21)
+
+Review (2026-12-21), P-I5: every full chunk of one write was compressed in
+parallel and all results were held before any was written, so a write held a
+second buffer as large as the charged read buffer. Chunks are now compressed a
+few per thread at a time and written before the next batch, so the compressed
+copies held stay small whatever `--chunk-size` is.
+
+## D-532. The E01 `error2` list stays inside 32-bit sectors (2026-12-21)
+
+Review (2026-12-21), N-I3: on media over 2 TiB a range crossing sector 2^32
+was written as `(0xFFFF_FFFF, u32::MAX)` and the rest dropped. Only the part
+of a range below sector 2^32 is listed, clipped to fit the field; the map
+file still lists every range.
+
+## D-533. An image is published without replacing an output that appeared (2026-12-21)
+
+Review (2026-12-21), N-I4: where hard links are not supported, `publish`
+checked that the output did not exist and then renamed, which replaced a file
+created in between without `--force`. The fallback is now an exclusive rename
+(`renameat2(RENAME_NOREPLACE)` on Linux, `RENAME_EXCL` on macOS); only where
+the system or the file system has no such rename is the name checked first.
+
+## D-534. A VMDK descriptor is read whole or refused (2026-12-21)
+
+Review (2026-12-21), N-I1, R2: a separate descriptor was read only up to
+64 KiB, so a longer one opened as a shorter disk without its later extents, or
+failed with a confusing parse error. A descriptor is now read whole up to the
+1 MiB already allowed for an embedded one (4096 extent lines need about
+300 KiB), charged to the container budget, and a longer one is refused by
+size. The 4096-extent limit stays: it is a supported limit that a real VMDK
+does not reach, now reachable and documented.
+
+## D-535. A split read picks the segment that holds the byte (2026-12-21)
+
+Review (2026-12-21), N-I2: a binary search over segment starts could land on
+an empty segment, whose read returned 0 and ended the whole read early.
+Opening a set already refuses an empty segment, so this was not reachable from
+the command line, but the read no longer depends on that: the segment is the
+last one that starts at or before the offset, so an empty segment is never
+chosen while a later one holds the byte.
+
+## D-536. A finding line stays inside the terminal width (2026-12-21)
+
+Review (2026-12-21), N-U6: the room for the name was computed from fixed
+column budgets, but a type name longer than four characters, an offset past
+eight hex digits or a long decimal offset widened their columns. The fixed
+width is now taken from the rendered fields, and a line whose full form would
+not fit drops the decimal offset as a narrow terminal does.
+
+## D-537. The HTML report shows an examiner alone, and its EXIF reads share one bound (2026-12-21)
+
+Review (2026-12-21), N-U7, R1: the case line was printed only when a case
+number was given, so `--examiner` alone was lost; and every JPEG read up to
+128 KiB for camera lines outside the preview budgets. The line is printed when
+either value is given, and the EXIF reads share a total of 256 MiB per page,
+as previews share theirs.
+
+## D-538. The unreadable-region log is bounded (2026-12-21)
+
+Review (2026-12-21), R1: the region log grew without bound on the scan path,
+since alternating reasons defeated the coalescing and a scan has no
+`max_regions` stop. The log holds at most 1,048,577 entries; further ranges
+are folded into the last entry, whose reason becomes `many_unreadable_ranges`
+and which spans them all and counts them. Imaging still stops one range
+earlier, so it still sees its own overflow.
+
+## D-539. The imaging output is documented, and `--hash-only` gets a usable hint (2026-12-21)
+
+Review (2026-12-21), P-I7: `docs/UI.md` said an E01 write adds only `Format`
+and `MD5` rows, did not list the `Resume` help group and did not describe the
+`--hash-only` summary or its `lazare-hash` JSON; and `--hash-only
+--compression` suggested adding `--output-format e01`, which `--hash-only`
+conflicts with. The page now lists the SHA-1, stored-hash and `Resumed` rows,
+the `Resume` group and the hash-only output, and an E01 option given with
+`--hash-only` is refused with a message that names no conflicting flag.
+
+## D-560. Gate skips are named, allow-listed and counted (2026-12-21)
+
+Review (2026-12-21), C1, N-T1, P-T1, P-T14: `gate.sh` printed `SKIPPED` and
+went on for the bench images, the golden check, Part O, coverage, fuzz,
+actionlint and cargo-deny, and still ended `GATE GREEN`; `make_images.py`
+returned early for every stem whose tracked manifest existed, so it never
+built an image even as root; the NTFS scenarios (R7, and R8, which needs the
+NTFS image as well) were SKIPs that counted as passes; the benchmark smoke
+had a guard that could never fire. Every skip now goes through `skip KEY
+REASON` (`scripts/gate_skips.sh`): it passes only when
+`LAZARE_GATE_ALLOW_SKIPS` names the key (default `all`, for a local run
+without root or optional tools), `LAZARE_REQUIRE_IMAGES=1` refuses the image
+skips and `LAZARE_GATE_STRICT=1` refuses all; a skip outside the list fails
+the gate on the spot. The gate ends `GATE GREEN` only with no skip, otherwise
+`GATE GREEN WITH N ALLOWED SKIP(S): keys`, and on GitHub each skip is a
+warning annotation. `review_repro.py` gains `--allow-skip ID` and
+`--skip-log`, and the gate runs it with `--require-all` plus the allowed IDs.
+`make_images.py` skips a stem only when both its manifest and its image
+exist. CI's release gate allows exactly the steps a hosted non-root runner
+cannot run (`bench-images golden repro:R7 repro:R8 repro:X17 perf-o-images`);
+Pillow and, new, `strace` are installed there, so the synthetic Part O and its
+read counter (`--require-counter`) are required in CI; if ptrace is refused on
+a runner the job turns red and that list is the one place to adjust. A
+rootless image builder (for example `mtools` plus `ntfs-3g` writing into a
+file) and small committed fixtures would let golden, R7 and R8 run in CI;
+that is proposed, not done. `scripts/test_tooling.py` covers the skip rules.
+
+## D-561. The golden check fails closed (2026-12-21)
+
+Review (2026-12-21), N-T4, P-T2: `golden.py` printed green with a missing
+binary, with manifests whose images were absent, and with `--modes ""`. A
+missing binary and an empty or unknown mode are errors; a manifest without
+its image fails unless `--allow-missing`, which says `SKIPPED golden`.
+
+## D-562. Part O checks only what it measured (2026-12-21)
+
+Review (2026-12-21), N-T5, P-T3, P-T9: `perf_gate_o.py` compared read counts
+that were both missing as equal, passed an unmeasured VmHWM, crashed without
+`tomllib`, and `thresholds_o.toml` held keys nothing read
+(`run_fixture_sha256`, `[raw] max_vmhwm_mib_t2`, `[wall]
+synthetic_speedup_min`). A missing count is "not measured", an unmeasured peak
+fails where `/proc` exists, `--require-counter` turns a counter SKIP into a
+failure, a missing `tomllib` is a FAIL, and any unread key or a DeletedImage
+pin that differs from the gate's own hash stops the gate (exit 2). The dead
+keys were removed.
+
+## D-563. X26 passes exit 1 only with its refusal (2026-12-21)
+
+Review (2026-12-21), P-T4: `repro_x26.py` accepted exit 1 for any reason, so a
+binary that only exited 1 passed. Exit 0 or 3 needs a report; exit 1 needs the
+expected refusal text and no panic. The texts are those of `src/`, so a change
+of wording there must be mirrored in the script.
+
+## D-564. Status words are whole and known (2026-12-21)
+
+Review (2026-12-21), N-T6, P-T5: `check_status.py` compared only a status's
+first word, so `IN PROGRESS` equalled `IN REVIEW`, and a missing document was
+a traceback. A status must be a known keyword of its table's vocabulary, DONE
+only in PROGRESS, and a missing document is `STATUS FAIL`.
+
+## D-565. Shell checks say why they stop (2026-12-21)
+
+Review (2026-12-21), N-T7, P-T6: under `set -euo pipefail` a missing
+`rust-version` ended `check-msrv.sh` and the CI MSRV job at `grep` without
+their messages, and the release GLIBC check could end the same way. Each
+lookup is guarded so the message is printed; CI's MSRV job reports an empty
+version as an error.
+
+## D-566. Windows smoke steps check exit codes (2026-12-21)
+
+Review (2026-12-21), P-T7: PowerShell does not stop on a native command's
+non-zero exit, so the Windows smoke steps in CI and the release passed with a
+failing `lazare`. They stop on `$LASTEXITCODE`.
+
+## D-567. perf_gate.py evaluates every threshold it holds (2026-12-21)
+
+Review (2026-12-21), P-T8: `thresholds.toml` held scenarios (`s10`, `x04`) and
+keys (`max_rss_mib`, `baseline_seconds`) the gate never read. `max_rss_mib`
+is now measured with `wait4` and checked; the unimplemented scenarios and
+`baseline_seconds` were removed, and an unknown scenario or key stops the
+gate (exit 2).
+
+## D-568. review_repro: a missing xfail list is an error, X08 measures (2026-12-21)
+
+Review (2026-12-21), P-T10: a named `--xfail` file that did not exist silently
+turned off XFAIL/XPASS accounting, and X08 always returned SKIP. The missing
+list is an error; X08 runs `info` on its oversized fixture and fails above
+128 MiB peak RSS (measured 21 MiB).
+
+The peak is measured from a small helper interpreter that starts `lazare`, not
+from the runner itself. On Linux `ru_maxrss` starts at the forking process's
+own resident size, so a runner holding a few hundred MiB would make every
+child look that large; the helper is small, so the number is the child's.
+
+## D-569. The A/B harnesses neither hang nor count crashes (2026-12-21)
+
+Review (2026-12-21), N-T2, N-T3: `ab_bench.py` and `bench_o.py` polled a child
+whose stderr went to a pipe nobody read, so a child writing more than the pipe
+buffer blocked forever; `ab_bench.py` compared a crash in both runs as
+identical. stderr goes to a temporary file, and a run that exits other than 0
+or 3 (or an `allowed_rc` of its exception) fails its row.
+
+## D-570. ntfs_history_eval imports cleanly; the SBOM names its root (2026-12-21)
+
+Review (2026-12-21), P-T11, P-T12: `ntfs_history_eval.py` ran `main()` on
+import, and `sbom.py` described `resolve.root` even when cargo gave none. The
+script has a main guard; the SBOM root falls back to the single workspace
+member named `lazare` and is otherwise an error.
+
+## D-571. render_docs keeps one-line help and refuses a stale binary (2026-12-21)
+
+Review (2026-12-21), N-U5, P-T13: a help line with its `[default: …]` marker on
+the same line lost its description (`--partition`, `--types` had empty
+meanings in the usage table), and the default binary was
+`target/release/lazare` whatever its age. The text before the marker is kept,
+the default binary follows `CARGO_TARGET_DIR`, and a binary older than
+`src/**/*.rs` or `build.rs` is refused unless `--allow-stale`. The table was
+regenerated.
+
+## D-572. fuzz.sh reads its targets from fuzz/Cargo.toml (2026-12-21)
+
+Review (2026-12-21), F6: the local fuzz script listed 26 of the 30 targets,
+missing the ext4 and XFS ones. The default list is the `[[bin]]` names of
+`fuzz/Cargo.toml` (`--list` prints it); a test checks it against the CI matrix.
+
+## D-573. Docs match the readers, the fuzz targets and winio (2026-12-21)
+
+Review (2026-12-21), N-D1, N-D2, N-D4, N-D5, N-D9, F12: SECURITY.md listed the
+readers without ext4 and XFS and the fuzz targets as an old count; the FAQ
+said PNG chains were not recovered; CONTRIBUTING and ARCHITECTURE said winio
+had two unsafe blocks (it has three); README's input table had no XFS; the
+schema's `internal_error.type` enum lacked `custom`. Each is corrected.
+
+## D-574. User and developer documents are both listed (2026-12-21)
+
+Review (2026-12-21), N-D3: `docs/UI.md`, `docs/DEPENDENCIES.md`,
+`docs/BENCHMARK.md` and `docs/CFREDS.md` carried internal IDs while
+`no_internal_codes.rs` checked only some user documents. Those four were
+reworded and added to the checked list; the documents written for developers
+(CONTRIBUTING, ARCHITECTURE, PERFORMANCE, VALIDATION, BENCHMARK_PROTOCOL,
+STYLE and the three records) are a second list, and a test fails on any
+Markdown document in neither.
+
+## D-575. The ignored tests run nightly (2026-12-21)
+
+Review (2026-12-21), N-D6: no workflow ran `cargo test -- --ignored`, so the
+mkntfs- and exFAT-dependent tests never ran. `ignored-tests.yml` runs them
+daily and on demand with `LAZARE_REQUIRE_MKNTFS=1`, `exfatprogs` and an exFAT
+fixture directory, then checks the fixtures with `fsck.exfat -n`. It is not a
+pull-request check because the tests take long.
+
+## D-576. Test fixtures and assertions say what they test (2026-12-21)
+
+Review (2026-12-21), N-D7, N-D8, N-D10, N-D11: the ambiguous PNG CRC test did
+not assert `Suspect`; a comment counted five mkntfs tests (there are seven);
+`png_with_cluster_split` accepted a cluster too small for its chunks; one
+schema-1 test checked one dropped counter of four. The test asserts the
+validity, the comment says seven, the fixture refuses a cluster below 65
+bytes, and the schema-1 test checks all four counters. Two new tests pin the
+schema's description of what schema 1 drops (the D-301 regression) and the
+`internal_error.type` enum against the file types.
+
+## D-577. Regressions for the untested fixes of 2026-12-20 (2026-12-21)
+
+Review (2026-12-21), R8: D-281, D-282, D-284, D-286, D-300, D-301 and D-305
+had no test. D-284 is tested on the synthetic NTFS image (an extent that
+starts at VCN 1 is not recovered; checked to fail with the check removed);
+D-300 in `test_tooling.py` (missing perf binary or thresholds exit 2, missing
+MSRV toolchain exits 1, `fetch_cfreds.sh` stops without a SHA-1 tool);
+D-301 by D-576; D-305 already by `d239_one_zeroed_checksum_among_stored_ones_is_refused`.
+D-281 (ZIP entries shared, not copied) and D-286 ($LogFile operations grouped
+by record) change cost, not results, and a timing test would be flaky; D-282
+needs an allocation failure that a test cannot force. Those three are
+accepted risks.

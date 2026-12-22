@@ -167,9 +167,103 @@ fn report_schema_one_has_the_v01_shape() {
             "width",
         ]
     );
+    // D-576: the schema-2 counters that are written for this scan must be
+    // gone (`trimmed_tail` was checked here, a key that no longer exists).
     let stats = report["stats"].as_object().unwrap();
-    assert!(!stats.contains_key("too_large_truncated"));
-    assert!(!stats.contains_key("trimmed_tail"));
+    for key in SCHEMA2_STATS {
+        assert!(!stats.contains_key(*key), "schema 1 kept stats.{key}");
+    }
+}
+
+/// The stats counters schema 1 drops (`strip_v2_fields` in `src/report.rs`).
+const SCHEMA2_STATS: &[&str] = &[
+    "internal_errors",
+    "skipped_verified_only",
+    "too_large_truncated",
+    "cleanup_failed",
+];
+
+/// Top-level keys of the JSON report written for `args`, and its stats keys.
+fn report_keys(dir: &Path, name: &str, args: &[&str]) -> (Vec<String>, Vec<String>) {
+    let image = image_file(dir);
+    let report_path = dir.join(format!("{name}.json"));
+    let out_dir = dir.join(name);
+    let mut argv = vec![
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--quiet",
+        "--min-size",
+        "1",
+        "--json-report",
+        report_path.to_str().unwrap(),
+    ];
+    argv.extend_from_slice(args);
+    let out = run(&argv);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        let mut k: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    (keys(&report), keys(&report["stats"]))
+}
+
+/// D-576 (the D-301 count): the schema's description of schema 1 names every
+/// top-level key that schema 1 drops and the right number of stats counters.
+#[test]
+fn d576_schema_description_matches_what_schema_one_drops() {
+    let schema: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/report.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let description = schema["description"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (v2_keys, v2_stats) = report_keys(dir.path(), "v2", &[]);
+    let (v1_keys, v1_stats) = report_keys(dir.path(), "v1", &["--report-schema", "1"]);
+    for key in v2_keys.iter().filter(|k| !v1_keys.contains(k)) {
+        assert!(
+            description.contains(key.as_str()),
+            "the schema description does not say that schema 1 drops {key}"
+        );
+    }
+    // Every dropped counter the scan wrote is one of the listed ones, and the
+    // description counts the listed ones (`cleanup_failed` is written only
+    // when nonzero, so it is not in this report).
+    for key in v2_stats.iter().filter(|k| !v1_stats.contains(k)) {
+        assert!(
+            SCHEMA2_STATS.contains(&key.as_str()),
+            "schema 1 drops stats.{key}, which SCHEMA2_STATS does not list"
+        );
+    }
+    let words = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven",
+    ];
+    let count = format!("{} newer stats counters", words[SCHEMA2_STATS.len()]);
+    assert!(
+        description.contains(&count),
+        "the schema description must say `{count}`"
+    );
+}
+
+/// D-576: a contained panic reports the candidate's file type, so the schema
+/// allows the same types for `internal_errors[].type` as for `files[].type`.
+#[test]
+fn d576_internal_error_types_match_file_types() {
+    let schema: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/report.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let file_types = &schema["$defs"]["file"]["properties"]["type"]["enum"];
+    let error_types = &schema["$defs"]["internal_error"]["properties"]["type"]["enum"];
+    assert!(file_types.is_array());
+    assert_eq!(error_types, file_types);
 }
 
 /// D-168: an image with no filesystem at all is scanned whole, as asked; the
@@ -955,6 +1049,59 @@ fn d293_report_named_as_the_next_segment_is_refused() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stderr(&out).contains("segment"), "{}", stderr(&out));
     assert!(!report.exists());
+}
+
+/// D-527: `image`'s image, map and log and `info`'s log are held to the same
+/// rule: none may become the next segment of the source set.
+#[test]
+fn d527_image_and_info_outputs_named_as_the_next_segment_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = mixed_raw_image();
+    let half = image.len() / 2;
+    fs::write(dir.path().join("t.001"), &image[..half]).unwrap();
+    fs::write(dir.path().join("t.002"), &image[half..]).unwrap();
+    let first = dir.path().join("t.001");
+    let next = dir.path().join("t.003");
+    let elsewhere = dir.path().join("copy.raw");
+    for args in [
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "-o",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "-o",
+            elsewhere.to_str().unwrap(),
+            "--map",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            first.to_str().unwrap(),
+            "--hash-only",
+            "--log-file",
+            next.to_str().unwrap(),
+        ],
+        vec![
+            "info",
+            first.to_str().unwrap(),
+            "--log-file",
+            next.to_str().unwrap(),
+        ],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("segment"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(!next.exists(), "{args:?}");
+        assert!(!elsewhere.exists(), "{args:?}");
+    }
 }
 
 /// D-296: two report paths that differ only by `..` through a directory that

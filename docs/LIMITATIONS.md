@@ -25,18 +25,32 @@ behind it where one exists.
   can only be carved. A deletion made with `debugfs` keeps the map and is
   read from the inode table. Through a backup superblock, a group whose only
   descriptor is the stale backup and says the group was never used counts as
-  in use. The readers were checked against volumes made by `mke2fs` 1.47 and
+  in use. A bigalloc volume whose primary superblock is lost is not read
+  through a backup, since only the group sizes of volumes without clusters
+  are looked for. A journal whose replay stops early (a deadline, the
+  transaction limit or the read budget) is reported as only partly replayed,
+  and block copies whose tag checksum fails are left out. The readers were
+  checked against volumes made by `mke2fs` 1.47 and
   written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
 - **XFS.** The log is never replayed: a volume that was not cleanly unmounted
   is read as last written to disk, with a warning, so recent allocations and
-  deletions may be missing. A realtime device is not read, and an allocation
+  deletions may be missing. The log's head is found as the kernel finds it,
+  but the checksums of its newest records are not checked, so a last write
+  torn by a crash reads as not cleanly unmounted. A volume with the metadata
+  directory tree or a zoned realtime device is not read as XFS (raw carving
+  still covers it). A realtime device is not read, and on a volume with a
+  realtime section files recovered from freed inodes are marked unsupported,
+  since their maps may name realtime blocks. An allocation
   group whose header or free-space tree fails its checks is left out of the
   free map (its space is not scanned and the report says so). The kernel
   clears a freed inode's size, so a file recovered by `--recover metadata`
   is rounded up to whole blocks until a validator finds its end. Names come
   from directory blocks; a freed name in a directory small enough to live
   inside its inode is not kept, and neither is a name in a directory that
-  has since been reused. A file whose block map tree was overwritten comes
+  has since been reused. A removed entry that kept only the low 32 bits of
+  its inode number gives no name when two recovered files share them, and
+  on a volume whose inode numbers need more than 32 bits a name matched that
+  way carries a note. A file whose block map tree was overwritten comes
   back only as far as its map survives. The readers were checked against
   volumes made by `mkfs.xfs` 6.6 (V4 and V5) and written by the Linux 6.18
   kernel, with `xfs_db freesp` as the free-space oracle.
@@ -48,7 +62,9 @@ behind it where one exists.
   ESX/COWD and compressed streamOptimized VMDK are refused with an error. There
   is no decryption, and no claim is made that every encrypted variant is
   detected before parsing. The dynamic VHD reader ignores the per-sector
-  presence bitmap unless `--vhd-sector-bitmap honour` is given.
+  presence bitmap unless `--vhd-sector-bitmap honour` is given. A VMDK
+  descriptor may list at most 4096 extents (8 TiB of the 2 GiB extents of a
+  split image) and be at most 1 MiB long; a larger one is refused.
 - **Container fixtures.** The E01 reader was checked against `ewfacquire`
   output (one segment and a seven-segment set); both read back with the same
   SHA-256 as the source. The VHD and VMDK readers were verified with generated
@@ -67,8 +83,10 @@ behind it where one exists.
   `--checkpoint-every` bytes, 1 GiB by default, at least every two minutes,
   and at a stop). The default check compares 16 samples of the copied part
   with the source; a change elsewhere in a source that also kept its size and
-  modification time is only found with `--resume-check full`. A device has no
-  modification time, so only the samples guard it. The case fields of an E01
+  modification time is only found with `--resume-check full`. On Unix each
+  source file must also still be the same file (device and inode), so a copy
+  put in its place is refused even with the same size and time. A device has
+  no modification time, so only the samples and its identity guard it. The case fields of an E01
   cannot be changed on a resume. Stdin cannot be resumed.
 - **E01 checksums.** A segment either stores every section checksum or none;
   one that mixes stored and empty checksums is refused.

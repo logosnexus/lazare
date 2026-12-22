@@ -10,6 +10,7 @@
 use super::btree::{Shape, Walk, MAX_LEVELS};
 use super::superblock::{Superblock, INCOMPAT_NREXT64};
 use super::{be16, be32, be64, crc_ok, Volume};
+use std::collections::BTreeMap;
 
 pub const FORMAT_LOCAL: u8 = 1;
 pub const FORMAT_EXTENTS: u8 = 2;
@@ -145,6 +146,8 @@ pub struct FileMap {
     pub incomplete: bool,
     /// The map came from a block-map tree.
     pub btree: bool,
+    /// Tree blocks read to find and build the map (D-480).
+    pub blocks_read: u64,
 }
 
 impl FileMap {
@@ -215,6 +218,7 @@ fn walk_tree(
             break;
         }
     }
+    map.blocks_read = walk.blocks_read as u64;
     map
 }
 
@@ -281,19 +285,33 @@ fn freed_extents(sb: &Superblock, literal: &[u8], cap: usize) -> FileMap {
 /// The block-map tree root a freed inode left in its literal area. Its fork
 /// size was cleared with the rest, so each possible size is tried and kept
 /// only when every child pointer leads to a valid block-map block of this
-/// inode one level down.
-fn freed_tree(volume: &Volume<'_, '_>, inode: &Inode, cap: usize) -> Option<FileMap> {
+/// inode one level down. The sizes place the pointers at overlapping
+/// offsets, so each pointer is read once whatever the number of sizes that
+/// name it (D-480); `probes` counts the blocks read.
+fn freed_tree(
+    volume: &Volume<'_, '_>,
+    inode: &Inode,
+    cap: usize,
+    probes: &mut u64,
+) -> Option<FileMap> {
     let literal = &inode.literal;
     let largest = literal.len().saturating_sub(4) / RECORD;
     let records = usize::from(be16(literal, 2));
+    let mut checked: BTreeMap<u64, bool> = BTreeMap::new();
     for max in records.max(1)..=largest {
+        if volume.ctx.reads.stop.reached() {
+            return None;
+        }
         let (level, ptrs) = tree_root(literal, max)?;
         let walk = Walk::new(volume, bmbt_shape(inode.number), 0);
         let all_valid = ptrs.iter().all(|&ptr| {
-            volume.sb.fsb_byte(ptr).is_some_and(|rel| {
-                volume
-                    .read_block_at(rel)
-                    .is_ok_and(|bytes| walk.check(&bytes, rel, level - 1).is_ok())
+            *checked.entry(ptr).or_insert_with(|| {
+                volume.sb.fsb_byte(ptr).is_some_and(|rel| {
+                    *probes += 1;
+                    volume
+                        .read_block_at(rel)
+                        .is_ok_and(|bytes| walk.check(&bytes, rel, level - 1).is_ok())
+                })
             })
         });
         if all_valid {
@@ -303,13 +321,14 @@ fn freed_tree(volume: &Volume<'_, '_>, inode: &Inode, cap: usize) -> Option<File
     None
 }
 
-/// The map a freed inode left behind, if any.
-pub fn freed_map(volume: &Volume<'_, '_>, inode: &Inode, cap: usize) -> Option<FileMap> {
-    if let Some(map) = freed_tree(volume, inode, cap) {
-        return (!map.mappings.is_empty()).then_some(map);
-    }
-    let map = freed_extents(&volume.sb, &inode.literal, cap);
-    (!map.mappings.is_empty()).then_some(map)
+/// The map a freed inode left behind: empty when it kept none, with the
+/// blocks read to find out.
+pub fn freed_map(volume: &Volume<'_, '_>, inode: &Inode, cap: usize) -> FileMap {
+    let mut probes = 0;
+    let mut map = freed_tree(volume, inode, cap, &mut probes)
+        .unwrap_or_else(|| freed_extents(&volume.sb, &inode.literal, cap));
+    map.blocks_read = map.blocks_read.saturating_add(probes);
+    map
 }
 
 #[cfg(test)]

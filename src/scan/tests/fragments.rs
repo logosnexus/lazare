@@ -110,7 +110,7 @@ fn d143_gap_flags_are_charged_before_allocation() {
     // (D-144): the window is held by the guard and not cached.
     let budget = MemoryBudget::new(gap_flag_bytes(17) + 8);
     let mut cache = GapFlagCache::default();
-    let (flags, permit) = cache.fetch(&source, &budget, &stop, &request);
+    let (flags, permit) = cache.fetch(&source, &budget, &stop, &request).unwrap();
     assert_eq!(flags.start, 8 * CLUSTER);
     assert_eq!(flags.filler.len(), 17);
     assert!(flags.bytes() <= gap_flag_bytes(17));
@@ -127,7 +127,7 @@ fn d143_gap_flags_are_charged_before_allocation() {
 
     // No room even for the window: empty flags, nothing charged.
     let tiny = MemoryBudget::new(8);
-    let (flags, permit) = cache.fetch(&source, &tiny, &stop, &request);
+    let (flags, permit) = cache.fetch(&source, &tiny, &stop, &request).unwrap();
     assert!(flags.filler.is_empty() && permit.is_none());
     assert_eq!(*tiny.used.lock().unwrap(), 0);
 
@@ -136,9 +136,9 @@ fn d143_gap_flags_are_charged_before_allocation() {
         key: (0, CLUSTER, 64 * CLUSTER),
         ..request
     };
-    let (first, permit) = cache.fetch(&source, &budget, &stop, &small);
+    let (first, permit) = cache.fetch(&source, &budget, &stop, &small).unwrap();
     assert!(permit.is_none());
-    let (second, _) = cache.fetch(&source, &budget, &stop, &small);
+    let (second, _) = cache.fetch(&source, &budget, &stop, &small).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(cache.bytes, first.bytes());
     assert_eq!(*budget.used.lock().unwrap(), cache.bytes);
@@ -171,7 +171,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     let budget = MemoryBudget::new(64 * 1024);
     let mut cache = GapFlagCache::default();
 
-    let (first, permit) = cache.fetch(&source, &budget, &stop, &request(18 * CLUSTER));
+    let (first, permit) = cache
+        .fetch(&source, &budget, &stop, &request(18 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none(), "the window is cached, not guarded");
     assert_eq!(first.start, 16 * CLUSTER, "aligned to the block");
     assert_eq!(first.filler.len(), 32, "two blocks cover head + span");
@@ -180,7 +182,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     assert!(reads > 0);
 
     // Another head in the same block: no new reads, same flags.
-    let (second, permit) = cache.fetch(&source, &budget, &stop, &request(31 * CLUSTER));
+    let (second, permit) = cache
+        .fetch(&source, &budget, &stop, &request(31 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none());
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(source.reads.load(Ordering::SeqCst), reads);
@@ -188,7 +192,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     // Heads in later blocks add windows up to the bound; the oldest is
     // evicted and its bytes released.
     for block in 2..2 + GAP_FLAG_WINDOWS as u64 {
-        let _ = cache.fetch(&source, &budget, &stop, &request(block * 16 * CLUSTER));
+        let _ = cache
+            .fetch(&source, &budget, &stop, &request(block * 16 * CLUSTER))
+            .unwrap();
     }
     assert_eq!(cache.windows.len(), GAP_FLAG_WINDOWS);
     assert!(cache
@@ -201,8 +207,10 @@ fn d144_nearby_heads_share_a_cached_window() {
     // A tighter budget evicts the cached windows before giving up on one.
     let tight = MemoryBudget::new(gap_flag_bytes(32));
     let mut cache = GapFlagCache::default();
-    let _ = cache.fetch(&source, &tight, &stop, &request(0));
-    let (flags, permit) = cache.fetch(&source, &tight, &stop, &request(64 * CLUSTER));
+    let _ = cache.fetch(&source, &tight, &stop, &request(0)).unwrap();
+    let (flags, permit) = cache
+        .fetch(&source, &tight, &stop, &request(64 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none());
     assert_eq!(flags.start, 64 * CLUSTER);
     assert_eq!(cache.windows.len(), 1);
@@ -245,6 +253,7 @@ struct CountingSource {
     data: Vec<u8>,
     max_read_end: AtomicU64,
     reads: AtomicU64,
+    bytes: AtomicU64,
 }
 
 impl CountingSource {
@@ -253,6 +262,7 @@ impl CountingSource {
             data,
             max_read_end: AtomicU64::new(0),
             reads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
         }
     }
 }
@@ -269,6 +279,7 @@ impl ImageSource for CountingSource {
             .min(self.data.len());
         let take = buf.len().min(self.data.len() - start);
         buf[..take].copy_from_slice(&self.data[start..start + take]);
+        self.bytes.fetch_add(take as u64, Ordering::SeqCst);
         let end = (start + take) as u64;
         self.max_read_end.fetch_max(end, Ordering::SeqCst);
         Ok(take)
@@ -330,4 +341,154 @@ fn d291_footer_scan_uses_the_windows_and_finds_straddling_markers() {
         merge_windows(vec![(10, 20), (0, 5), (15, 30), (40, 40), (30, 35)]),
         vec![(0, 5), (10, 35)]
     );
+}
+
+/// D-503 (review F1): a head that outgrows the first 64 KiB buffer keeps
+/// the bytes it has read and reads only the new tail. Before, every growth
+/// step read the head again from its start.
+#[test]
+fn d503_growing_a_head_reads_only_the_new_tail() {
+    let photo = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/d155_photo.png"),
+    )
+    .unwrap();
+    // A 50 KB text chunk after IHDR takes the PNG past 64 KiB.
+    let text = [b"Comment\0".as_slice(), &vec![b'x'; 50_000]].concat();
+    let mut chunk = (text.len() as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(&text);
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(b"tEXt");
+    crc.update(&text);
+    chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+    let mut data = photo[..33].to_vec();
+    data.extend_from_slice(&chunk);
+    data.extend_from_slice(&photo[33..]);
+    assert!(data.len() > 64 * 1024 && data.len() < 128 * 1024);
+    data.resize(1024 * 1024, 0);
+    let source = CountingSource::new(data);
+    let cand = Candidate {
+        offset: 0,
+        extent_end: 1024 * 1024,
+        extent_id: 0,
+        kind: FileType::Png,
+    };
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let probe = deep_validate_head(
+        &source,
+        &cand,
+        &ScanOptions::default(),
+        &budget,
+        &Stop::new(Instant::now(), Duration::ZERO, None),
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(probe.deep_valid, "{probe:?}");
+    assert_eq!(source.bytes.load(Ordering::SeqCst), 128 * 1024);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-505 (review N-S2): the PNG chunk-CRC probes of the head pass read
+/// nothing for a candidate the pass would not visit (off a cluster
+/// boundary), stop at the fragment deadline and stop once
+/// `--max-frag-candidates` heads are found.
+#[test]
+fn d505_png_crc_probes_are_bounded() {
+    const CLUSTER: u64 = 4096;
+    let photo = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/d155_photo.png"),
+    )
+    .unwrap();
+    // Three PNGs cut short inside a chunk, one per 64 KiB.
+    let len = 4 * 64 * 1024u64;
+    let mut data = vec![0u8; len as usize];
+    for at in [0usize, 64 * 1024, 128 * 1024] {
+        data[at..at + 8192].copy_from_slice(&photo[..8192]);
+    }
+    let fs = FsInfo {
+        kind: crate::fs::FsKind::Fat32,
+        offset: 0,
+        length: len,
+        bytes_per_sector: 512,
+        sectors_per_cluster: 8,
+        cluster_size: CLUSTER,
+        data_start: 0,
+        total_clusters: len / CLUSTER,
+        free_clusters: len / CLUSTER,
+        free_extents: vec![Extent { offset: 0, len }],
+        partition_index: None,
+        partition_type: None,
+        label: None,
+        details: std::collections::BTreeMap::new(),
+        fat_cache: None,
+        boot_at: None,
+    };
+    let candidate = |offset: u64| Candidate {
+        offset,
+        extent_end: len,
+        extent_id: 0,
+        kind: FileType::Png,
+    };
+    let candidates = [candidate(0), candidate(64 * 1024), candidate(128 * 1024)];
+    let opts = ScanOptions {
+        fragment_recovery: true,
+        validate: crate::signatures::ValidationMode::Decode,
+        ..ScanOptions::default()
+    };
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let later = Instant::now() + Duration::from_secs(60);
+    let probe = |source: &CountingSource, cands: &[Candidate], opts: &ScanOptions, deadline| {
+        png_crc_join_heads(
+            source,
+            (cands, std::slice::from_ref(&fs)),
+            (opts, &stop, deadline),
+            &budget,
+            &mut Vec::new(),
+        )
+    };
+
+    let source = CountingSource::new(data.clone());
+    assert_eq!(probe(&source, &candidates, &opts, later).len(), 3);
+
+    // Off a cluster boundary: never visited by the head pass, never read.
+    let source = CountingSource::new(data.clone());
+    assert!(probe(&source, &[candidate(100)], &opts, later).is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+
+    // The fragment deadline has passed: nothing is read.
+    let source = CountingSource::new(data.clone());
+    assert!(probe(&source, &candidates, &opts, Instant::now()).is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+
+    // One head allowed: the probing ends after the first.
+    let one = ScanOptions {
+        max_frag_candidates: 1,
+        ..opts
+    };
+    let source = CountingSource::new(data);
+    assert_eq!(probe(&source, &candidates, &one, later).len(), 1);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-507 (review R4): gap flags whose charge was granted but which the
+/// allocator still refuses end the scan as an allocation failure, as a
+/// fragment head does, instead of a silent miss.
+#[test]
+fn d507_refused_gap_flags_are_a_fatal_allocation_failure() {
+    let source = CountingSource::new(vec![0u8; 4096]);
+    let error = gap_cluster_flags(
+        &source,
+        0,
+        4096,
+        u64::MAX >> 2,
+        &Stop::new(Instant::now(), Duration::ZERO, None),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .err()
+    .expect("the allocator cannot hold 2^62 flags");
+    assert!(crate::scan::budget::is_fatal(&error), "{error:#}");
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
 }

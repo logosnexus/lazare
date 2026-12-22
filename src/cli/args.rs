@@ -32,8 +32,7 @@ use crate::fs::{HistorySources, PartitionSel};
 use crate::io::{InputFormat, OnReadError, VhdSectorBitmap, DEFAULT_MAX_CONTAINER_SECTIONS};
 use crate::scan::{
     self, AlignMode, ScanMode, SyncMode, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_FRAG_CANDIDATES,
-    DEFAULT_MAX_GAP_CLUSTERS, DEFAULT_MAX_REGIONS, DEFAULT_MAX_WORK_PER_CANDIDATE,
-    MAX_FRAGMENTS_LIMIT, SCHEMA_VERSION,
+    DEFAULT_MAX_GAP_CLUSTERS, DEFAULT_MAX_REGIONS, MAX_FRAGMENTS_LIMIT, SCHEMA_VERSION,
 };
 use crate::signatures::{FileType, PdfEofMode, ValidationMode, DEFAULT_MAX_VALIDATOR_MEMORY};
 use crate::ui;
@@ -641,9 +640,9 @@ pub(super) struct ScanArgs {
     /// Most header candidates evaluated
     #[arg(help_heading = "Limits", display_order = 830, long, value_name = "N", value_parser = clap::value_parser!(u64), default_value_t = scan::DEFAULT_MAX_CANDIDATES)]
     pub(super) max_candidates: u64,
-    /// Bytes analysed and validated for one candidate (0 = unlimited)
-    #[arg(help_heading = "Limits", display_order = 840, long, value_name = "SIZE", value_parser = parse_size, default_value_t = DEFAULT_MAX_WORK_PER_CANDIDATE)]
-    pub(super) max_work_per_candidate: u64,
+    /// Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB)
+    #[arg(help_heading = "Limits", display_order = 840, long, value_name = "SIZE", value_parser = parse_size)]
+    pub(super) max_work_per_candidate: Option<u64>,
     /// Working memory of one decode validator
     #[arg(help_heading = "Limits", display_order = 850, long, value_name = "SIZE", value_parser = parse_size, default_value_t = DEFAULT_MAX_VALIDATOR_MEMORY)]
     pub(super) max_validator_memory: u64,

@@ -102,6 +102,64 @@ pub fn parent_or_dot(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// D-525: open an input file for reading only when it is a regular file.
+///
+/// A FIFO named as an input would block the open (and the run) forever and a
+/// device would stream without end, so the file is opened without blocking
+/// and checked through the opened handle. With `follow_link` false the last
+/// component must not be a symbolic link either (on Unix the open itself
+/// refuses it, so a link swapped in after a check is never followed).
+pub fn open_regular_file(path: &Path, follow_link: bool) -> io::Result<File> {
+    let file = open_for_check(path, follow_link)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn open_for_check(path: &Path, follow_link: bool) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if !follow_link {
+        flags |= OFlags::NOFOLLOW;
+    }
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(rustix::io::Errno::LOOP) if !follow_link => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a symbolic link, which is not followed",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_for_check(path: &Path, follow_link: bool) -> io::Result<File> {
+    let meta = if follow_link {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a symbolic link, which is not followed",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
 fn open_create_new(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

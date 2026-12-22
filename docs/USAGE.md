@@ -314,7 +314,7 @@ a partial report, emits a coded warning and exits 3.
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
 | `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
-| `--max-work-per-candidate` | 256 MiB | Analyzer and validator bytes for one candidate. |
+| `--max-work-per-candidate` | 8 × `--max-size` (512 MiB), at least 256 MiB | Analyzer and validator bytes for one candidate; the default grows with `--max-size`, so a valid file the size limit allows is not refused for work. |
 | `--max-validator-memory` | 256 MiB | Working memory of one decode validator. |
 | `--max-container-sections` | 1 048 576 | Sections in one container segment. |
 | `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. |
@@ -559,8 +559,12 @@ built-in table.
 compares with the `sha256` of each `files[]` entry of a JSON report as well
 (or instead, with `--no-manifest`); when both are read, a path listed in only
 one of them, or with two different digests, is `INCONSISTENT`. `--strict` also
-fails on any file in `DIR` that neither lists (the manifest and the report
-themselves excepted).
+fails on anything in `DIR` that neither lists (the manifest and the report
+themselves excepted): a file, and also a symbolic link, a special file or a
+directory too deep to search, each shown with a note saying what it is. A
+directory that cannot be listed is an `ERROR` line, and the other lines are
+still printed. A manifest written by `sha256sum` for a name with a backslash or
+a line break (a line that starts with `\`) is read as `sha256sum -c` reads it.
 
 ```bash
 lazare verify recovered
@@ -571,9 +575,9 @@ lazare verify recovered --json > verify.ndjson
 Problems are printed one per line (`FAILED`, `MISSING`, `INCONSISTENT`,
 `UNLISTED`, `ERROR`) and a summary line ends the output; `-v` lists the files
 that match too, and `--json` writes one JSON object per file and a summary
-object. A listed path must stay inside `DIR`: an absolute path, `..`, a
-backslash or a symbolic link anywhere on the way is an `ERROR` and is not
-opened. The exit code is 0 when every file matches, 5 when any line is not
+object. A listed path must stay inside `DIR`: an absolute path, `..` or a
+symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
+so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
 `OK`, and 1 when there is nothing to compare with or a list cannot be read.
 
 ## Shell completions and manual pages
@@ -670,7 +674,9 @@ auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
 never what is carved, the reports or the exit status. `lazare info` and
 `lazare image` take `-q`, `-v` and `--log-file` too. A log file is refused when
 it names the source, a file the run writes, or a path on the device being read
-(unless `--allow-same-device`). The banner is drawn with
+(unless `--allow-same-device`). A new log file is created readable by its
+owner only (mode 0600 on Unix); an existing one is appended to and keeps its
+mode; a symbolic link at the path is refused, not followed. The banner is drawn with
 block characters on terminals known to render them and as ASCII elsewhere.
 The full layout is in [Terminal output](UI.md).
 
@@ -756,11 +762,11 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--on-read-error <POLICY>` | `zero-fill` | What to do when a byte range cannot be read |
 | `--hash-image` | `off` | Hash the complete source image (streaming, can be slow) |
 | `--mode <SPACE>` | `auto` | Space to scan |
-| `--partition <WHICH>` | `all` |  |
+| `--partition <WHICH>` | `all` | Volumes to scan: all, largest or a 1-based partition number |
 | `--offset <SIZE>` | `off` | Scan one volume at this byte offset (suffix K/M/G allowed) |
 | `--no-fs` | `off` | Do not detect filesystems; scan the image as raw bytes |
 | `--no-gaps` | `off` | Do not scan gaps between volumes or partitions without a supported filesystem |
-| `--types <TYPES>` | `all` |  |
+| `--types <TYPES>` | `all` | File types to look for, comma-separated |
 | `--align <ALIGN>` | `none` | Where a header may start |
 | `--max-size <SIZE>` | `64M` | Bytes to inspect after a header before giving up |
 | `--pdf-eof <RULE>` | `smart` | Which %%EOF ends a PDF |
@@ -800,7 +806,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--time-budget <DURATION>` | `0` | Stop after this long and write a partial report (0 = no limit) |
 | `--max-memory <SIZE>` | `1G` | Memory the scan may hold: the image index and read buffers, volume maps and scan plan first, the rest for carve, join, reassembly and write buffers. Carved files are streamed, not held in RAM; decode checks are bounded by --max-validator-memory instead |
 | `--max-candidates <N>` | `1000000` | Most header candidates evaluated |
-| `--max-work-per-candidate <SIZE>` | `268435456` | Bytes analysed and validated for one candidate (0 = unlimited) |
+| `--max-work-per-candidate <SIZE>` | `off` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
 | `--max-validator-memory <SIZE>` | `268435456` | Working memory of one decode validator |
 | `--max-container-sections <N>` | `1048576` | Maximum sections in one container segment (0 = unlimited) |
 | `--threads <N>` | `0` | Worker threads (0 = one per CPU) |

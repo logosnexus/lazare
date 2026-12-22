@@ -35,8 +35,11 @@ const MAX_TABLE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const TABLE_CACHE_SLOTS: usize = 16;
 /// D-143 (LZ-02): largest embedded descriptor read from a sparse extent.
 /// `VMware` writes 20 sectors (10 KiB); a text file listing extents needs far
-/// less than 1 MiB. The separate-descriptor path reads at most 64 KiB.
+/// less than 1 MiB. D-534: a separate descriptor file is held to the same
+/// limit (4096 extent lines take about 300 KiB).
 const MAX_EMBEDDED_DESCRIPTOR: u64 = 1024 * 1024;
+/// D-534: the start of a file searched for the descriptor's marker.
+const DESCRIPTOR_PROBE: u64 = 64 * 1024;
 /// Resident bytes per grain-directory entry while opening: the raw table, the
 /// decoded `Vec<u32>` and the distinct-table set used to bound the cache.
 const GD_BYTES_PER_ENTRY: u64 = 24;
@@ -319,12 +322,30 @@ fn read_descriptor(path: &Path, limits: &ContainerLimits) -> Result<String> {
         });
     }
 
-    let prefix_len = file_len.min(64 * 1024) as usize;
+    let prefix_len = file_len.min(DESCRIPTOR_PROBE) as usize;
     let prefix = read_vec_at(&file, 0, prefix_len)?;
     if !prefix.windows(20).any(|w| w == b"# Extent description") {
         bail!("'{}' is not a VMDK descriptor", path.display());
     }
-    Ok(String::from_utf8_lossy(&prefix).into_owned())
+    if file_len <= DESCRIPTOR_PROBE {
+        return Ok(String::from_utf8_lossy(&prefix).into_owned());
+    }
+    // D-534 (N-I1): a descriptor is read whole or refused, never cut: a cut
+    // one would open as a shorter disk without its later extents.
+    if file_len > MAX_EMBEDDED_DESCRIPTOR {
+        bail!(
+            "the VMDK descriptor '{}' is {file_len} bytes; at most {MAX_EMBEDDED_DESCRIPTOR} \
+             bytes are read",
+            path.display()
+        );
+    }
+    limits.check_metadata(
+        "VMDK descriptor",
+        file_len.saturating_mul(2),
+        2 * MAX_EMBEDDED_DESCRIPTOR,
+    )?;
+    let whole = read_vec_at(&file, 0, usize::try_from(file_len)?)?;
+    Ok(String::from_utf8_lossy(&whole).into_owned())
 }
 
 fn parse_descriptor(text: &str) -> Result<Vec<ExtentLine>> {

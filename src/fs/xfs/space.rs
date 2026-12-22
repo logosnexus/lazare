@@ -20,13 +20,16 @@ pub struct FreeMap {
     pub runs: Vec<Run>,
     /// Groups whose map could not be read: their state is unknown.
     pub unreadable: BTreeSet<u64>,
+    /// First group of those past the end of the image or not reached before
+    /// a stop: it and every later group are unknown (D-481).
+    pub unread_from: Option<u64>,
 }
 
 impl FreeMap {
     /// `Some(true)` when block `agbno` of `ag` is free now, `None` when the
     /// group's map is unknown.
     pub fn is_free(&self, ag: u64, agbno: u64) -> Option<bool> {
-        if self.unreadable.contains(&ag) {
+        if self.unreadable.contains(&ag) || self.unread_from.is_some_and(|first| ag >= first) {
             return None;
         }
         let index = self
@@ -46,8 +49,9 @@ impl FreeMap {
 /// Counters for the report.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FreeStats {
-    pub free_blocks: u64,
     pub groups_unreadable: u64,
+    /// Groups that start past the end of the image (D-481).
+    pub groups_past_end: u64,
     pub free_count_mismatch: u64,
 }
 
@@ -193,10 +197,21 @@ fn group_runs(volume: &Volume<'_, '_>, ag: u64, stats: &mut FreeStats) -> Result
 pub fn free_space(volume: &Volume<'_, '_>) -> Result<(FreeMap, FreeStats)> {
     let mut stats = FreeStats::default();
     let mut map = FreeMap::default();
-    for ag in 0..volume.sb.ag_count {
-        if volume.ctx.reads.stop.reached() {
-            map.unreadable.extend(ag..volume.sb.ag_count);
-            stats.groups_unreadable += volume.sb.ag_count - ag;
+    let count = volume.sb.ag_count;
+    for ag in 0..count {
+        // Groups lie in order, so once one starts past the image every later
+        // one does too: they are counted once, not looked at one by one.
+        let past_end = volume
+            .sb
+            .ag_byte(ag, 0)
+            .is_none_or(|rel| rel >= volume.ctx.max_len);
+        if past_end || volume.ctx.reads.stop.reached() {
+            map.unread_from = Some(ag);
+            if past_end {
+                stats.groups_past_end += count - ag;
+            } else {
+                stats.groups_unreadable += count - ag;
+            }
             break;
         }
         match group_runs(volume, ag, &mut stats) {
@@ -208,7 +223,6 @@ pub fn free_space(volume: &Volume<'_, '_>) -> Result<(FreeMap, FreeStats)> {
                     );
                 }
                 for (start, len) in runs {
-                    stats.free_blocks += len;
                     map.runs.push((ag, start, len));
                 }
             }
@@ -222,8 +236,9 @@ pub fn free_space(volume: &Volume<'_, '_>) -> Result<(FreeMap, FreeStats)> {
 }
 
 /// The free runs as byte extents inside the image, joined across group
-/// boundaries.
-pub fn byte_extents(volume: &Volume<'_, '_>, map: &FreeMap) -> Result<Vec<Extent>> {
+/// boundaries, and the free blocks they hold: a block the image ends inside
+/// counts, one past its end does not (D-481).
+pub fn byte_extents(volume: &Volume<'_, '_>, map: &FreeMap) -> Result<(Vec<Extent>, u64)> {
     let sb = &volume.sb;
     let end = volume.ctx.offset.saturating_add(
         volume
@@ -232,6 +247,7 @@ pub fn byte_extents(volume: &Volume<'_, '_>, map: &FreeMap) -> Result<Vec<Extent
             .min(sb.blocks.saturating_mul(sb.block_size)),
     );
     let mut extents = Vec::new();
+    let mut blocks = 0u64;
     let mut pending: Option<Extent> = None;
     for &(ag, start, len) in &map.runs {
         let Some(rel) = sb.ag_byte(ag, start) else {
@@ -244,6 +260,7 @@ pub fn byte_extents(volume: &Volume<'_, '_>, map: &FreeMap) -> Result<Vec<Extent
         if stop <= offset {
             continue;
         }
+        blocks += (stop - offset).div_ceil(sb.block_size);
         match pending.as_mut() {
             Some(open) if open.end() == offset => open.len += stop - offset,
             _ => {
@@ -259,5 +276,5 @@ pub fn byte_extents(volume: &Volume<'_, '_>, map: &FreeMap) -> Result<Vec<Extent
     if let Some(done) = pending {
         push_free(&mut extents, done)?;
     }
-    Ok(extents)
+    Ok((extents, blocks))
 }

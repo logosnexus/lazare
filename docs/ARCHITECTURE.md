@@ -75,8 +75,9 @@ according to the degree of completeness of the evidence.
 2. **Reads are bounded by the extent.** A candidate never reads past the end of
    its containing extent — this is the basis for `unallocated` not touching
    allocated data.
-3. **No `unsafe`, no panic on image data.** (`crates/winio`, two Windows
-   device queries, is the one `unsafe` crate: D-136.) `src/fs/*` and
+3. **No `unsafe`, no panic on image data.** (`crates/winio`, three `unsafe`
+   blocks for Windows device and handle queries, is the one `unsafe` crate:
+   D-136.) `src/fs/*` and
    `src/signatures/*` deny `unwrap_used`/`expect_used`/`indexing_slicing`;
    corrupt data returns `Err` (caught and turned into a fallback/warning) or
    is discarded at the filtering step.

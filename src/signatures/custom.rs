@@ -232,6 +232,10 @@ pub fn print_custom(sigs: &CustomSignatures) {
             rule,
             crate::util::human_size(def.max_size)
         ));
+        // D-500: the description the file gives is shown under its row.
+        if let Some(description) = &def.description {
+            crate::ui::out_line(format_args!("{:<16} {description}", ""));
+        }
     }
     crate::ui::out_line(format_args!(
         "\nCustom carves are never `verified`: only the header and footer bytes are matched."
@@ -381,7 +385,14 @@ impl Ctx<'_> {
             ));
         }
         let header_offset = def.header_offset()?;
-        let max_size = def.max_size(header_offset + header.len() as u64)?;
+        // D-498: a definition that requires its footer must leave room for
+        // it after the header, or every one of its carves would be dropped.
+        let footer_room = if require_footer {
+            footer.as_ref().map_or(0, |footer| footer.len() as u64)
+        } else {
+            0
+        };
+        let max_size = def.max_size(header_offset + header.len() as u64, footer_room)?;
         Ok(CustomSignature {
             name,
             extension,
@@ -506,16 +517,23 @@ impl Def<'_> {
             })
     }
 
-    /// `max-size`, which must hold at least `smallest` bytes.
-    fn max_size(&self, smallest: u64) -> Result<u64, String> {
+    /// `max-size`, which must hold at least `smallest` bytes, plus
+    /// `footer` more when a required footer has to fit after the header.
+    fn max_size(&self, smallest: u64, footer: u64) -> Result<u64, String> {
         let (value, span) = self
             .field("max-size")
             .ok_or_else(|| self.error(self.table.span(), "`max-size` is required"))?;
         let max_size =
             size_of(value).map_err(|why| self.error(span.clone(), &format!("`max-size` {why}")))?;
-        if max_size < smallest || max_size > MAX_SIGNATURE_SIZE {
+        let smallest_with_footer = smallest.saturating_add(footer);
+        if max_size < smallest_with_footer || max_size > MAX_SIGNATURE_SIZE {
+            let what = if footer > 0 {
+                "header offset, header and the required footer"
+            } else {
+                "header offset plus header"
+            };
             let message = format!(
-                "`max-size` must be from {smallest} (header offset plus header) to \
+                "`max-size` must be from {smallest_with_footer} ({what}) to \
                  {MAX_SIGNATURE_SIZE} bytes"
             );
             return Err(self.error(span, &message));
@@ -577,15 +595,22 @@ fn check_description(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `41 43 ?? 01` or `4143??01`. `wildcards` allows `??`.
+/// Parse `41 43 ?? 01` or `4143??01`. `wildcards` allows `??`. D-498:
+/// whitespace separates groups of whole pairs, so `4 1` (a pair split by a
+/// space) is an error rather than the byte 0x41.
 fn parse_pattern(text: &str, wildcards: bool) -> Result<Vec<Option<u8>>, String> {
-    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if digits.is_empty() {
+    let groups: Vec<&[u8]> = text.split_ascii_whitespace().map(str::as_bytes).collect();
+    if groups.is_empty() {
         return Err("is empty".to_string());
     }
-    if !digits.len().is_multiple_of(2) {
-        return Err("must be pairs of hex digits (an odd number of digits was given)".to_string());
+    if let Some(group) = groups.iter().find(|g| !g.len().is_multiple_of(2)) {
+        return Err(format!(
+            "must be pairs of hex digits (`{}` has an odd number of digits; a space may not \
+             split a pair)",
+            String::from_utf8_lossy(group)
+        ));
     }
+    let digits: Vec<u8> = groups.concat();
     let mut out = Vec::with_capacity(digits.len() / 2);
     for [high, low] in digits.as_chunks::<2>().0 {
         if *high == b'?' && *low == b'?' {

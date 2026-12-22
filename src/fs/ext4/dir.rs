@@ -128,6 +128,23 @@ mod tests {
     }
 
     #[test]
+    fn d379_rec_len_0_and_0xffff_mean_the_whole_block_only_in_64k_blocks() {
+        // As e2fsprogs decodes it, whatever the host's page size: only a
+        // 65536-byte record cannot be written in 16 bits.
+        assert_eq!(rec_len(0xFFFF, 65_536), 65_536);
+        assert_eq!(rec_len(0, 65_536), 65_536);
+        assert_eq!(rec_len(12, 65_536), 12);
+        assert_eq!(rec_len(0, 4096), 0);
+        assert_eq!(rec_len(0xFFFF, 4096), 0xFFFF);
+        // One entry that covers the whole 64 KiB block, both spellings.
+        for raw in [0xFFFFu16, 0] {
+            let mut block = vec![0u8; 65_536];
+            put(&mut block, 0, 2, raw, b"keep.png");
+            assert_eq!(names(&block, true, 2048).unwrap().len(), 1, "{raw:#x}");
+        }
+    }
+
+    #[test]
     fn d379_a_block_that_is_not_a_directory_is_rejected() {
         let mut block = vec![0xAAu8; 1024];
         assert!(names(&block, true, 2048).is_none());

@@ -15,8 +15,24 @@ pub const MAX_FRAGMENTS_LIMIT: usize = 8;
 pub const DEFAULT_FRAG_TIME_LIMIT_MS: u64 = 5_000;
 /// Default hard limit on header candidates evaluated in one run.
 pub const DEFAULT_MAX_CANDIDATES: u64 = 1_000_000;
-/// Default work limit for one candidate (analyzer + validator bytes).
+/// Smallest default work limit for one candidate (analyzer + validator
+/// bytes); see [`default_max_work_per_candidate`].
 pub const DEFAULT_MAX_WORK_PER_CANDIDATE: u64 = 256 * 1024 * 1024;
+/// D-497: the default work limit is this many times `--max-size`. A valid
+/// PNG near the size limit costs about five times its size (two analysis
+/// passes, two deep-validation passes and the inflated pixel data), so a
+/// work limit below that refused files the size limit allows.
+pub const MAX_WORK_PER_MAX_SIZE: u64 = 8;
+
+/// D-497: the work limit one candidate gets when `--max-work-per-candidate`
+/// is not given: [`MAX_WORK_PER_MAX_SIZE`] times `max_size`, and never less
+/// than [`DEFAULT_MAX_WORK_PER_CANDIDATE`].
+#[must_use]
+pub fn default_max_work_per_candidate(max_size: u64) -> u64 {
+    max_size
+        .saturating_mul(MAX_WORK_PER_MAX_SIZE)
+        .max(DEFAULT_MAX_WORK_PER_CANDIDATE)
+}
 /// Default cap on bytes written by one scan.
 pub const DEFAULT_MAX_OUTPUT: u64 = 4 * 1024 * 1024 * 1024;
 /// Default overall scan wall-clock budget in seconds (0 = unlimited).
@@ -291,7 +307,7 @@ impl Default for ScanOptions {
             partition: "largest".to_string(),
             include_gaps: false,
             max_candidates: DEFAULT_MAX_CANDIDATES,
-            max_work_per_candidate: DEFAULT_MAX_WORK_PER_CANDIDATE,
+            max_work_per_candidate: default_max_work_per_candidate(64 * 1024 * 1024),
             max_output: DEFAULT_MAX_OUTPUT,
             time_budget: Duration::from_secs(DEFAULT_TIME_BUDGET_SECS),
             max_regions: DEFAULT_MAX_REGIONS,

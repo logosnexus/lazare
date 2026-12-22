@@ -8,7 +8,7 @@ use super::*;
 /// counted work item like a join attempt. The probe never changes the normal
 /// carve output; it only decides whether the contiguous bytes already decode.
 #[derive(Debug)]
-pub(super) struct HeadProbe {
+pub(in crate::scan) struct HeadProbe {
     pub(in crate::scan) deep_valid: bool,
     pub(in crate::scan) skipped_budget: Option<(u64, u64)>,
     pub(in crate::scan) work_limit: Option<WorkLimit>,
@@ -155,7 +155,65 @@ fn finish_head_validation(ctx: HeadValidationCtx<'_, '_>) -> Result<HeadProbe> {
     })
 }
 
-pub(super) fn deep_validate_head(
+/// How [`grow_head_buffer`] grew a fragment head buffer.
+enum Grown {
+    /// The bytes read so far are still at the front of the buffer.
+    Kept,
+    /// The buffer is new and has to be read again from the head.
+    Fresh,
+    Interrupted,
+    TooLarge,
+}
+
+/// D-503 (review F1): grow the head buffer to `next` bytes. When the pool
+/// has room for the old and the new buffer at once, the bytes already read
+/// are copied over and kept. Otherwise the old buffer is given back before
+/// the new one is waited for (H-53: no hold-and-wait) and the head is read
+/// again.
+fn grow_head_buffer<'b>(
+    budget: &'b MemoryBudget,
+    stop: &Stop,
+    (bytes, guard): (&mut Vec<u8>, &mut BudgetGuard<'b>),
+    next: u64,
+) -> Result<Grown> {
+    let next_len = usize::try_from(next).unwrap_or(usize::MAX);
+    if budget
+        .try_reserve(next, "growing a fragment head buffer")
+        .unwrap_or(false)
+    {
+        let new_guard = BudgetGuard::assume(budget, next);
+        let mut grown = Vec::new();
+        if grown.try_reserve_exact(next_len).is_err() {
+            return Err(AllocationFailed("cannot grow a fragment head buffer".into()).into());
+        }
+        grown.extend_from_slice(bytes);
+        grown.resize(next_len, 0u8);
+        // The old buffer goes first, then its charge.
+        *bytes = grown;
+        *guard = new_guard;
+        return Ok(Grown::Kept);
+    }
+    *bytes = Vec::new();
+    guard.release();
+    *guard = match BudgetGuard::reserve_interruptible(
+        budget,
+        next,
+        "growing a fragment head buffer",
+        stop,
+    ) {
+        Ok(guard) => guard,
+        Err(BudgetWaitError::Interrupted) => return Ok(Grown::Interrupted),
+        Err(BudgetWaitError::TooLarge(_)) => return Ok(Grown::TooLarge),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.try_reserve_exact(next_len).is_err() {
+        return Err(AllocationFailed("cannot grow a fragment head buffer".into()).into());
+    }
+    bytes.resize(next_len, 0u8);
+    Ok(Grown::Fresh)
+}
+
+pub(in crate::scan) fn deep_validate_head(
     source: &dyn ImageSource,
     cand: &Candidate,
     opts: &ScanOptions,
@@ -195,17 +253,23 @@ pub(super) fn deep_validate_head(
         return Err(AllocationFailed("cannot allocate a fragment head buffer".into()).into());
     }
     bytes.resize(len, 0u8);
+    // D-503 (review F1): the bytes read so far. A growth step that keeps them
+    // reads only the new tail, so a head costs its own length in reads and
+    // work instead of about twice that.
+    let mut read_from = 0u64;
 
     loop {
         if stop.check() {
             return Ok(head_probe_miss());
         }
-        let Some(dst) = bytes.get_mut(..buf_len as usize) else {
+        let Some(dst) = bytes.get_mut(read_from as usize..buf_len as usize) else {
             return Ok(head_probe_miss());
         };
-        read_exact_at(source, dst, cand.offset)
-            .with_context(|| format!("cannot read the fragment head at {}", cand.offset))?;
-        let read_len = buf_len;
+        let at = cand.offset.saturating_add(read_from);
+        read_exact_at(source, dst, at)
+            .with_context(|| format!("cannot read the fragment head at {at}"))?;
+        let read_len = buf_len - read_from;
+        read_from = buf_len;
         if !work.add(read_len) {
             return Ok(head_probe_work_limit(
                 cand,
@@ -244,29 +308,14 @@ pub(super) fn deep_validate_head(
                 if next > budget.limit() {
                     return Ok(head_probe_skipped_budget(cand.offset, next));
                 }
-                drop(bytes);
-                guard.release();
-                guard = match BudgetGuard::reserve_interruptible(
-                    budget,
-                    next,
-                    "growing a fragment head buffer",
-                    stop,
-                ) {
-                    Ok(guard) => guard,
-                    Err(BudgetWaitError::Interrupted) => return Ok(head_probe_miss()),
-                    Err(BudgetWaitError::TooLarge(_)) => {
+                match grow_head_buffer(budget, stop, (&mut bytes, &mut guard), next)? {
+                    Grown::Kept => {}
+                    Grown::Fresh => read_from = 0,
+                    Grown::Interrupted => return Ok(head_probe_miss()),
+                    Grown::TooLarge => {
                         return Ok(head_probe_skipped_budget(cand.offset, next));
                     }
-                    Err(error) => return Err(error.into()),
-                };
-                bytes = Vec::new();
-                let next_len = usize::try_from(next).unwrap_or(usize::MAX);
-                if bytes.try_reserve_exact(next_len).is_err() {
-                    return Err(
-                        AllocationFailed("cannot grow a fragment head buffer".into()).into(),
-                    );
                 }
-                bytes.resize(next_len, 0u8);
                 buf_len = next;
             }
             Need::Analyzed(analysis) => {

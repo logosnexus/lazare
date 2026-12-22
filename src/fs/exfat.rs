@@ -430,6 +430,17 @@ fn read_bitmap(
         bail!("exFAT: allocation bitmap is not readable");
     }
     bytes.truncate(want);
+    // D-492: the bitmap's own first cluster and the root directory's are in
+    // use on every exFAT volume; a map that marks them free (a zeroed or
+    // foreign area) would make the whole heap look free.
+    for (what, cluster) in [
+        ("its own first cluster", root.bitmap_first),
+        ("the root directory cluster", geom.root_cluster),
+    ] {
+        if bitmap_used(&bytes, cluster) != Some(true) {
+            bail!("exFAT: allocation bitmap cannot be trusted: {what} {cluster} is marked free");
+        }
+    }
     Ok(bytes)
 }
 
@@ -698,7 +709,8 @@ impl Walker<'_, '_> {
         let entries = bytes.len() / ENTRY_LEN;
         let mut index = 0usize;
         while index < entries {
-            if self.out.len() >= self.limits.max_entries {
+            // D-496: a large directory polls the pass's deadline per entry.
+            if self.out.len() >= self.limits.max_entries || self.ctx.reads.stop.reached() {
                 break;
             }
             let kind = bytes.get(index * ENTRY_LEN).copied().unwrap_or(TYPE_END);

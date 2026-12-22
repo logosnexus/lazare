@@ -385,19 +385,18 @@ fn follow_head(
     }
     // The walk reads whole entries and pages of the file, so the file's own
     // buffer is held from here; it is the one the assembled bytes use.
-    const WHAT: &str = "allocating an index-guided reassembly buffer";
-    // D-340: the wait for the buffer ends at Ctrl-C or --time-budget.
-    let _guard = match BudgetGuard::reserve_interruptible(ctx.budget, len, WHAT, ctx.stop) {
-        Ok(guard) => guard,
-        Err(BudgetWaitError::Interrupted) => {
-            tally.miss("stopped");
-            return Ok(None);
-        }
-        Err(_) => {
-            tally.miss("over --max-memory");
-            return Ok(None);
-        }
-    };
+    // D-506 (review N-S1): the stage is serial and the window is still held,
+    // so a buffer that does not fit beside it now never will. Waiting for it
+    // (as before) could block until Ctrl-C; the head is a miss instead.
+    if !ctx
+        .budget
+        .try_reserve(len, "allocating an index-guided reassembly buffer")
+        .unwrap_or(false)
+    {
+        tally.miss("over --max-memory");
+        return Ok(None);
+    }
+    let _guard = BudgetGuard::assume(ctx.budget, len);
     let placed = match plan.walk(&state.space, first.offset, deadline) {
         Ok(placed) => placed,
         Err(miss) => {

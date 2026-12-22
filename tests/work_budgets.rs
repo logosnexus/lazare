@@ -227,3 +227,71 @@ fn completed_scan_keeps_full_coverage() {
     assert!(!report.nondeterministic_stop);
     assert_eq!(report.bytes_scanned, image.len() as u64);
 }
+
+/// A valid RGB PNG of `width` x `height` whose rows are pseudo-random bytes
+/// stored without compression, so the file is as large as its pixels.
+fn incompressible_png(width: u32, height: u32) -> Vec<u8> {
+    use std::io::Write;
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let row = 1 + 3 * width as usize;
+    let mut raw = vec![0u8; row * height as usize];
+    for (index, byte) in raw.iter_mut().enumerate() {
+        if index % row == 0 {
+            continue; // filter type 0
+        }
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = (state >> 24) as u8;
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    encoder.write_all(&raw).unwrap();
+    let idat = encoder.finish().unwrap();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    out.extend_from_slice(&common::chunk(b"IHDR", &ihdr));
+    out.extend_from_slice(&common::chunk(b"IDAT", &idat));
+    out.extend_from_slice(&common::chunk(b"IEND", b""));
+    out
+}
+
+/// D-497: a valid PNG of 48 MiB, well under the default `--max-size` of
+/// 64 MiB, is carved with the default `--max-work-per-candidate`. The fixed
+/// 256 MiB default refused it: analysis, deep validation and the inflated
+/// pixels cost about five times the file.
+#[test]
+fn d497_large_png_under_the_default_max_size_fits_the_default_work_limit() {
+    let png = incompressible_png(2048, 8192);
+    assert!(png.len() > 47 << 20 && png.len() < 64 << 20);
+    let mut image = vec![0u8; 4096];
+    image.extend_from_slice(&png);
+    image.extend_from_slice(&[0u8; 4096]);
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("big.img");
+    let out = dir.path().join("out");
+    let json = dir.path().join("report.json");
+    std::fs::write(&img, &image).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .arg("scan")
+        .arg(&img)
+        .arg("-o")
+        .arg(&out)
+        .args(["--quiet", "--types", "png", "--mode", "raw", "--no-fs"])
+        .arg("--json-report")
+        .arg(&json)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{report}");
+    assert_eq!(files[0]["size"], png.len() as u64);
+    assert_eq!(
+        report["options"]["max_work_per_candidate"],
+        lazare::scan::default_max_work_per_candidate(64 << 20)
+    );
+}

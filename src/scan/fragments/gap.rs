@@ -485,9 +485,13 @@ pub(super) fn contiguous_range_has_gap(
 /// signal cheap even when many tail/cut combinations are enumerated.
 ///
 /// D-143 (LZ-04): `count` clusters from `start` are reserved fallibly; the
-/// caller has already charged them to the scan budget. `None` means the
-/// allocator refused. After an early stop the vectors are shrunk so the
-/// charge can follow their real size.
+/// caller has already charged them to the scan budget. After an early stop
+/// the vectors are shrunk so the charge can follow their real size.
+///
+/// D-507 (review R4): the bytes are charged, so an allocator that still
+/// refuses them is the system running out of memory below `--max-memory`.
+/// That ends the scan, as it does for a fragment head (D-346), instead of
+/// passing the gap over as unexplained without a word.
 pub(in crate::scan) fn gap_cluster_flags(
     source: &dyn ImageSource,
     start: u64,
@@ -495,16 +499,17 @@ pub(in crate::scan) fn gap_cluster_flags(
     count: u64,
     stop: &Stop,
     deadline: Instant,
-) -> Option<GapFlags> {
+) -> Result<GapFlags> {
     let sample_len = cluster_size.min(64) as usize;
     let mut window = vec![0u8; sample_len];
-    let capacity = usize::try_from(count).ok()?;
+    let refused = || AllocationFailed("cannot allocate fragment-recovery gap flags".into());
+    let capacity = usize::try_from(count).map_err(|_| refused())?;
     let mut filler: Vec<bool> = Vec::new();
     let mut header: Vec<bool> = Vec::new();
     let mut tail_plausible: Vec<bool> = Vec::new();
-    filler.try_reserve_exact(capacity).ok()?;
-    header.try_reserve_exact(capacity).ok()?;
-    tail_plausible.try_reserve_exact(capacity).ok()?;
+    for flags in [&mut filler, &mut header, &mut tail_plausible] {
+        flags.try_reserve_exact(capacity).map_err(|_| refused())?;
+    }
     for index in 0..count {
         if index % 4096 == 0 && (stop.check() || Instant::now() >= deadline) {
             break;
@@ -547,7 +552,7 @@ pub(in crate::scan) fn gap_cluster_flags(
         header.shrink_to_fit();
         tail_plausible.shrink_to_fit();
     }
-    Some(GapFlags {
+    Ok(GapFlags {
         start,
         cluster_size,
         filler,
@@ -675,7 +680,7 @@ impl GapFlagCache {
         ctx: &CandidateJoinsCtx<'b>,
         base: u64,
         span: u64,
-    ) -> (Arc<GapFlags>, Option<BudgetGuard<'b>>) {
+    ) -> Result<(Arc<GapFlags>, Option<BudgetGuard<'b>>)> {
         let request = GapFlagRequest {
             key: (base, ctx.fs.cluster_size, ctx.cand.extent_end),
             head: ctx.cand.offset,
@@ -691,7 +696,7 @@ impl GapFlagCache {
         budget: &'b MemoryBudget,
         stop: &Stop,
         request: &GapFlagRequest,
-    ) -> (Arc<GapFlags>, Option<BudgetGuard<'b>>) {
+    ) -> Result<(Arc<GapFlags>, Option<BudgetGuard<'b>>)> {
         let GapFlagRequest {
             key,
             head,
@@ -699,11 +704,11 @@ impl GapFlagCache {
             deadline,
         } = *request;
         if let Some(flags) = self.entries.get(&key) {
-            return (Arc::clone(flags), None);
+            return Ok((Arc::clone(flags), None));
         }
         let (base, cluster_size, extent_end) = key;
         if cluster_size == 0 {
-            return (Arc::new(GapFlags::empty(base, cluster_size)), None);
+            return Ok((Arc::new(GapFlags::empty(base, cluster_size)), None));
         }
         let count = (extent_end.saturating_sub(base) / cluster_size).saturating_add(1);
         let want = gap_flag_bytes(count);
@@ -713,20 +718,19 @@ impl GapFlagCache {
             .try_reserve(want, "caching fragment-recovery gap flags")
             .unwrap_or(false)
         {
-            if let Some(flags) =
-                gap_cluster_flags(source, base, cluster_size, count, stop, deadline)
-            {
-                let held = flags.bytes().min(want);
-                budget.release(want - held);
-                self.bytes = self.bytes.saturating_add(held);
-                let flags = Arc::new(flags);
-                self.entries.insert(key, Arc::clone(&flags));
-                return (flags, None);
-            }
-            budget.release(want);
+            // An error below returns the charge; success keeps it in the cache.
+            let mut guard = BudgetGuard::assume(budget, want);
+            let flags = gap_cluster_flags(source, base, cluster_size, count, stop, deadline)?;
+            guard.disarm();
+            let held = flags.bytes().min(want);
+            budget.release(want - held);
+            self.bytes = self.bytes.saturating_add(held);
+            let flags = Arc::new(flags);
+            self.entries.insert(key, Arc::clone(&flags));
+            return Ok((flags, None));
         }
-        if let Some(found) = self.window(source, budget, stop, request) {
-            return found;
+        if let Some(found) = self.window(source, budget, stop, request)? {
+            return Ok(found);
         }
         let first = head.saturating_sub(base) / cluster_size;
         let start = base.saturating_add(first.saturating_mul(cluster_size));
@@ -738,13 +742,10 @@ impl GapFlagCache {
             .unwrap_or(false)
         {
             let guard = BudgetGuard::assume(budget, want);
-            if let Some(flags) =
-                gap_cluster_flags(source, start, cluster_size, count, stop, deadline)
-            {
-                return (Arc::new(flags), Some(guard));
-            }
+            let flags = gap_cluster_flags(source, start, cluster_size, count, stop, deadline)?;
+            return Ok((Arc::new(flags), Some(guard)));
         }
-        (Arc::new(GapFlags::empty(base, cluster_size)), None)
+        Ok((Arc::new(GapFlags::empty(base, cluster_size)), None))
     }
 
     /// D-144 (LZ-16): the block-aligned window holding `head` and every
@@ -758,24 +759,30 @@ impl GapFlagCache {
         budget: &'b MemoryBudget,
         stop: &Stop,
         request: &GapFlagRequest,
-    ) -> Option<(Arc<GapFlags>, Option<BudgetGuard<'b>>)> {
+    ) -> Result<Option<(Arc<GapFlags>, Option<BudgetGuard<'b>>)>> {
         let (base, cluster_size, extent_end) = request.key;
         let block = request.span.div_ceil(cluster_size).max(1);
         let last = extent_end.saturating_sub(base) / cluster_size;
         let first = request.head.saturating_sub(base) / cluster_size / block * block;
         if first > last {
-            return None;
+            return Ok(None);
         }
         let count = block
             .saturating_mul(2)
             .min(last.saturating_sub(first).saturating_add(1));
-        let start = base.checked_add(first.checked_mul(cluster_size)?)?;
+        let Some(start) = first
+            .checked_mul(cluster_size)
+            .and_then(|rel| base.checked_add(rel))
+        else {
+            return Ok(None);
+        };
         let window_key = (request.key, start, count);
         if let Some(index) = self.windows.iter().position(|(k, _, _)| *k == window_key) {
-            let entry = self.windows.remove(index)?;
-            let flags = Arc::clone(&entry.1);
-            self.windows.push_back(entry);
-            return Some((flags, None));
+            if let Some(entry) = self.windows.remove(index) {
+                let flags = Arc::clone(&entry.1);
+                self.windows.push_back(entry);
+                return Ok(Some((flags, None)));
+            }
         }
         let want = gap_flag_bytes(count);
         let mut reserved = budget
@@ -790,19 +797,22 @@ impl GapFlagCache {
                 .unwrap_or(false);
         }
         if !reserved {
-            return None;
+            return Ok(None);
         }
-        let Some(flags) =
-            gap_cluster_flags(source, start, cluster_size, count, stop, request.deadline)
-        else {
-            budget.release(want);
-            return None;
-        };
-        let flags = Arc::new(flags);
+        let mut guard = BudgetGuard::assume(budget, want);
+        let flags = Arc::new(gap_cluster_flags(
+            source,
+            start,
+            cluster_size,
+            count,
+            stop,
+            request.deadline,
+        )?);
         if flags.filler.len() as u64 != count {
             // Cut short by the deadline: usable for this head only.
-            return Some((flags, Some(BudgetGuard::assume(budget, want))));
+            return Ok(Some((flags, Some(guard))));
         }
+        guard.disarm();
         let held = flags.bytes().min(want);
         budget.release(want - held);
         if self.windows.len() >= GAP_FLAG_WINDOWS {
@@ -813,7 +823,7 @@ impl GapFlagCache {
         self.bytes = self.bytes.saturating_add(held);
         self.windows
             .push_back((window_key, Arc::clone(&flags), held));
-        Some((flags, None))
+        Ok(Some((flags, None)))
     }
 
     fn release_window(&mut self, budget: &MemoryBudget, held: u64) {

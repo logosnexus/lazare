@@ -100,6 +100,49 @@ class ReviewReproRunnerTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("1 XPASS", output)
 
+    def test_d568_missing_xfail_list_is_an_error(self) -> None:
+        cases = [("R1", "broken scenario", lambda *_: "the scenario failed")]
+        with self.assertRaises(SystemExit) as raised:
+            self._run_main(cases, "--xfail", str(self.root / "nope.txt"))
+        self.assertIn("xfail list not found", str(raised.exception))
+
+    def test_d560_allow_skip_keeps_only_named_skips(self) -> None:
+        log = self.root / "skips.txt"
+        cases = [
+            ("R7", "missing NTFS fixture", lambda *_: "SKIP: no NTFS image"),
+            ("R8", "missing NTFS fixture", lambda *_: "SKIP: no NTFS image"),
+        ]
+        code, output = self._run_main(
+            cases, "--require-all", "--allow-skip", "R7", "--skip-log", str(log)
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("SKIP  R7", output)
+        self.assertIn("FAIL  R8", output)
+        self.assertEqual(log.read_text(encoding="utf-8"), "R7 no NTFS image\n")
+
+    def test_d560_allow_skip_rejects_unknown_ids(self) -> None:
+        cases = [("R7", "missing fixture", lambda *_: "SKIP: no NTFS image")]
+        with self.assertRaises(SystemExit) as raised:
+            self._run_main(cases, "--require-all", "--allow-skip", "R99")
+        self.assertIn("unknown scenario", str(raised.exception))
+
+    def test_d568_x08_peak_rss_is_measured(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("no os.wait4")
+        code, peak = review_repro.run_peak_rss(["sh", "-c", "exit 3"], 30)
+        self.assertEqual(code, 3)
+        self.assertGreater(peak, 0)
+
+    def test_d578_x08_peak_rss_leaves_out_the_runner(self) -> None:
+        if not hasattr(os, "wait4") or sys.platform != "linux":
+            self.skipTest("Linux wait4 only")
+        ballast = bytearray(256 * 1024 * 1024)
+        ballast[::4096] = b"x" * len(ballast[::4096])
+        code, peak = review_repro.run_peak_rss(["sh", "-c", "exit 0"], 30)
+        self.assertEqual(code, 0)
+        self.assertLess(peak, 128, "the runner's own memory was counted")
+        del ballast
+
 
 if __name__ == "__main__":
     unittest.main()

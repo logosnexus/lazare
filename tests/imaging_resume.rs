@@ -270,3 +270,148 @@ fn resume_without_an_interrupted_copy_is_refused() {
     assert!(text(&o.stderr).contains("no interrupted copy"));
     assert!(names(&case.dir.path().join("out")).is_empty());
 }
+
+fn edit_state(case: &Case, out: &str, edit: impl FnOnce(&mut Value)) {
+    let state = case.out(&format!("{out}.lazare-resume.json"));
+    let mut doc = map_of(&state);
+    edit(&mut doc);
+    fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+#[test]
+fn d526_a_damaged_elapsed_time_or_range_list_does_not_panic() {
+    let case = Case::new(LEN);
+    let o = case.image("disk.raw", &[], Some(300_000));
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    // Unreadable ranges outside the source are refused from the state.
+    edit_state(&case, "disk.raw", |doc| {
+        doc["unreadable"] = serde_json::json!([{"offset": u64::MAX - 1, "len": 10, "reason": "x"}]);
+    });
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("do not fit the source"),
+        "{}",
+        text(&o.stderr)
+    );
+    // A huge elapsed time is damage, not a panic.
+    edit_state(&case, "disk.raw", |doc| {
+        doc["unreadable"] = serde_json::json!([]);
+        doc["elapsed_secs"] = serde_json::json!(1e300);
+    });
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(fs::read(case.out("disk.raw")).unwrap(), case.data);
+}
+
+#[test]
+fn d529_many_recorded_ranges_are_compared_in_one_pass() {
+    let case = Case::new(4 << 20);
+    let o = case.image("disk.raw", &[], Some(3 << 20));
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    // 200,000 one-byte ranges spread over the copied part: per byte, every
+    // range was tested before (about 6e11 steps here).
+    edit_state(&case, "disk.raw", |doc| {
+        let ranges: Vec<Value> = (0..200_000u64)
+            .map(|i| serde_json::json!({"offset": i * 13, "len": 1, "reason": "x"}))
+            .collect();
+        doc["unreadable"] = Value::Array(ranges);
+    });
+    // The resume itself checkpoints at the default 1 GiB: every checkpoint
+    // writes the whole range list, and at 64 KiB those writes (not the
+    // comparison this test is about) took most of the time on a slow runner.
+    let (source, output, map) = (case.source(), case.out("disk.raw"), case.out("map.json"));
+    let args = [
+        "image",
+        path(&source),
+        "-o",
+        path(&output),
+        "--map",
+        path(&map),
+        "--chunk-size",
+        "16K",
+        "--resume",
+        "--resume-check",
+        "full",
+    ];
+    let started = std::time::Instant::now();
+    let o = run(&args, None);
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn d527_the_unfinished_copy_cannot_name_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = pattern(200_000, 7);
+    for (source, force) in [
+        ("out.lazare-partial", false),
+        ("out.lazare-resume.json", true),
+    ] {
+        let source = dir.path().join(source);
+        fs::write(&source, &data).unwrap();
+        let output = dir.path().join("out");
+        let mut args = vec!["image", path(&source), "-o", path(&output)];
+        if force {
+            args.push("--force");
+        }
+        let o = run(&args, None);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+        assert!(text(&o.stderr).contains("same file"), "{}", text(&o.stderr));
+        assert_eq!(fs::read(&source).unwrap(), data, "the source is kept");
+        assert!(!output.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn d526_d528_links_and_a_copy_of_the_source_are_refused() {
+    let case = Case::new(LEN);
+    let o = case.image("disk.raw", &[], Some(300_000));
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    // The same bytes, size and time in another file are not the source.
+    let source = case.source();
+    let stamp = fs::metadata(&source).unwrap().modified().unwrap();
+    let moved = case.dir.path().join("original.raw");
+    fs::rename(&source, &moved).unwrap();
+    fs::write(&source, &case.data).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("identity"), "{}", text(&o.stderr));
+    fs::rename(&moved, &source).unwrap();
+    // A link at the partial copy or at the state is refused, not followed.
+    let partial = case.out("disk.raw.lazare-partial");
+    let kept = case.dir.path().join("kept-partial");
+    fs::rename(&partial, &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, &partial).unwrap();
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("not a regular file"),
+        "{}",
+        text(&o.stderr)
+    );
+    fs::remove_file(&partial).unwrap();
+    fs::rename(&kept, &partial).unwrap();
+    let state = case.out("disk.raw.lazare-resume.json");
+    let saved = case.dir.path().join("kept-state");
+    fs::rename(&state, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &state).unwrap();
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    fs::remove_file(&state).unwrap();
+    fs::rename(&saved, &state).unwrap();
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(fs::read(case.out("disk.raw")).unwrap(), case.data);
+}

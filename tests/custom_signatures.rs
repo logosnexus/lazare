@@ -1,5 +1,7 @@
 //! D-410..D-413: user-defined signatures (`scan --signatures FILE`).
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -333,4 +335,196 @@ fn sha256(data: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn scan_image(signatures: &str, image: &[u8], extra: &[&str]) -> (Output, serde_json::Value) {
+    let case = case(signatures);
+    fs::write(&case.image, image).unwrap();
+    let out = scan(&case, extra);
+    let report = if case.report.exists() {
+        report(&case)
+    } else {
+        serde_json::Value::Null
+    };
+    (out, report)
+}
+
+fn carve_offsets(report: &serde_json::Value) -> Vec<u64> {
+    report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["offset"].as_u64().unwrap())
+        .collect()
+}
+
+const AAB: &str = r#"
+[[signature]]
+name = "aab"
+extension = "bin"
+header = "41 41 42"
+max-size = 4096
+"#;
+
+/// D-498: a header whose anchor overlaps that of an earlier, failed match
+/// is still found: `41 41 ?? 43` starts at the second byte of `41 41 41 41
+/// 43`, where the anchors `41 41` overlap.
+#[test]
+fn d498_overlapping_anchors_are_all_tried() {
+    let sigs = AAB.replace("41 41 42", "41 41 ?? 43");
+    let mut img = vec![0u8; 2 * MIB];
+    img[MIB + 5..MIB + 10].copy_from_slice(b"AAAAC");
+    let (out, report) = scan_image(&sigs, &img, &["--min-size", "1"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(carve_offsets(&report), vec![(MIB + 6) as u64]);
+}
+
+/// D-498: `--align` applies to custom files too, and a `--max-size` shorter
+/// than the header writes nothing.
+#[test]
+fn d498_align_and_a_max_size_below_the_header() {
+    let mut img = vec![0u8; 3 * MIB];
+    img[MIB + 6..MIB + 9].copy_from_slice(b"AAB");
+    img[2 * MIB..2 * MIB + 3].copy_from_slice(b"AAB");
+    let (out, report) = scan_image(AAB, &img, &["--min-size", "1", "--align", "sector"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(carve_offsets(&report), vec![(2 * MIB) as u64]);
+
+    // The header sits 100 bytes into its file, so a 64-byte --max-size
+    // cannot reach it: the carve would hold no header at all.
+    let offset = AAB.replace("max-size = 4096", "header-offset = 100\nmax-size = 4096");
+    let mut img = vec![0u8; 3 * MIB];
+    img[2 * MIB + 100..2 * MIB + 103].copy_from_slice(b"AAB");
+    let (out, report) = scan_image(&offset, &img, &["--min-size", "1"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(carve_offsets(&report), vec![(2 * MIB) as u64]);
+    let (out, report) = scan_image(&offset, &img, &["--min-size", "1", "--max-size", "64"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(carve_offsets(&report).is_empty(), "{report}");
+}
+
+/// D-498: a space inside a hex pair is an error, and a required footer that
+/// cannot fit within `max-size` after the header is refused up front.
+#[test]
+fn d498_split_pairs_and_unfit_required_footers_are_usage_errors() {
+    let split =
+        "[[signature]]\nname = \"x1\"\nextension = \"bin\"\nheader = \"4 1 42\"\nmax-size = 64\n";
+    let first = case(split);
+    let out = run(&["signatures", "--signatures", first.sigs.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("odd number"), "{}", stderr(&out));
+
+    let unfit = "[[signature]]\nname = \"x2\"\nextension = \"bin\"\nheader = \"41 42\"\n\
+                 footer = \"43 44\"\nrequire-footer = true\nmax-size = 3\n";
+    let second = case(unfit);
+    let out = run(&["signatures", "--signatures", second.sigs.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("required footer"), "{}", stderr(&out));
+}
+
+/// P-S1 control (D-498): a run of a two-byte anchor with a required footer
+/// that never comes is searched about once, not once per header.
+#[test]
+fn d498_repeated_header_without_its_footer_stays_linear() {
+    let sigs = "[[signature]]\nname = \"aa\"\nextension = \"bin\"\nheader = \"41 41\"\n\
+                footer = \"FF EE DD CC\"\nrequire-footer = true\nmax-size = \"1M\"\n";
+    let img = vec![0x41u8; 4 * MIB];
+    let started = std::time::Instant::now();
+    let (out, report) = scan_image(sigs, &img, &[]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    // The million header candidates are the --max-candidates limit.
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    assert!(carve_offsets(&report).is_empty());
+}
+
+/// D-500: `lazare signatures` shows a definition's description.
+#[test]
+fn d500_signatures_lists_the_description() {
+    let case = case(SIGNATURES);
+    let out = run(&["signatures", "--signatures", case.sigs.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Test container"));
+}
+
+/// D-501: a custom carve lowered for an unreadable region under it gives that
+/// failed check as its reason, not the custom pass's own reason.
+#[test]
+fn d501_custom_reason_follows_a_lowered_validity() {
+    use lazare::scan::{run_scan, ScanContext, ScanInput, ScanMode};
+    use lazare::signatures::custom::{parse, CustomSignatures};
+    use std::sync::{Arc, Mutex};
+    let mut img = vec![0u8; 2 * MIB];
+    img[MIB..MIB + 3].copy_from_slice(b"AAB");
+    let source = common::MemSource::new(img);
+    let mut opts = common::scan_options(vec![lazare::signatures::FileType::Png], ScanMode::Raw);
+    opts.min_size = 1;
+    opts.custom_signatures = Some(Arc::new(CustomSignatures {
+        defs: parse(AAB, "t.toml").unwrap(),
+        path: "t.toml".into(),
+        sha256: String::new(),
+    }));
+    let regions = Arc::new(Mutex::new(vec![lazare::image::UnreadableRegion {
+        offset: (MIB + 100) as u64,
+        len: 512,
+        reason: "test".into(),
+        detail: None,
+    }]));
+    let dir = tempfile::tempdir().unwrap();
+    let input = ScanInput {
+        source: &source,
+        image: "custom.img",
+        image_identity: None,
+        image_len: (2 * MIB) as u64,
+        volumes: &[],
+        extra_extents: &[],
+        out_dir: dir.path(),
+        unreadable_regions: &regions,
+        skip_unreadable: false,
+        interrupt: None,
+    };
+    let report = run_scan(&input, &opts, &ScanContext::default()).unwrap();
+    assert_eq!(report.files.len(), 1, "{:?}", report.files);
+    let file = &report.files[0];
+    assert_ne!(file.validity, lazare::signatures::Validity::Structural);
+    assert_eq!(
+        file.validity_reason, "failed_check:overlaps_unreadable_region",
+        "{file:?}"
+    );
+}
+
+/// D-499 (review P-S2, C3): the custom carve records are charged to
+/// `--max-memory` as they are kept; a pool that cannot hold them all stops
+/// the pass with a warning that names the limit, instead of growing them
+/// past it unseen.
+#[test]
+fn d499_custom_carve_records_are_held_to_max_memory() {
+    let sigs = "[[signature]]\nname = \"aa\"\nextension = \"bin\"\nheader = \"41 41\"\n\
+                max-size = \"1K\"\n";
+    let img = vec![0x41u8; 4 * MIB];
+    let (out, report) = scan_image(
+        sigs,
+        &img,
+        &[
+            "--max-truncated-size",
+            "256",
+            "--max-memory",
+            "16M",
+            "--types",
+            "jpeg",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    let carved = carve_offsets(&report).len();
+    assert!(carved > 0 && carved < 4 * MIB / 256, "{carved} carves");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("custom-signature carve(s)"))),
+        "{}",
+        report["warnings"]
+    );
 }

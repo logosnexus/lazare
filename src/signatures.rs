@@ -150,15 +150,15 @@ impl FileType {
                 .is_some_and(|rest| rest.starts_with(self.header()))
     }
 
-    /// Method.
+    /// The registry entry of this type ([`CUSTOM_SPEC`] for `custom`).
+    ///
+    /// D-508 (review R3): the entry is found through `registry_slot`,
+    /// whose order a compile-time check ties to [`FORMATS`]. Before, a type
+    /// missing from the registry silently took the first entry (JPEG).
     pub fn spec(self) -> &'static FormatSpec {
-        if self == FileType::Custom {
-            return &CUSTOM_SPEC;
-        }
-        FORMATS
-            .iter()
-            .find(|f| f.file_type == self)
-            .unwrap_or(&FORMATS[0])
+        registry_slot(self)
+            .and_then(|slot| FORMATS.get(slot))
+            .unwrap_or(&CUSTOM_SPEC)
     }
 
     /// Every supported format, in registry order. This is also the default
@@ -265,6 +265,40 @@ pub struct FormatSpec {
     /// Validation depth supported by this format.
     pub validation: &'static str,
 }
+
+/// D-508: where a built-in type sits in [`FORMATS`]; `None` for `custom`,
+/// which has no registry entry. The match is exhaustive, so a new type must
+/// be given a slot, and the check below fails the build when the slot does
+/// not hold that type's entry.
+const fn registry_slot(kind: FileType) -> Option<usize> {
+    Some(match kind {
+        FileType::Jpeg => 0,
+        FileType::Png => 1,
+        FileType::Pdf => 2,
+        FileType::Docx => 3,
+        FileType::Xlsx => 4,
+        FileType::Sqlite => 5,
+        FileType::Pptx => 6,
+        FileType::Mp4 => 7,
+        FileType::Zip => 8,
+        FileType::Rar => 9,
+        FileType::Custom => return None,
+    })
+}
+
+// D-508: every registry entry sits at its type's slot.
+const _: () = {
+    let mut slot = 0;
+    let mut rest: &[FormatSpec] = &FORMATS;
+    while let [entry, tail @ ..] = rest {
+        match registry_slot(entry.file_type) {
+            Some(found) if found == slot => {}
+            _ => panic!("FORMATS is out of step with registry_slot"),
+        }
+        slot += 1;
+        rest = tail;
+    }
+};
 
 /// The `FORMATS` constant.
 pub const FORMATS: [FormatSpec; 10] = [
@@ -1851,6 +1885,17 @@ pub fn print_signatures() {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-508 (review R3): every type finds its own registry entry, and
+    /// `custom` finds the custom one; none falls back to another type's.
+    #[test]
+    fn d508_every_type_has_its_own_spec() {
+        for kind in FileType::all() {
+            assert_eq!(kind.spec().file_type, kind);
+        }
+        assert_eq!(FileType::Custom.spec().file_type, FileType::Custom);
+        assert_eq!(FileType::Custom.spec().ext, CUSTOM_SPEC.ext);
+    }
 
     /// D-302: the JPEG, PNG and SQLite analyzers and the JPEG and PNG decode
     /// checks are charged to the work meter, so a spent budget stops them.

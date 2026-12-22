@@ -14,10 +14,13 @@ use super::{be16, be32, be64, crc_ok};
 /// One name found in a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name {
-    /// The inode number; for a removed entry only its low 32 bits.
+    /// The inode number; for the first removed entry of a free region only
+    /// its low 32 bits.
     pub inode: u64,
     pub name: Vec<u8>,
     pub deleted: bool,
+    /// Only the low 32 bits of `inode` survived (D-483).
+    pub low_only: bool,
     /// The file type the entry records (2 = directory), 0 when unknown.
     pub file_type: u8,
 }
@@ -97,6 +100,7 @@ fn entry_at(
                 inode: be64(block, at),
                 name,
                 deleted: false,
+                low_only: false,
                 file_type,
             },
             size,
@@ -113,6 +117,7 @@ fn leftovers(sb: &Superblock, block: &[u8], at: usize, end: usize, out: &mut Vec
     };
     first.inode = u64::from(be32(block, at + 4));
     first.deleted = true;
+    first.low_only = true;
     out.push(first);
     let mut at = at + size;
     while at < end {
@@ -156,6 +161,7 @@ pub fn names(sb: &Superblock, block: &[u8], rel: u64, owner: u64) -> Option<Vec<
                 inode: be64(block, at),
                 name,
                 deleted: false,
+                low_only: false,
                 file_type,
             });
         }
@@ -204,6 +210,7 @@ pub fn short_form(sb: &Superblock, fork: &[u8]) -> Vec<Name> {
                 inode,
                 name: name.to_vec(),
                 deleted: false,
+                low_only: false,
                 file_type,
             });
         }

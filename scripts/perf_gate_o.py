@@ -27,7 +27,13 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tomllib
+
+# D-562: the thresholds file is the gate; without tomllib (Python < 3.11) the
+# script stops with a message instead of a traceback, like perf_gate.py.
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench", "perf")
@@ -105,8 +111,12 @@ def count(binary, image, logical_bytes, args, expect_sha):
     return result
 
 
-def self_test_counter():
-    """The read counter must attribute a known total at 1, 2 and 4 threads."""
+def self_test_counter(require):
+    """The read counter must attribute a known total at 1, 2 and 4 threads.
+
+    D-562: a counter that cannot run (no strace, not Linux) is a SKIP only
+    without --require-counter; with it, the gate fails.
+    """
     cmd = [
         sys.executable,
         "-I",
@@ -119,7 +129,10 @@ def self_test_counter():
     ]
     result, _ = run_json(cmd)
     if result.get("status") == "SKIP":
-        print(f"SELF-CHECK: read counter SKIP ({result.get('reason')})")
+        if require:
+            print(f"FAIL: read counter unavailable ({result.get('reason')}) and --require-counter given")
+            return False
+        print(f"SKIP: read counter ({result.get('reason')}); read ratios are not checked")
         return True
     if result.get("status") != "OK":
         print(f"FAIL: read counter self-test: {json.dumps(result)}")
@@ -144,6 +157,83 @@ def check_digest(name, result, expected_files, expected_digest, failures, notes)
 
 def fmt(value, digits=2):
     return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def check_vmhwm(name, result, limit, failures, notes):
+    """Peak memory must be measured and within `limit` MiB (D-562).
+
+    VmHWM is read from /proc; where there is no /proc it is a note.
+    """
+    peak = result.get("rss_peak_mib")
+    if not peak:
+        if os.path.isdir("/proc/self"):
+            failures.append(f"{name}: peak VmHWM was not measured")
+        else:
+            notes.append(f"{name}: VmHWM not measured (no /proc)")
+    elif peak > limit:
+        failures.append(f"{name}: VmHWM {peak} MiB > {limit} MiB")
+
+
+def counter_unavailable(name, result, require, failures, notes):
+    """A read counter that did not run: a failure under --require-counter."""
+    message = f"{name}: read counter SKIP ({result.get('reason')})"
+    if require:
+        failures.append(message + " and --require-counter given")
+    else:
+        notes.append(message + "; read ratio not checked")
+
+
+def same_read_bytes(first, second):
+    """True or False for two measured counts, None when either is missing."""
+    a, b = first.get("read_bytes"), second.get("read_bytes")
+    if a is None or b is None:
+        return None
+    return a == b
+
+
+# D-562: every key of thresholds_o.toml that the gate reads (`meta` and `name`
+# are labels). Any other key is refused, so a limit cannot sit in the file
+# unchecked; the two DeletedImage pins must equal the hashes the gate uses.
+THRESHOLD_KEYS = {
+    "meta": {"part", "baseline_commit", "schema"},
+    "synthetic": {
+        "name", "size_mib", "candidates", "fixture_sha256", "expected_files",
+        "expected_digest", "max_read_ratio", "read_allowance_per_candidate",
+        "max_vmhwm_mib",
+    },
+    "synthetic_e01": {
+        "name", "size_mib", "candidates", "container_sha256", "raw_sha256",
+        "container_bytes", "expected_files", "expected_digest",
+        "max_raw_read_ratio", "max_container_read_ratio", "max_vmhwm_mib_t2",
+    },
+    "raw": {
+        "name", "image_sha256", "logical_bytes", "expected_files",
+        "expected_digest", "max_read_ratio", "max_vmhwm_mib_t1",
+    },
+    "e01": {
+        "name", "image_sha256", "container_bytes", "logical_bytes",
+        "expected_files", "expected_digest", "max_container_read_ratio",
+        "max_vmhwm_mib_t1", "max_vmhwm_mib_t2",
+    },
+    "wall": {"raw_speedup_min", "e01_speedup_min"},
+}
+
+
+def threshold_errors(th):
+    """Unknown tables or keys, and pins that disagree with the gate's own."""
+    errors = []
+    for table, values in th.items():
+        known = THRESHOLD_KEYS.get(table)
+        if known is None or not isinstance(values, dict):
+            errors.append(f"unknown table [{table}]")
+            continue
+        for key in sorted(set(values) - known):
+            errors.append(f"[{table}] {key} is not read by the gate")
+    for table, pinned in (("raw", RAW_SHA), ("e01", E01_SHA)):
+        value = th.get(table, {}).get("image_sha256")
+        if value != pinned:
+            errors.append(f"[{table}] image_sha256 {value} != the gate's {pinned}")
+    return errors
 
 
 def load_thresholds():
@@ -224,12 +314,25 @@ def main() -> int:
     ap.add_argument("--image", default=None, help="DeletedImage.e01 (or $LAZARE_BENCH_E01)")
     ap.add_argument("--raw-image", default=None, help="pre-derived DeletedImage.raw")
     ap.add_argument("--require", action="store_true", help="a missing image is a failure")
+    ap.add_argument(
+        "--require-counter",
+        action="store_true",
+        help="a read counter that cannot run (no strace) is a failure",
+    )
     ap.add_argument("--strict", action="store_true", help="gate wall ratios too")
     ap.add_argument("--workdir", default=os.path.join(ROOT, "target", "perf-o"))
     ap.add_argument("--self-check", action="store_true", help="compare O-SYNTH to itself and exit")
     a = ap.parse_args()
 
+    if tomllib is None:
+        print("FAIL: reading the thresholds file needs Python 3.11 or newer (tomllib)")
+        return 2
     th = load_thresholds()
+    errors = threshold_errors(th)
+    if errors:
+        for error in errors:
+            print(f"FAIL: {THRESHOLDS}: {error}")
+        return 2
     if not os.path.isfile(a.lazare):
         print(f"FAIL: candidate binary not found: {a.lazare}")
         return 1
@@ -240,7 +343,7 @@ def main() -> int:
     notes = []
     rows = []
 
-    if not self_test_counter():
+    if not self_test_counter(a.require_counter):
         failures.append("read counter self-test failed")
 
     # ---- O-SYNTH: no image required -------------------------------------
@@ -287,25 +390,26 @@ def main() -> int:
     if synth2.get("digest") != synth.get("digest"):
         failures.append("O-SYNTH: digest differs between two runs of the same binary")
     cnt = count(a.lazare, fixture, st["size_mib"] * 1024 * 1024, args, fixture_sha)
+    allowed = st["max_read_ratio"] + (
+        st["read_allowance_per_candidate"] * st["candidates"] / float(st["size_mib"] * 1024 * 1024)
+    )
+    ratio = None
     if cnt.get("status") != "OK":
-        notes.append(f"O-SYNTH: read counter SKIP ({cnt.get('reason')})")
+        counter_unavailable("O-SYNTH", cnt, a.require_counter, failures, notes)
     else:
         if cnt.get("rc") != 0:
             failures.append(f"O-SYNTH: counted run exited {cnt.get('rc')}: {cnt.get('stderr_tail')}")
         ratio = cnt.get("read_ratio")
-        allowed = st["max_read_ratio"] + (
-            st["read_allowance_per_candidate"] * st["candidates"] / float(st["size_mib"] * 1024 * 1024)
-        )
-        if ratio is not None and ratio > allowed:
+        if ratio is None:
+            failures.append("O-SYNTH: the read counter reported no read ratio")
+        elif ratio > allowed:
             failures.append(
                 f"O-SYNTH: read ratio {ratio:.2f}x > {allowed:.2f}x "
                 f"(image + K x 256 KiB)"
             )
-        rows.append(("O-SYNTH", ratio, allowed, synth.get("rss_peak_mib"), st["max_vmhwm_mib"], synth.get("wall_median_s")))
-        if synth.get("rss_peak_mib", 0) > st["max_vmhwm_mib"]:
-            failures.append(
-                f"O-SYNTH: VmHWM {synth.get('rss_peak_mib')} MiB > {st['max_vmhwm_mib']} MiB"
-            )
+    rows.append(("O-SYNTH", ratio, allowed, synth.get("rss_peak_mib"), st["max_vmhwm_mib"], synth.get("wall_median_s")))
+    # D-562: the memory limit does not depend on the read counter.
+    check_vmhwm("O-SYNTH", synth, st["max_vmhwm_mib"], failures, notes)
     if a.self_check:
         self_test_digest()
         wall_ratio = None
@@ -314,8 +418,10 @@ def main() -> int:
             if not 0.5 <= wall_ratio <= 2.0:
                 failures.append(f"self-check: wall ratio {wall_ratio:.2f} outside 0.5..2.0")
         cnt2 = count(a.lazare, fixture, st["size_mib"] * 1024 * 1024, args, fixture_sha)
-        same_reads = cnt2.get("read_bytes") == cnt.get("read_bytes")
-        if not same_reads:
+        # D-562: two missing counts are not "identical"; only measured,
+        # equal byte counts are.
+        same_reads = same_read_bytes(cnt, cnt2)
+        if same_reads is False:
             failures.append(
                 "self-check: same binary reports different read bytes "
                 f"({cnt.get('read_bytes')} vs {cnt2.get('read_bytes')})"
@@ -324,7 +430,7 @@ def main() -> int:
             "SELF-CHECK: same binary digest identical=%s read bytes identical=%s wall ratio=%s"
             % (
                 synth.get("digest") == synth2.get("digest"),
-                same_reads,
+                "not measured" if same_reads is None else same_reads,
                 fmt(wall_ratio),
             )
         )
@@ -398,11 +504,7 @@ def main() -> int:
             failures,
             notes,
         )
-        if se_e01.get("rss_peak_mib", 0) > se["max_vmhwm_mib_t2"]:
-            failures.append(
-                f"O-SYNTH-E01: VmHWM {se_e01.get('rss_peak_mib')} MiB > "
-                f"{se['max_vmhwm_mib_t2']} MiB"
-            )
+        check_vmhwm("O-SYNTH-E01", se_e01, se["max_vmhwm_mib_t2"], failures, notes)
         c_e01 = count(
             a.lazare,
             container,
@@ -418,7 +520,7 @@ def main() -> int:
             se["raw_sha256"],
         )
         if c_e01.get("status") != "OK":
-            notes.append(f"O-SYNTH-E01: read counter SKIP ({c_e01.get('reason')})")
+            counter_unavailable("O-SYNTH-E01", c_e01, a.require_counter, failures, notes)
         else:
             if c_e01.get("rc") != 0:
                 failures.append(

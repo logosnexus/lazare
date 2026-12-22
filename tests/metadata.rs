@@ -711,7 +711,7 @@ fn ntfs_geometry(image: &[u8]) -> (u64, u64, u64, u64) {
 ///
 /// A missing `mkntfs` used to be printed as `SKIP` and then returned, which
 /// made the test a silent pass. The harness requires SKIP never to be silent:
-/// by default the five dependent tests carry a visible `#[ignore]` reason;
+/// by default the seven dependent tests carry a visible `#[ignore]` reason;
 /// `LAZARE_REQUIRE_MKNTFS=1` enables the `lazare_has_mkntfs` cfg so CI runs
 /// them and a missing tool fails with this actionable message.
 fn mkntfs_image(dir: &Path) -> Vec<u8> {
@@ -1265,6 +1265,8 @@ fn synthetic_ntfs_nonresident_bitmap() -> Vec<u8> {
     let mut image = synthetic_ntfs_image();
     let bitmap_len = (image.len() / CLUSTER).div_ceil(8);
     let mut bitmap = vec![0u8; bitmap_len];
+    // The boot sector's cluster is in use on every NTFS volume (D-492).
+    bitmap[0] |= 1;
     let mft_clusters = (16 * RECORD).div_ceil(CLUSTER);
     for cluster in 4..4 + mft_clusters {
         if let Some(byte) = bitmap.get_mut(cluster / 8) {
@@ -1332,6 +1334,8 @@ fn synthetic_ntfs_image_with(runs: &[u8], records: usize, image_len: usize) -> V
     );
     let bitmap_len = (image_len / CLUSTER).div_ceil(8);
     let mut bitmap = vec![0u8; bitmap_len];
+    // The boot sector's cluster is in use on every NTFS volume (D-492).
+    bitmap[0] |= 1;
     let mft_clusters = (records * RECORD).div_ceil(CLUSTER);
     for cluster in MFT_LCN..MFT_LCN + mft_clusters {
         if let Some(byte) = bitmap.get_mut(cluster / 8) {
@@ -1443,6 +1447,96 @@ fn ntfs_synthetic_fixup_mismatch_is_skipped_without_a_panic() {
     );
     let (results, _, _) = direct_metadata_pass(&image, dir.path(), |_| {});
     assert!(results.iter().all(|r| r.file.sha256 != sha256(&payload)));
+}
+
+/// D-490: a deleted record whose `$DATA` starts at a VCN whose byte offset
+/// overflows is one malformed record; the other deleted files of the volume
+/// are still recovered instead of the whole volume being dropped.
+#[test]
+fn d490_overflowing_run_vcn_spoils_only_its_own_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("kept.png")),
+            resident_attr(0x80, &payload),
+        ],
+        false,
+    );
+    let mut bad = nonresident_attr(0x80, &[0x01, 0x01], 1 << 20, 0);
+    le64_mut(&mut bad, 0x10, 1 << 52);
+    insert_mft_record(
+        &mut image,
+        9,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("overflow.bin")),
+            bad,
+        ],
+        false,
+    );
+    let (results, stats, _) = direct_metadata_pass(&image, dir.path(), |_| {});
+    // The volume's walk finished: every record was counted.
+    assert_eq!(stats.mft_scanned, 16, "{stats:?}");
+    assert!(
+        results.iter().any(|r| r.file.sha256 == sha256(&payload)),
+        "the good record was lost with the bad one"
+    );
+}
+
+/// D-492: a `$Bitmap` that marks the volume's own boot sector, `$MFT` and
+/// `$Bitmap` clusters free is refused, instead of reporting every cluster as
+/// free and carving allocated space as if it were unallocated.
+#[test]
+fn d492_zeroed_ntfs_bitmap_is_refused_not_all_free() {
+    let mut image = synthetic_ntfs_image();
+    let source = common::MemSource::new(image.clone());
+    lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
+    // The resident $Bitmap value starts after the three attribute headers.
+    let bitmap_rec = 4 * CLUSTER + 6 * 1024;
+    let value = bitmap_rec + 0x38 + align8(0x18 + 72) + align8(0x18 + 0x42 + 14) + 0x18;
+    // Byte 0 holds the boot sector's cluster and the first $MFT clusters.
+    assert_eq!(image[value], 0xF1, "first bitmap byte of the fixture");
+    image[value] = 0;
+    let image = common::mbr_image(&[(2048, 0x07, &image)]);
+    let source = common::MemSource::new(image.clone());
+    let set = lazare::fs::detect_all(&source, image.len() as u64).unwrap();
+    assert!(set.volumes.is_empty(), "{:?}", set.volumes);
+    assert!(
+        set.errors
+            .iter()
+            .any(|e| e.reason.contains("cannot be trusted")),
+        "{:?}",
+        set.errors
+    );
+}
+
+/// D-495: a long name whose slots start at the end of one directory cluster
+/// and finish in the next keeps its first part.
+#[test]
+fn d495_fat_long_name_spanning_two_directory_clusters_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = png_1x1();
+    let name = "a long name that spans clusters.png";
+    let mut image = fat_image(&payload, Some(name), true, false);
+    let slots = name.encode_utf16().count().div_ceil(13);
+    let set: Vec<u8> = image[DATA_START..DATA_START + 32 * (slots + 1)].to_vec();
+    image[DATA_START..DATA_START + set.len()].fill(0);
+    // The first (physically) slot ends cluster 2; the rest and the short
+    // entry open cluster 10, which follows cluster 2 in the root's chain.
+    image[DATA_START + CLUSTER - 32..DATA_START + CLUSTER].copy_from_slice(&set[..32]);
+    let next = DATA_START + 8 * CLUSTER;
+    image[next..next + set.len() - 32].copy_from_slice(&set[32..]);
+    let fat = 512;
+    image[fat + 8..fat + 12].copy_from_slice(&10u32.to_le_bytes());
+    image[fat + 40..fat + 44].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    let scan = scan(&image, dir.path(), true);
+    let row = row_by_hash(&scan.report, &sha256(&payload));
+    assert_eq!(row["original_name"], name, "{row}");
 }
 
 #[test]
@@ -2666,4 +2760,92 @@ fn d189_metadata_analysis_panic_is_contained() {
             && w["message"].as_str().unwrap().contains("panicked")),
         "{warnings:?}"
     );
+}
+
+/// D-284 (regression for D-577): a deleted file whose only `$DATA` extent
+/// starts after VCN 0 (its base record's runs are gone) is not written from
+/// those runs, which would shift every byte; it is reported unsupported.
+#[test]
+fn d577_ntfs_runs_that_do_not_start_at_vcn_zero_are_not_recovered() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    // Two clusters long; this extent holds VCN 1, the base record held VCN 0.
+    let mut data = nonresident_attr(0x80, &runlist(1, 100), (2 * CLUSTER) as u64, 0);
+    le64_mut(&mut data, 0x10, 1); // starting VCN of this extent
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("late-extent.png")),
+            data,
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log: RegionLog = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let deleted = lazare::fs::ntfs::deleted_entries(
+        &ctx,
+        image.get(..512).unwrap(),
+        &DEFAULT_METADATA_LIMITS,
+    )
+    .unwrap();
+    let entry = deleted
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("late-extent.png"))
+        .expect("the late-extent record is listed");
+    assert!(entry.unsupported, "{:?}", entry.notes);
+    assert!(
+        entry.pieces.is_empty(),
+        "no piece is written from shifted runs"
+    );
+    assert!(
+        entry
+            .notes
+            .iter()
+            .any(|note| note == "runlist_not_contiguous_from_start"),
+        "{:?}",
+        entry.notes
+    );
+}
+
+/// D-284 (regression for D-577): the same record with its extent at VCN 0
+/// keeps its piece, so the test above is about the starting VCN alone.
+#[test]
+fn d577_ntfs_runs_from_vcn_zero_keep_their_piece() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("first-extent.png")),
+            nonresident_attr(0x80, &runlist(1, 100), payload.len() as u64, 0),
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log: RegionLog = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let deleted = lazare::fs::ntfs::deleted_entries(
+        &ctx,
+        image.get(..512).unwrap(),
+        &DEFAULT_METADATA_LIMITS,
+    )
+    .unwrap();
+    let entry = deleted
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("first-extent.png"))
+        .expect("the first-extent record is listed");
+    assert!(!entry.pieces.is_empty(), "{:?}", entry.notes);
+    assert!(!entry
+        .notes
+        .iter()
+        .any(|note| note == "runlist_not_contiguous_from_start"));
 }

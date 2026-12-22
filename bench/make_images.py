@@ -81,8 +81,10 @@ def build_one(scenario, fs, corpus_dir, manifest, images_dir, size_mb, lazare, f
     stem = f"{scenario}_{fs}"
     image = os.path.join(images_dir, stem + ".img")
     meta_path = os.path.join(images_dir, stem + ".json")
-    if os.path.exists(meta_path) and not force:
-        print(f"skip existing {meta_path} (use --force to rebuild)")
+    # D-560: the manifests are tracked and the images are not, so a manifest
+    # alone is not a built image; skip only when both are present.
+    if os.path.exists(meta_path) and os.path.exists(image) and not force:
+        print(f"skip existing {image} (use --force to rebuild)")
         return meta_path
     if os.path.exists(image):
         os.remove(image)

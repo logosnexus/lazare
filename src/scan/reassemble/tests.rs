@@ -117,6 +117,34 @@ fn d302_the_judge_is_charged_to_the_work_budget() {
     );
 }
 
+/// D-506 (review N-S1): a pool that holds the planning window and the
+/// file buffer one at a time, but not both, makes the head a miss. Before,
+/// the stage waited for the buffer while it held the window itself, which
+/// no release could ever end.
+#[test]
+fn d506_a_buffer_that_cannot_fit_beside_the_window_is_a_miss() {
+    let file = fixture("d137_pydocx.docx");
+    let (image, head) = scatter(&file, 512, &[0, 14, 29, 45, 61], &[3, 0, 4, 1, 2], 3);
+    let window = WorkCaps::for_pool(64 << 20).window(FileType::Docx, 512);
+    // Room for the window, the central directory and all but a few bytes
+    // of the file: the file's buffer does not fit beside them.
+    let pool = window + file.len() as u64;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(reassemble_in_memory_with(
+            &image,
+            512,
+            &[(head, FileType::Docx)],
+            pool,
+        ));
+    });
+    let (rows, errors) = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the stage ends instead of waiting for memory it holds itself");
+    assert!(errors.is_empty());
+    assert!(row_at(&rows, head).is_none());
+}
+
 #[test]
 fn d156_docx_with_zeroed_gaps_is_verified() {
     // A zeroed gap inflates as one literal repeated: the stream has to stop

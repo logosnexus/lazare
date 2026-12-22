@@ -224,7 +224,63 @@ const USER_DOCS: &[&str] = &[
     "docs/REPORT.md",
     "docs/report.schema.json",
     "docs/examples/lazare.toml",
+    // D-574: the user reference and how-to pages the documentation map links.
+    "docs/UI.md",
+    "docs/DEPENDENCIES.md",
+    "docs/BENCHMARK.md",
+    "docs/CFREDS.md",
 ];
+
+/// D-574: the documents for contributors and auditors, which may cite
+/// decision and finding numbers: the records that define them, the
+/// development rules that point to them, and the frozen evidence and
+/// measurement logs that name the finding each run answered.
+const DEVELOPER_DOCS: &[&str] = &[
+    "CONTRIBUTING.md",
+    "docs/ARCHITECTURE.md",
+    "docs/BENCHMARK_PROTOCOL.md",
+    "docs/DECISIONS.md",
+    "docs/PERFORMANCE.md",
+    "docs/PROGRESS.md",
+    "docs/REVIEW_RESPONSE.md",
+    "docs/STYLE.md",
+    "docs/VALIDATION.md",
+];
+
+/// D-574: every Markdown document at the root and in `docs/` is in exactly
+/// one of the two lists, so a new page is never left out of the check.
+#[test]
+fn d574_every_document_is_a_user_or_developer_document() {
+    let mut found = Vec::new();
+    for dir in ["", "docs"] {
+        for entry in fs::read_dir(root().join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "md") {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                found.push(if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                });
+            }
+        }
+    }
+    found.sort();
+    let mut problems = Vec::new();
+    for doc in &found {
+        let user = USER_DOCS.contains(&doc.as_str());
+        let developer = DEVELOPER_DOCS.contains(&doc.as_str());
+        if user == developer {
+            problems.push(format!(
+                "{doc}: list it in exactly one of USER_DOCS and DEVELOPER_DOCS"
+            ));
+        }
+    }
+    for doc in USER_DOCS.iter().chain(DEVELOPER_DOCS) {
+        assert!(root().join(doc).is_file(), "{doc} is listed but missing");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
 
 #[test]
 fn user_documents_carry_no_internal_ids() {

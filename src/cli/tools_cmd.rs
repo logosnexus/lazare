@@ -9,19 +9,20 @@
 use super::args::Cli;
 use crate::ui;
 use crate::util::{create_private_temp, hex, publish_file};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{CommandFactory, Parser};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Exit code of `lazare verify` when a file is missing, changed or unlisted.
 pub(super) const VERIFY_MISMATCH_EXIT: i32 = 5;
-/// Longest manifest line read; a Lazare line is about 120 bytes.
-const MAX_MANIFEST_LINE: usize = 4096;
+/// Longest manifest line read, without its line break; a Lazare line is
+/// about 120 bytes, and an escaped 4 KiB path fits.
+const MAX_MANIFEST_LINE: usize = 16 * 1024;
 /// Deepest directory `--strict` walks (outputs sit at most one level down).
 const MAX_WALK_DEPTH: usize = 8;
 
@@ -140,12 +141,14 @@ pub(super) fn man(args: &ManArgs) -> Result<i32> {
 }
 
 /// Write through a private temporary file and rename it into place, so a
-/// planted link at the final name is replaced, not followed.
+/// planted link at the final name is replaced, not followed. D-524: a manual
+/// page is published world-readable (0644), as `man` and other users need.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let (tmp, mut file) = create_private_temp(path)?;
     let written = file
         .write_all(data)
         .and_then(|()| file.flush())
+        .and_then(|()| make_readable(&file))
         .with_context(|| format!("cannot write '{}'", tmp.display()));
     drop(file);
     if let Err(error) = written.and_then(|()| publish_file(&tmp, path)) {
@@ -155,19 +158,35 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// D-520: what one verify run keeps of its lists, about 1 GiB: each listed
+/// path with its digests, plus the lines that could not be used.
+const MAX_KEPT_BYTES: usize = 1 << 30;
+/// D-520: the estimated cost of one kept entry besides its path bytes.
+const ENTRY_OVERHEAD: usize = 128;
+
+#[cfg(unix)]
+fn make_readable(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(MAN_PAGE_MODE))
+}
+
+#[cfg(not(unix))]
+fn make_readable(_file: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// D-524: the mode of a written manual page.
+#[cfg(unix)]
+const MAN_PAGE_MODE: u32 = 0o644;
+
 /// Where each expected digest came from.
 #[derive(Default)]
 struct Expected {
-    manifest: Option<String>,
-    report: Option<String>,
+    manifest: Option<[u8; 32]>,
+    report: Option<[u8; 32]>,
 }
 
-/// The part of a scan report `verify` reads.
-#[derive(Deserialize)]
-struct ReportFiles {
-    files: Vec<ReportFile>,
-}
-
+/// The part of a report `files[]` entry `verify` reads.
 #[derive(Deserialize)]
 struct ReportFile {
     path: String,
@@ -189,6 +208,15 @@ enum Outcome {
 }
 
 impl Outcome {
+    const ALL: [Self; 6] = [
+        Self::Ok,
+        Self::Failed,
+        Self::Missing,
+        Self::Inconsistent,
+        Self::Unlisted,
+        Self::Error,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -202,27 +230,116 @@ impl Outcome {
 }
 
 struct Line {
-    path: String,
+    /// The path as listed (raw bytes: a `sha256sum` manifest may hold any).
+    path: Vec<u8>,
     outcome: Outcome,
-    expected: Option<String>,
-    actual: Option<String>,
+    expected: Option<[u8; 32]>,
+    actual: Option<[u8; 32]>,
     note: Option<String>,
 }
 
+impl Line {
+    fn new(path: &[u8], outcome: Outcome, note: Option<String>) -> Self {
+        Self {
+            path: path.to_vec(),
+            outcome,
+            expected: None,
+            actual: None,
+            note,
+        }
+    }
+}
+
+/// D-520: the expected digests of every listed path and the list lines that
+/// could not be used, within [`MAX_KEPT_BYTES`].
+#[derive(Default)]
+struct Lists {
+    /// Keyed by the path's normal form (D-521), so `./a` and `a` are one.
+    entries: BTreeMap<Vec<u8>, Expected>,
+    problems: Vec<Line>,
+    /// Lines that listed something, usable or not.
+    recorded: usize,
+    kept_bytes: usize,
+}
+
+/// Which list a line came from.
+#[derive(Clone, Copy)]
+enum Source {
+    Manifest,
+    Report,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Manifest => "SHA256SUMS",
+            Self::Report => "the report",
+        }
+    }
+}
+
+impl Lists {
+    fn charge(&mut self, path_len: usize) -> Result<()> {
+        self.kept_bytes = self
+            .kept_bytes
+            .saturating_add(path_len)
+            .saturating_add(ENTRY_OVERHEAD);
+        ensure!(
+            self.kept_bytes <= MAX_KEPT_BYTES,
+            "the lists name more files than one verify run holds (about {} of paths and \
+             digests); verify the directory in smaller parts",
+            crate::util::human_size(MAX_KEPT_BYTES as u64)
+        );
+        Ok(())
+    }
+
+    fn problem(&mut self, path: &[u8], note: String) -> Result<()> {
+        self.recorded += 1;
+        self.charge(path.len())?;
+        self.problems
+            .push(Line::new(path, Outcome::Error, Some(note)));
+        Ok(())
+    }
+
+    /// One listed `path` with its `digest`.
+    fn add(&mut self, path: &[u8], digest: [u8; 32], from: Source) -> Result<()> {
+        let key = match listed_form(path) {
+            Ok(key) => key,
+            Err(why) => return self.problem(path, why.to_string()),
+        };
+        self.recorded += 1;
+        let entry = match self.entries.get_mut(&key) {
+            Some(entry) => entry,
+            None => {
+                self.charge(key.len())?;
+                self.entries.entry(key).or_default()
+            }
+        };
+        let slot = match from {
+            Source::Manifest => &mut entry.manifest,
+            Source::Report => &mut entry.report,
+        };
+        let twice = slot.is_some_and(|d| d != digest);
+        *slot = Some(digest);
+        if twice {
+            let note = format!("listed twice in {} with different digests", from.name());
+            self.charge(path.len())?;
+            self.problems
+                .push(Line::new(path, Outcome::Error, Some(note)));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn verify(args: &VerifyArgs) -> Result<i32> {
-    if !std::fs::symlink_metadata(&args.dir).is_ok_and(|m| m.is_dir()) {
+    // F5: the directory the user names may be a link to one; the paths
+    // listed inside it may not (see `open_listed`).
+    if !std::fs::metadata(&args.dir).is_ok_and(|m| m.is_dir()) {
         bail!("'{}' is not a directory", args.dir.display());
     }
-    let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
-    let mut lines = Vec::new();
     let manifest_path = args.dir.join("SHA256SUMS");
-    let use_manifest = !args.no_manifest && manifest_path.exists();
-    if use_manifest {
-        read_manifest(&manifest_path, &mut expected, &mut lines)?;
-    }
-    if let Some(report) = &args.report {
-        read_report(report, &mut expected, &mut lines)?;
-    }
+    // A dangling link still counts as there, and is then refused as a link.
+    let use_manifest = !args.no_manifest && std::fs::symlink_metadata(&manifest_path).is_ok();
     if !use_manifest && args.report.is_none() {
         bail!(
             "nothing to verify against: '{}' does not exist (scan --manifest writes it); \
@@ -230,28 +347,60 @@ pub(super) fn verify(args: &VerifyArgs) -> Result<i32> {
             manifest_path.display()
         );
     }
+    let mut lists = Lists::default();
+    if use_manifest {
+        read_manifest(&manifest_path, &mut lists)?;
+    }
+    if let Some(report) = &args.report {
+        read_report(report, &mut lists)?;
+    }
+    // D-520: a list that names nothing gives nothing to compare with; a
+    // list whose every line is unusable is reported line by line below.
+    if lists.recorded == 0 {
+        bail!(
+            "nothing to verify: {} lists no file",
+            match (use_manifest, &args.report) {
+                (true, Some(report)) => format!(
+                    "neither '{}' nor '{}'",
+                    manifest_path.display(),
+                    report.display()
+                ),
+                (true, None) => format!("'{}'", manifest_path.display()),
+                (false, Some(report)) => format!("'{}'", report.display()),
+                (false, None) => String::new(),
+            }
+        );
+    }
     let both = use_manifest && args.report.is_some();
-    for (path, want) in &expected {
-        lines.push(check_entry(&args.dir, path, want, both));
+    let mut out = Printer::new(args);
+    let Lists {
+        entries, problems, ..
+    } = lists;
+    for line in problems {
+        out.print(&line);
+    }
+    let root = Root::open(&args.dir)?;
+    for (path, want) in &entries {
+        out.print(&check_entry(&root, path, want, both));
     }
     if args.strict {
-        let listed: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
         let skip = Skip::new(args);
         let mut found = Vec::new();
-        walk(&args.dir, &args.dir, 0, &mut found)?;
-        for (rel, note) in found {
-            if !listed.contains(rel.as_str()) && !skip.contains(&rel) {
-                lines.push(Line {
-                    path: rel,
-                    outcome: Outcome::Unlisted,
-                    expected: None,
-                    actual: None,
-                    note,
-                });
+        walk(&args.dir, &[], 0, &mut found);
+        for item in found {
+            match item {
+                Walked::Entry(rel, note) => {
+                    if !entries.contains_key(&rel) && !skip.contains(&rel) {
+                        out.print(&Line::new(&rel, Outcome::Unlisted, note));
+                    }
+                }
+                Walked::Unreadable(rel, note) => {
+                    out.print(&Line::new(&rel, Outcome::Error, Some(note)));
+                }
             }
         }
     }
-    Ok(print_lines(args, &lines))
+    Ok(out.finish())
 }
 
 /// `--strict` does not flag the manifest or the report themselves.
@@ -270,17 +419,28 @@ impl Skip {
         Self { dir, paths }
     }
 
-    fn contains(&self, rel: &str) -> bool {
-        self.paths.contains(&self.dir.join(rel))
+    fn contains(&self, rel: &[u8]) -> bool {
+        let mut path = self.dir.clone();
+        for part in rel.split(|&b| b == b'/') {
+            match os_part(part) {
+                Some(part) => path.push(part),
+                None => return false,
+            }
+        }
+        self.paths.contains(&path)
     }
 }
 
-fn read_manifest(
-    path: &Path,
-    expected: &mut BTreeMap<String, Expected>,
-    lines: &mut Vec<Line>,
-) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("cannot open '{}'", path.display()))?;
+/// D-520: open a list for reading only if it is a regular file. The
+/// manifest inside DIR is untrusted like the paths it lists, so a link there
+/// is not followed; the report the user named may be a link.
+fn open_list(path: &Path, follow_link: bool) -> Result<File> {
+    crate::util::open_regular_file(path, follow_link)
+        .with_context(|| format!("cannot read '{}'", path.display()))
+}
+
+fn read_manifest(path: &Path, lists: &mut Lists) -> Result<()> {
+    let file = open_list(path, false)?;
     let mut reader = BufReader::new(file);
     let mut raw = Vec::new();
     let mut number = 0usize;
@@ -295,97 +455,229 @@ fn read_manifest(
             return Ok(());
         }
         number += 1;
-        if raw.len() > MAX_MANIFEST_LINE {
-            bail!(
-                "'{}', line {number}: longer than {MAX_MANIFEST_LINE} bytes",
-                path.display()
-            );
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let text = text.trim_end_matches(['\n', '\r']);
-        if text.is_empty() || text.starts_with('#') {
+        let label = format!("SHA256SUMS line {number}");
+        let text = match raw.strip_suffix(b"\n") {
+            Some(text) => text,
+            None if raw.len() > MAX_MANIFEST_LINE => {
+                // D-520 (P-V5): one overlong line is one bad line.
+                reader
+                    .skip_until(b'\n')
+                    .with_context(|| format!("cannot read '{}'", path.display()))?;
+                lists.problem(
+                    label.as_bytes(),
+                    format!("longer than {MAX_MANIFEST_LINE} bytes"),
+                )?;
+                continue;
+            }
+            None => raw.as_slice(),
+        };
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        if text.is_empty() || text.starts_with(b"#") {
             continue;
         }
         match parse_manifest_line(text) {
-            Some((digest, rel)) => {
-                let entry = expected.entry(rel.to_string()).or_default();
-                if entry.manifest.as_deref().is_some_and(|d| d != digest) {
-                    lines.push(bad_entry(
-                        rel,
-                        "listed twice in SHA256SUMS with different digests",
-                    ));
-                }
-                entry.manifest = Some(digest);
-            }
-            None => lines.push(bad_entry(
-                &format!("SHA256SUMS line {number}"),
-                "not a `<sha256>  <path>` line",
-            )),
+            Some((digest, rel)) => lists.add(&rel, digest, Source::Manifest)?,
+            None => lists.problem(
+                label.as_bytes(),
+                "not a `<sha256>  <path>` line".to_string(),
+            )?,
         }
     }
 }
 
-/// `<64 hex>  <path>` or `<64 hex> *<path>`, as `sha256sum` writes.
-fn parse_manifest_line(text: &str) -> Option<(String, &str)> {
-    let digest = text.get(..64)?;
-    if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// `<64 hex>  <path>` or `<64 hex> *<path>`, as `sha256sum` writes. D-521:
+/// a line that starts with `\` holds an escaped name (`\\`, `\n`, `\r`), as
+/// GNU coreutils writes for a name with a backslash or a line break.
+fn parse_manifest_line(text: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+    let (escaped, text) = match text.strip_prefix(b"\\") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let digest = std::str::from_utf8(text.get(..64)?).ok()?;
+    let digest = crate::util::unhex::<32>(digest).ok()?;
+    let rest = text.get(64..)?;
+    let name = rest
+        .strip_prefix(b"  ")
+        .or_else(|| rest.strip_prefix(b" *"))?;
+    if name.is_empty() {
         return None;
     }
-    let rest = text.get(64..)?;
-    let rel = rest
-        .strip_prefix("  ")
-        .or_else(|| rest.strip_prefix(" *"))?;
-    (!rel.is_empty()).then(|| (digest.to_ascii_lowercase(), rel))
+    let name = if escaped {
+        unescape_name(name)?
+    } else {
+        name.to_vec()
+    };
+    Some((digest, name))
 }
 
-fn read_report(
-    path: &Path,
-    expected: &mut BTreeMap<String, Expected>,
-    lines: &mut Vec<Line>,
-) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("cannot open '{}'", path.display()))?;
-    let report: ReportFiles = serde_json::from_reader(BufReader::new(file))
-        .with_context(|| format!("'{}' is not a Lazare JSON report", path.display()))?;
-    for file in report.files {
-        let digest = file.sha256.to_ascii_lowercase();
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            lines.push(bad_entry(
-                &file.path,
-                "the report's sha256 is not 64 hex digits",
-            ));
+/// The name of an escaped `sha256sum` line; `None` for an unknown escape.
+fn unescape_name(name: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut bytes = name.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
             continue;
         }
-        let entry = expected.entry(file.path.clone()).or_default();
-        if entry.report.as_deref().is_some_and(|d| d != digest) {
-            lines.push(bad_entry(
-                &file.path,
-                "listed twice in the report with different digests",
-            ));
+        out.push(match bytes.next()? {
+            b'\\' => b'\\',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn read_report(path: &Path, lists: &mut Lists) -> Result<()> {
+    let file = open_list(path, true)?;
+    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(file));
+    serde::de::DeserializeSeed::deserialize(ReportSink { lists }, &mut reader)
+        .and_then(|()| reader.end())
+        .with_context(|| format!("'{}' is not a Lazare JSON report", path.display()))
+}
+
+/// D-520: the report's `files[]` entries go into the lists one at a time,
+/// within the same bound, instead of a second full copy of the array.
+struct ReportSink<'a> {
+    lists: &'a mut Lists,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ReportSink<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ReportSink<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object with a files array")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut files = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "files" && !files {
+                map.next_value_seed(FilesSink {
+                    lists: &mut *self.lists,
+                })?;
+                files = true;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
         }
-        entry.report = Some(digest);
-    }
-    Ok(())
-}
-
-fn bad_entry(path: &str, note: &str) -> Line {
-    Line {
-        path: path.to_string(),
-        outcome: Outcome::Error,
-        expected: None,
-        actual: None,
-        note: Some(note.to_string()),
+        if files {
+            Ok(())
+        } else {
+            Err(serde::de::Error::missing_field("files"))
+        }
     }
 }
 
-fn check_entry(dir: &Path, rel: &str, want: &Expected, both: bool) -> Line {
-    let expected = want.manifest.clone().or_else(|| want.report.clone());
-    let mut line = Line {
-        path: rel.to_string(),
-        outcome: Outcome::Ok,
-        expected: expected.clone(),
-        actual: None,
-        note: None,
-    };
+struct FilesSink<'a> {
+    lists: &'a mut Lists,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for FilesSink<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for FilesSink<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of files")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(file) = seq.next_element::<ReportFile>()? {
+            let added = match crate::util::unhex::<32>(&file.sha256) {
+                Ok(digest) => self.lists.add(file.path.as_bytes(), digest, Source::Report),
+                Err(_) => self.lists.problem(
+                    file.path.as_bytes(),
+                    "the report's sha256 is not 64 hex digits".to_string(),
+                ),
+            };
+            added.map_err(|error| serde::de::Error::custom(format!("{error:#}")))?;
+        }
+        Ok(())
+    }
+}
+
+/// D-521: the normal form of a listed path, `/`-separated with no `.`
+/// parts, as `--strict` compares it with the walked directory; `Err` names
+/// why it can never be inside DIR. An entry that is refused here never
+/// becomes a key, so it cannot hide a real file from `--strict` either.
+fn listed_form(path: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
+    if path.contains(&0) {
+        return Err("the path holds a NUL byte");
+    }
+    if cfg!(not(unix)) && path.contains(&b'\\') {
+        return Err("the path holds a backslash");
+    }
+    if cfg!(not(unix)) && std::str::from_utf8(path).is_err() {
+        return Err("the path is not UTF-8");
+    }
+    if path.starts_with(b"/") {
+        return Err("the path is absolute or contains `..`");
+    }
+    let mut out = Vec::with_capacity(path.len());
+    for part in path.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => continue,
+            b".." => return Err("the path is absolute or contains `..`"),
+            _ if cfg!(windows) && part.contains(&b':') => {
+                return Err("the path names a drive or a stream");
+            }
+            _ => {}
+        }
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part);
+    }
+    if out.is_empty() {
+        return Err("the path is empty");
+    }
+    Ok(out)
+}
+
+/// One part of a listed or walked path as a file name.
+#[cfg(unix)]
+fn os_part(part: &[u8]) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(std::ffi::OsStr::from_bytes(part))
+}
+
+#[cfg(not(unix))]
+fn os_part(part: &[u8]) -> Option<&std::ffi::OsStr> {
+    std::str::from_utf8(part).ok().map(std::ffi::OsStr::new)
+}
+
+/// A walked name as bytes.
+#[cfg(unix)]
+fn name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+fn check_entry(root: &Root, rel: &[u8], want: &Expected, both: bool) -> Line {
+    let expected = want.manifest.or(want.report);
+    let mut line = Line::new(rel, Outcome::Ok, None);
+    line.expected = expected;
     if both {
         let note = match (&want.manifest, &want.report) {
             (Some(a), Some(b)) if a != b => {
@@ -400,191 +692,385 @@ fn check_entry(dir: &Path, rel: &str, want: &Expected, both: bool) -> Line {
             line.note = Some(note.to_string());
         }
     }
-    let path = match safe_path(dir, rel) {
-        Ok(path) => path,
+    let file = match root.open_listed(rel) {
+        Ok(file) => file,
         Err((outcome, note)) => {
             line.outcome = outcome;
             line.note = Some(note);
             return line;
         }
     };
-    match hash_file(&path) {
+    match hash_file(file) {
         Ok(actual) => {
-            if line.outcome == Outcome::Ok && expected.as_deref() != Some(actual.as_str()) {
+            if line.outcome == Outcome::Ok && expected != Some(actual) {
                 line.outcome = Outcome::Failed;
             }
             line.actual = Some(actual);
         }
         Err(error) => {
             line.outcome = Outcome::Error;
-            line.note = Some(format!("{error:#}"));
+            line.note = Some(format!("cannot read the file: {error}"));
         }
     }
     line
 }
 
-/// Resolve a listed path inside `dir`, refusing anything that could leave it.
-fn safe_path(dir: &Path, rel: &str) -> std::result::Result<PathBuf, (Outcome, String)> {
-    let refuse = |why: &str| (Outcome::Error, why.to_string());
-    if rel.contains('\\') || rel.contains('\0') {
-        return Err(refuse("the path holds a backslash or NUL"));
-    }
-    let relative = Path::new(rel);
-    let mut path = dir.to_path_buf();
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => path.push(part),
-            Component::CurDir => {}
-            _ => return Err(refuse("the path is absolute or contains `..`")),
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(refuse("the path goes through a symbolic link"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err((Outcome::Missing, "no such file".to_string()));
-            }
-            Err(error) => return Err(refuse(&format!("cannot inspect the path: {error}"))),
-        }
-    }
-    if path == dir {
-        return Err(refuse("the path is empty"));
-    }
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        return Err(refuse("not a regular file"));
-    }
-    Ok(path)
+type Refusal = (Outcome, String);
+
+fn refuse(why: &str) -> Refusal {
+    (Outcome::Error, why.to_string())
 }
 
-fn hash_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("cannot open '{}'", path.display()))?;
+/// D-522: DIR, from which every listed path is opened.
+struct Root {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Root {
+    fn open(dir: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("cannot open '{}'", dir.display()))?;
+        Ok(Self { fd })
+    }
+
+    /// D-522 (P-V4): open `rel` one component at a time from DIR, each
+    /// without following a link, and check the opened file itself: there is
+    /// no window between a check and the open in which a link swapped in
+    /// could lead outside DIR.
+    fn open_listed(&self, rel: &[u8]) -> std::result::Result<File, Refusal> {
+        use rustix::fs::{Mode, OFlags};
+        let parts: Vec<&[u8]> = rel.split(|&b| b == b'/').collect();
+        let Some((last, dirs)) = parts.split_last() else {
+            return Err(refuse("the path is empty"));
+        };
+        let mut owned: Option<std::os::fd::OwnedFd> = None;
+        for part in dirs {
+            let at = owned.as_ref().unwrap_or(&self.fd);
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            match rustix::fs::openat(at, *part, flags, Mode::empty()) {
+                Ok(fd) => owned = Some(fd),
+                Err(error) => return Err(Self::why(at, part, error)),
+            }
+        }
+        let at = owned.as_ref().unwrap_or(&self.fd);
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match rustix::fs::openat(at, *last, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(error) => return Err(Self::why(at, last, error)),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => Ok(file),
+            Ok(_) => Err(refuse("not a regular file")),
+            Err(error) => Err(refuse(&format!("cannot inspect the path: {error}"))),
+        }
+    }
+
+    /// Why `part` under `at` could not be opened.
+    fn why(at: &std::os::fd::OwnedFd, part: &[u8], error: rustix::io::Errno) -> Refusal {
+        use rustix::fs::{AtFlags, FileType};
+        if error == rustix::io::Errno::NOENT {
+            return (Outcome::Missing, "no such file".to_string());
+        }
+        match rustix::fs::statat(at, part, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                refuse("the path goes through a symbolic link")
+            }
+            Ok(_) if error == rustix::io::Errno::NOTDIR => refuse("not a regular file"),
+            _ => refuse(&format!(
+                "cannot open the path: {}",
+                std::io::Error::from(error)
+            )),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Root {
+    fn open(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Each component is checked not to be a link before the file is
+    /// opened; without `openat` a link swapped in between is not detected.
+    fn open_listed(&self, rel: &[u8]) -> std::result::Result<File, Refusal> {
+        let mut path = self.dir.clone();
+        for part in rel.split(|&b| b == b'/') {
+            path.push(os_part(part).ok_or_else(|| refuse("the path is not UTF-8"))?);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(refuse("the path goes through a symbolic link"));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err((Outcome::Missing, "no such file".to_string()));
+                }
+                Err(error) => return Err(refuse(&format!("cannot inspect the path: {error}"))),
+            }
+        }
+        crate::util::open_regular_file(&path, false)
+            .map_err(|error| refuse(&format!("cannot open the path: {error}")))
+    }
+}
+
+fn hash_file(mut file: File) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("cannot read '{}'", path.display()))?;
+        let n = file.read(&mut buf)?;
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
             break;
         };
         hasher.update(chunk);
     }
-    Ok(hex(&hasher.finalize()))
+    Ok(hasher.finalize().into())
 }
 
-/// Every regular file and link under `dir`, as paths relative to `root`
-/// written with `/`, with a note for a link or an odd entry.
-fn walk(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    found: &mut Vec<(String, Option<String>)>,
-) -> Result<()> {
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("cannot list '{}'", dir.display()))?;
+/// What `--strict` found in DIR.
+enum Walked {
+    /// A path relative to DIR (`/`-separated), with a note for a link, a
+    /// directory too deep to search or anything else that is not a regular
+    /// file: every entry no list names fails `--strict`, not only files.
+    Entry(Vec<u8>, Option<String>),
+    /// A directory that could not be listed (D-522: reported, and the walk
+    /// goes on, so the lines already found are still printed).
+    Unreadable(Vec<u8>, String),
+}
+
+fn walk(dir: &Path, rel: &[u8], depth: usize, found: &mut Vec<Walked>) {
+    let shown = if rel.is_empty() { b"." } else { rel };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            found.push(Walked::Unreadable(
+                shown.to_vec(),
+                format!("cannot list the directory: {error}"),
+            ));
+            return;
+        }
+    };
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.with_context(|| format!("cannot list '{}'", dir.display()))?;
-        names.push(entry.path());
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(error) => {
+                found.push(Walked::Unreadable(
+                    shown.to_vec(),
+                    format!("cannot list the directory: {error}"),
+                ));
+                return;
+            }
+        }
     }
     names.sort();
-    for path in names {
-        let rel = path.strip_prefix(root).map_or_else(
-            |_| path.display().to_string(),
-            |p| {
-                p.components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            },
-        );
-        let meta = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("cannot inspect '{}'", path.display()))?;
+    for name in names {
+        let path = dir.join(&name);
+        let mut child = rel.to_vec();
+        if !child.is_empty() {
+            child.push(b'/');
+        }
+        child.extend_from_slice(&name_bytes(&name));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                found.push(Walked::Unreadable(
+                    child,
+                    format!("cannot inspect the path: {error}"),
+                ));
+                continue;
+            }
+        };
         if meta.file_type().is_symlink() {
-            found.push((rel, Some("a symbolic link".to_string())));
+            found.push(Walked::Entry(child, Some("a symbolic link".to_string())));
         } else if meta.is_dir() {
             if depth + 1 >= MAX_WALK_DEPTH {
-                found.push((rel, Some("a directory too deep to search".to_string())));
+                found.push(Walked::Entry(
+                    child,
+                    Some("a directory too deep to search".to_string()),
+                ));
             } else {
-                walk(root, &path, depth + 1, found)?;
+                walk(&path, &child, depth + 1, found);
             }
         } else if meta.is_file() {
-            found.push((rel, None));
+            found.push(Walked::Entry(child, None));
         } else {
-            found.push((rel, Some("not a regular file".to_string())));
+            found.push(Walked::Entry(child, Some("not a regular file".to_string())));
         }
     }
-    Ok(())
 }
 
-fn print_lines(args: &VerifyArgs, lines: &[Line]) -> i32 {
-    let count = |outcome| lines.iter().filter(|l| l.outcome == outcome).count();
-    let ok = count(Outcome::Ok);
-    let bad = lines.len() - ok;
-    for line in lines {
-        if line.outcome == Outcome::Ok && !args.verbose && !args.json {
-            continue;
+/// D-520: prints each line as it is decided and counts the outcomes, so no
+/// list of every result is kept.
+struct Printer {
+    json: bool,
+    verbose: bool,
+    counts: [usize; Outcome::ALL.len()],
+}
+
+impl Printer {
+    fn new(args: &VerifyArgs) -> Self {
+        Self {
+            json: args.json,
+            verbose: args.verbose,
+            counts: [0; Outcome::ALL.len()],
         }
-        if args.json {
+    }
+
+    fn count(&self, outcome: Outcome) -> usize {
+        Outcome::ALL
+            .iter()
+            .position(|o| *o == outcome)
+            .and_then(|i| self.counts.get(i).copied())
+            .unwrap_or(0)
+    }
+
+    fn print(&mut self, line: &Line) {
+        if let Some(slot) = Outcome::ALL
+            .iter()
+            .position(|o| *o == line.outcome)
+            .and_then(|i| self.counts.get_mut(i))
+        {
+            *slot += 1;
+        }
+        if line.outcome == Outcome::Ok && !self.verbose && !self.json {
+            return;
+        }
+        if self.json {
             let mut value = serde_json::json!({
                 "event": "file",
-                "path": line.path,
+                "path": String::from_utf8_lossy(&line.path),
                 "status": line.outcome.label(),
             });
             if let Some(obj) = value.as_object_mut() {
-                for (key, field) in [
-                    ("expected", &line.expected),
-                    ("actual", &line.actual),
-                    ("note", &line.note),
-                ] {
-                    if let Some(text) = field {
-                        obj.insert(key.into(), text.clone().into());
+                for (key, digest) in [("expected", &line.expected), ("actual", &line.actual)] {
+                    if let Some(digest) = digest {
+                        obj.insert(key.into(), hex(digest).into());
                     }
+                }
+                if let Some(note) = &line.note {
+                    obj.insert("note".into(), note.clone().into());
                 }
             }
             ui::out_line(format_args!("{value}"));
         } else {
             let label = line.outcome.label().to_ascii_uppercase();
+            let path = shown_path(&line.path);
             match &line.note {
-                Some(note) => ui::out_line(format_args!("{label}: {} ({note})", line.path)),
-                None => ui::out_line(format_args!("{label}: {}", line.path)),
+                Some(note) => ui::out_line(format_args!("{label}: {path} ({note})")),
+                None => ui::out_line(format_args!("{label}: {path}")),
             }
         }
     }
-    let summary = [
-        ("ok", ok),
-        ("failed", count(Outcome::Failed)),
-        ("missing", count(Outcome::Missing)),
-        ("inconsistent", count(Outcome::Inconsistent)),
-        ("unlisted", count(Outcome::Unlisted)),
-        ("error", count(Outcome::Error)),
-    ];
-    if args.json {
-        let mut value = serde_json::json!({ "event": "summary", "checked": lines.len() });
-        if let Some(obj) = value.as_object_mut() {
-            for (key, n) in summary {
-                obj.insert(key.into(), n.into());
+
+    fn finish(self) -> i32 {
+        let ok = self.count(Outcome::Ok);
+        let checked: usize = self.counts.iter().sum();
+        let bad = checked - ok;
+        if self.json {
+            let mut value = serde_json::json!({ "event": "summary", "checked": checked });
+            if let Some(obj) = value.as_object_mut() {
+                for outcome in Outcome::ALL {
+                    obj.insert(outcome.label().into(), self.count(outcome).into());
+                }
+                obj.insert("match".into(), (bad == 0).into());
             }
-            obj.insert("match".into(), (bad == 0).into());
-        }
-        ui::out_line(format_args!("{value}"));
-    } else {
-        let parts: Vec<String> = summary
-            .iter()
-            .filter(|(key, n)| *n > 0 || *key == "ok")
-            .map(|(key, n)| format!("{n} {key}"))
-            .collect();
-        let verdict = if bad == 0 {
-            "every file matches"
+            ui::out_line(format_args!("{value}"));
         } else {
-            "MISMATCH"
-        };
-        ui::out_line(format_args!("{verdict}: {}", parts.join(", ")));
+            let parts: Vec<String> = Outcome::ALL
+                .iter()
+                .map(|&o| (o, self.count(o)))
+                .filter(|&(o, n)| n > 0 || o == Outcome::Ok)
+                .map(|(o, n)| format!("{n} {}", o.label()))
+                .collect();
+            let verdict = if bad == 0 {
+                "every file matches"
+            } else {
+                "MISMATCH"
+            };
+            ui::out_line(format_args!("{verdict}: {}", parts.join(", ")));
+        }
+        if bad == 0 {
+            0
+        } else {
+            VERIFY_MISMATCH_EXIT
+        }
     }
-    if bad == 0 {
-        0
-    } else {
-        VERIFY_MISMATCH_EXIT
+}
+
+/// A path for a text line: escaped like `sha256sum` (`\\`, `\n`, `\r`) when
+/// it holds one of those, so one file is always one line; other bytes that
+/// are not UTF-8 show as U+FFFD.
+fn shown_path(path: &[u8]) -> String {
+    let text = String::from_utf8_lossy(path);
+    if !text.contains(['\\', '\n', '\r']) {
+        return text.into_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d521_listed_form_is_relative_and_normal() {
+        assert_eq!(listed_form(b"./a/./b").unwrap(), b"a/b");
+        assert_eq!(listed_form(b"a//b/").unwrap(), b"a/b");
+        for bad in [&b"/etc/passwd"[..], b"../x", b"a/../b", b".", b"", b"a\0b"] {
+            assert!(listed_form(bad).is_err(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            assert!(listed_form(b"C:evil.bin").is_err());
+            assert!(listed_form(b"a\\b").is_err());
+        } else {
+            assert_eq!(listed_form(b"back\\slash").unwrap(), b"back\\slash");
+            assert_eq!(listed_form(b"C:evil.bin").unwrap(), b"C:evil.bin");
+        }
+    }
+
+    #[test]
+    fn d521_gnu_escaped_lines_are_decoded() {
+        let digest = "ab".repeat(32);
+        let line = format!("\\{digest}  back\\\\slash\\nname");
+        let (_, name) = parse_manifest_line(line.as_bytes()).unwrap();
+        assert_eq!(name, b"back\\slash\nname");
+        let plain = format!("{digest}  back\\slash");
+        assert_eq!(
+            parse_manifest_line(plain.as_bytes()).unwrap().1,
+            b"back\\slash"
+        );
+        let unknown = format!("\\{digest}  bad\\tescape");
+        assert!(parse_manifest_line(unknown.as_bytes()).is_none());
+        assert_eq!(shown_path(b"a\\b\nc"), "a\\\\b\\nc");
+    }
+
+    #[test]
+    fn d522_an_unlistable_directory_is_one_error_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let mut found = Vec::new();
+        walk(&file, b"sub", 0, &mut found);
+        assert!(matches!(&found[..], [Walked::Unreadable(rel, _)] if rel == b"sub"));
     }
 }

@@ -221,6 +221,16 @@ fn source_changed_warning(data: &CarvedData, rel_path: &str, digest: &str) -> Wa
 
 fn validity_reason_code(data: &CarvedData) -> String {
     if let Some(custom) = &data.custom {
+        // D-501: a later check that failed (an unreadable region under the
+        // carve) is why the validity was lowered, so it is the reason; the
+        // custom pass's own reason would contradict the lowered validity.
+        if let Some(check) = data
+            .validation_checks
+            .iter()
+            .find(|check| check.ok == Some(false) && check.name != "footer")
+        {
+            return format!("failed_check:{}", check.name);
+        }
         return custom.reason.into();
     }
     if data.join.as_ref().is_some_and(|join| !join.unique) {

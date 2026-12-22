@@ -733,18 +733,65 @@ def case_x08(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
     desc_off = 1 * 512
     file_data[desc_off:desc_off + len(desc)] = desc
     img.write_bytes(file_data)
+    if not hasattr(os, "wait4"):
+        return "SKIP: peak RSS needs os.wait4 (Unix)"
+    # D-568: the child's peak RSS comes from wait4, so the scenario can pass;
+    # before, it could only SKIP or fail on time.
     start = time.monotonic()
-    res = run_cmd([str(lazare), "info", str(img), "--json"], timeout=30)
+    code, peak_mib = run_peak_rss([str(lazare), "info", str(img), "--json"], timeout=30)
     elapsed = time.monotonic() - start
-    if res.proc.returncode < 0:
-        return f"killed by signal {-res.proc.returncode} in {elapsed:.2f}s"
-    # After fix, should be fast and bounded; before fix can be >500MB RSS (can't easily measure here)
-    # Use time as proxy: large table multiplication is slow to allocate+zero
+    if code < 0:
+        return f"killed by signal {-code} in {elapsed:.2f}s"
     if elapsed > 5:
         return f"took {elapsed:.2f}s (possible unbounded table allocation)"
-    # Even if fast, we should flag if it accepted absurd layout; hard to assert without RSS.
-    # Return SKIP-like message? No, better report observation.
-    return "SKIP: completed quickly; RSS not measured in this repro (needs RSS harness)"
+    if peak_mib > X08_MAX_RSS_MIB:
+        return f"peak RSS {peak_mib:.1f} MiB > {X08_MAX_RSS_MIB} MiB (unbounded grain tables)"
+    return ""
+
+
+# D-568: 128 grain directory entries that all name one 512-entry table; one
+# copy per entry would need hundreds of MiB.
+X08_MAX_RSS_MIB = 128
+
+
+# The child is started by a fresh helper interpreter, not by this process:
+# on Linux a child's ru_maxrss keeps the resident size of the process it was
+# forked from, and by X08 this runner has grown past the X08 limit itself, so
+# a direct wait4 measured the runner, not Lazare.
+_PEAK_RSS_HELPER = """
+import os, subprocess, sys, time
+timeout = float(sys.argv[1])
+proc = subprocess.Popen(sys.argv[2:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.monotonic() + timeout
+while True:
+    pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+    if pid == proc.pid:
+        break
+    if time.monotonic() > deadline:
+        proc.kill()
+        os.wait4(proc.pid, 0)
+        print("timeout")
+        sys.exit(0)
+    time.sleep(0.01)
+print(os.waitstatus_to_exitcode(status), usage.ru_maxrss)
+"""
+
+
+def run_peak_rss(cmd: list[str], timeout: int = 60) -> tuple[int, float]:
+    """Run `cmd` with its output discarded; return (exit code, peak RSS MiB).
+
+    A negative exit code is the signal that ended the child. The peak comes
+    from wait4's ru_maxrss (KiB on Linux, bytes on macOS), read by a small
+    helper process so this runner's own size is not part of it.
+    """
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", _PEAK_RSS_HELPER, str(timeout), *cmd],
+        capture_output=True, text=True, timeout=timeout + 30, check=True,
+    ).stdout.split()
+    if out == ["timeout"]:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    scale = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return int(out[0]), int(out[1]) / scale
 
 
 def case_x10(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
@@ -2066,7 +2113,24 @@ def main() -> int:
         action="store_true",
         help="treat SKIP results as failures (default: SKIP is not a failure)",
     )
+    parser.add_argument(
+        "--allow-skip",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="with --require-all, a SKIP of this scenario is still allowed (repeatable)",
+    )
+    parser.add_argument(
+        "--skip-log",
+        type=Path,
+        default=None,
+        help="append one `ID reason` line per skipped scenario to this file",
+    )
     args = parser.parse_args()
+    known = {ident for ident, _, _ in CASES}
+    unknown = sorted(set(args.allow_skip) - known)
+    if unknown:
+        raise SystemExit(f"--allow-skip names unknown scenario(s): {', '.join(unknown)}")
 
     global FAT32_IMAGE, HOOKS_LAZARE
     FAT32_IMAGE = args.fat32_image.resolve() if args.fat32_image else None
@@ -2082,7 +2146,11 @@ def main() -> int:
     if not corpus.is_dir():
         raise SystemExit(f"corpus not found: {corpus}")
     xfail: set[str] = set()
-    if args.xfail and args.xfail.is_file():
+    # D-568: a named xfail list that is missing would silently turn off the
+    # XFAIL/XPASS accounting, so it is an error.
+    if args.xfail and not args.xfail.is_file():
+        raise SystemExit(f"xfail list not found: {args.xfail}")
+    if args.xfail:
         xfail = {
             line.split()[0]
             for line in args.xfail.read_text().splitlines()
@@ -2112,12 +2180,16 @@ def main() -> int:
             error = f"error: {exc}"
         expected_fail = ident in xfail
         if error and error.startswith("SKIP"):
-            if args.require_all:
+            if args.require_all and ident not in args.allow_skip:
                 failures += 1
                 print(f"FAIL  {ident:<4} {title}: {error}")
             else:
                 skips += 1
                 print(f"SKIP  {ident:<4} {title}: {error}")
+                if args.skip_log:
+                    reason = " ".join(error.split(":", 1)[-1].split())
+                    with args.skip_log.open("a", encoding="utf-8") as log:
+                        log.write(f"{ident} {reason}\n")
         elif error:
             if expected_fail:
                 print(f"XFAIL {ident:<4} {title}: {error}")

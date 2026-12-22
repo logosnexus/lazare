@@ -1,18 +1,16 @@
 # P0.7 performance thresholds (committed before enabling G8).
 # Absolute thresholds are generous for CI; relative regressions checked separately.
+#
+# D-567: scripts/perf_gate.py evaluates every key here (max_seconds,
+# max_rss_mib from wait4, max_regression_ratio against
+# baseline-0.0.2.json, xfail) and refuses a scenario or key it does not
+# implement. The s10 and x04 tables and rand64m's baseline_seconds were never
+# read and are removed; the PDF %%EOF case of x04 is covered by X04 in
+# scripts/review_repro.py.
 
 [scenarios.s9_4m]
 max_seconds = 3.0
 max_rss_mib = 256
 
-[scenarios.s10]
-max_seconds = 3.0
-max_rss_mib = 256
-
 [scenarios.rand64m]
 max_regression_ratio = 1.10
-baseline_seconds = 0.03
-
-[scenarios.x04]
-max_seconds = 1.0
-xfail = true  # H-07 reproduced; remove when fixed

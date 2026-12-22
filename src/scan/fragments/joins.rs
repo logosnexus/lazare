@@ -134,39 +134,45 @@ fn push_png_join(
 ///
 /// D-314: the head is charged to the pool for as long as the joins use it;
 /// when the pool cannot hold it now, the CRC oracle is not tried for this head.
-fn png_crc_head<'a>(ctx: &CandidateJoinsCtx<'a>) -> Option<(PngCrcGap, Vec<u8>, BudgetGuard<'a>)> {
+///
+/// D-507 (review R4): the head is charged before it is allocated, so an
+/// allocator that still refuses it ends the scan (D-346) instead of
+/// passing the oracle over without a word.
+fn png_crc_head<'a>(
+    ctx: &CandidateJoinsCtx<'a>,
+) -> Result<Option<(PngCrcGap, Vec<u8>, BudgetGuard<'a>)>> {
     let Ok(cluster) = usize::try_from(ctx.fs.cluster_size) else {
-        return None;
+        return Ok(None);
     };
     if cluster == 0 {
-        return None;
+        return Ok(None);
     }
     let full_span = ctx.cand.extent_end.saturating_sub(ctx.cand.offset);
     let head_span = ctx.opts.max_size.min(full_span);
     let cap = png_oracle_cap(ctx.budget).min(head_span).max(16);
     let Ok(head_len) = usize::try_from(cap) else {
-        return None;
+        return Ok(None);
     };
     if head_len < 16 || !range_covered(ctx.extents, ctx.cand.offset, ctx.cand.offset + cap) {
-        return None;
+        return Ok(None);
     }
     if !ctx
         .budget
         .try_reserve(cap, "reading a PNG head for CRC joins")
-        .ok()?
+        .unwrap_or(false)
     {
-        return None;
+        return Ok(None);
     }
     let guard = BudgetGuard::assume(ctx.budget, cap);
     let mut head = Vec::new();
     if head.try_reserve_exact(head_len).is_err() {
-        return None;
+        return Err(AllocationFailed("cannot allocate a PNG head for CRC joins".into()).into());
     }
     head.resize(head_len, 0u8);
     if read_exact_at(ctx.source, &mut head, ctx.cand.offset).is_err() {
-        return None;
+        return Ok(None);
     }
-    png_first_crc_gap(&head, head.len()).map(|gap| (gap, head, guard))
+    Ok(png_first_crc_gap(&head, head.len()).map(|gap| (gap, head, guard)))
 }
 
 struct PngBrokenSpec<'a> {
@@ -184,12 +190,12 @@ fn png_broken_joins(
     out: &mut Vec<FragmentJoin>,
     seen: &mut HashSet<(u64, u64, u64)>,
     limit: usize,
-) {
+) -> Result<()> {
     if spec.chunk_len > PNG_ORACLE_CHUNK_CAP {
-        return;
+        return Ok(());
     }
     let Ok(cluster) = usize::try_from(ctx.fs.cluster_size) else {
-        return;
+        return Ok(());
     };
     let chunk_data_end = spec.data_start.saturating_add(spec.chunk_len);
     // The split may fall inside the chunk data *or* inside its four trailing
@@ -198,6 +204,28 @@ fn png_broken_joins(
     let chunk_end = chunk_data_end.saturating_add(4);
     let first_rel = spec.data_start.div_ceil(cluster).saturating_mul(cluster);
     let last_rel = chunk_end.min(spec.head.len()) / cluster * cluster;
+    // D-504 (review N-S3): one tail buffer, charged to `--max-memory`, serves
+    // every cut and gap. The longest tail is the first cut's; when the pool
+    // cannot hold it now, the CRC oracle is not tried for this head (D-314).
+    let longest = chunk_end
+        .saturating_sub(first_rel.max(spec.data_start))
+        .min(PNG_ORACLE_CHUNK_CAP.saturating_add(4));
+    let Ok(longest_u64) = u64::try_from(longest) else {
+        return Ok(());
+    };
+    if !ctx
+        .budget
+        .try_reserve(longest_u64, "reading PNG tails for CRC joins")
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let _tail_guard = BudgetGuard::assume(ctx.budget, longest_u64);
+    let mut tail_buf: Vec<u8> = Vec::new();
+    if tail_buf.try_reserve_exact(longest).is_err() {
+        return Err(AllocationFailed("cannot allocate PNG tails for CRC joins".into()).into());
+    }
+    tail_buf.resize(longest, 0u8);
     let mut cut_rel = first_rel;
     let mut cuts = 0usize;
     while cut_rel <= last_rel && cuts < PNG_ORACLE_CUT_CAP {
@@ -207,8 +235,9 @@ fn png_broken_joins(
             let suffix_len = chunk_data_end.saturating_sub(cut_rel);
             let crc_rel = chunk_end.saturating_sub(cut_rel);
             for gap in 1..=ctx.opts.max_gap {
-                if ctx.stop.check() || out.len() >= limit {
-                    return;
+                // D-504: the fragment stage's deadline also ends this loop.
+                if ctx.stop.check() || out.len() >= limit || Instant::now() >= ctx.frag_deadline {
+                    return Ok(());
                 }
                 let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
                     break;
@@ -239,10 +268,13 @@ fn png_broken_joins(
                 {
                     continue;
                 }
-                let mut tail = vec![0u8; need];
-                if read_exact_at(ctx.source, &mut tail, tail_start).is_err() {
+                let Some(tail) = tail_buf.get_mut(..need) else {
+                    continue;
+                };
+                if read_exact_at(ctx.source, tail, tail_start).is_err() {
                     continue;
                 }
+                let tail: &[u8] = tail;
                 let Some(stored) = spec.stored_crc.or_else(|| {
                     tail.get(suffix_len..crc_rel)
                         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
@@ -265,6 +297,7 @@ fn png_broken_joins(
         };
         cut_rel = next;
     }
+    Ok(())
 }
 
 fn png_boundary_joins(
@@ -337,16 +370,16 @@ fn png_boundary_joins(
     }
 }
 
-fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<FragmentJoin> {
+fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Result<Vec<FragmentJoin>> {
     let mut out = Vec::new();
     if ctx.cand.kind != FileType::Png
         || footers.is_empty()
         || ctx.opts.validate != ValidationMode::Decode
     {
-        return out;
+        return Ok(out);
     }
-    let Some((gap_kind, head, _head_guard)) = png_crc_head(ctx) else {
-        return out;
+    let Some((gap_kind, head, _head_guard)) = png_crc_head(ctx)? else {
+        return Ok(out);
     };
     let limit = ctx.opts.max_frag_candidates.saturating_mul(2).max(64);
     let mut seen: HashSet<(u64, u64, u64)> = HashSet::new();
@@ -369,12 +402,12 @@ fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<FragmentJo
             &mut out,
             &mut seen,
             limit,
-        ),
+        )?,
         PngCrcGap::Boundary { last_chunk_end } => {
-            png_boundary_joins(ctx, footers, last_chunk_end, &mut out, &mut seen, limit)
+            png_boundary_joins(ctx, footers, last_chunk_end, &mut out, &mut seen, limit);
         }
     }
-    out
+    Ok(out)
 }
 
 /// H-39: keep only the best `limit` filler joins by [`join_rank`]. This is
@@ -565,10 +598,13 @@ fn declared_gap_joins(
     }
 }
 
-fn filler_candidate_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<FragmentJoin> {
+fn filler_candidate_joins(
+    ctx: &CandidateJoinsCtx<'_>,
+    footers: &[u64],
+) -> Result<Vec<FragmentJoin>> {
     let mut joins = Vec::new();
     if ctx.fs.cluster_size == 0 || !is_cluster_boundary(ctx.cand.offset, ctx.fs) {
-        return joins;
+        return Ok(joins);
     }
     // H-39: the same tail start is probed once per footer that can follow it.
     // A bounded memo avoids millions of identical 32-byte reads without
@@ -583,7 +619,7 @@ fn filler_candidate_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<F
     let max_tail_clusters = (ctx.opts.max_size / ctx.fs.cluster_size).max(1);
     let join_pool_limit = ctx.opts.max_frag_candidates.max(1);
     let mut pool: BinaryHeap<RankedJoin> = BinaryHeap::with_capacity(join_pool_limit);
-    let (flags, _flags_permit) = ctx.gap_flags.borrow_mut().flags(ctx, base, head_span);
+    let (flags, _flags_permit) = ctx.gap_flags.borrow_mut().flags(ctx, base, head_span)?;
 
     let mut checked = 0u64;
     for &footer_end in footers {
@@ -654,19 +690,24 @@ fn filler_candidate_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<F
     // The pool holds the best prefix in heap order; sort it back into the
     // deterministic rank order the join attempt pass consumes.
     joins.sort_by_key(join_rank);
-    joins
+    Ok(joins)
 }
 
-pub(super) fn candidate_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Vec<FragmentJoin> {
+/// D-507 (review R4): an allocation refused after its charge is an error
+/// that ends the scan, not an empty list of joins.
+pub(super) fn candidate_joins(
+    ctx: &CandidateJoinsCtx<'_>,
+    footers: &[u64],
+) -> Result<Vec<FragmentJoin>> {
     if ctx.fs.cluster_size == 0 || !is_cluster_boundary(ctx.cand.offset, ctx.fs) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut joins = filler_candidate_joins(ctx, footers);
+    let mut joins = filler_candidate_joins(ctx, footers)?;
     if ctx.opts.fragment_recovery {
         // H-30: high-entropy gaps are outside the original filler/header
         // classes but are explained by a PNG chunk CRC. These candidates are
         // ranked ahead of the weaker local signals above.
-        joins.extend(png_crc_joins(ctx, footers));
+        joins.extend(png_crc_joins(ctx, footers)?);
     }
     // A real split leaves filler (or another file's header) in the gap, while
     // a footer-only splice cuts ordinary bytes out of one contiguous file.
@@ -674,7 +715,7 @@ pub(super) fn candidate_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> V
     // the deterministic work-unit budget reaches the real split.
     joins.sort_by_key(join_rank);
     joins.truncate(ctx.opts.max_frag_candidates);
-    joins
+    Ok(joins)
 }
 
 /// Cheap rejection before the expensive head probe: if no footer can possibly

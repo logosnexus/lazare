@@ -559,3 +559,36 @@ fn the_cli_saves_and_resumes_a_session() {
     let ((code, _, err), _) = run("o4", &["--save-session", "again.session"]);
     assert_eq!(code, 0, "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn d525_a_fifo_session_or_config_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("card.img"), image()).unwrap();
+    for name in ["s.fifo", "c.fifo"] {
+        assert!(Command::new("mkfifo")
+            .arg(dir.path().join(name))
+            .status()
+            .unwrap()
+            .success());
+    }
+    let started = std::time::Instant::now();
+    let (code, _, err) = lazare(
+        dir.path(),
+        &[
+            "scan", "card.img", "-o", "o1", "--no-fs", "--resume", "s.fifo",
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
+    let (code, _, err) = lazare(
+        dir.path(),
+        &["scan", "card.img", "-o", "o2", "--config", "c.fifo"],
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "a FIFO blocked"
+    );
+}

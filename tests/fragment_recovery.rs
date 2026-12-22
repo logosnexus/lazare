@@ -572,10 +572,31 @@ fn h30_ambiguous_png_crc_joins_are_suspect() {
         .iter()
         .find(|f| f.source == lazare::scan::file_source::JOINED)
         .expect("a splice must still be reported");
+    // D-576: the alternatives and the demotion are separate promises; a
+    // regression that kept one and dropped the other passed the old `||`.
     assert!(
-        joined.join_alternatives.is_some() || joined.validity == Validity::Suspect,
-        "an ambiguous join must expose alternatives or suspect validity"
+        joined.join_alternatives.is_some(),
+        "an ambiguous join must expose its alternatives: {joined:#?}"
     );
+    assert_eq!(
+        joined.validity,
+        Validity::Suspect,
+        "an ambiguous join must be suspect"
+    );
+}
+
+/// D-576: the shared PNG fixture refuses a cluster it cannot fill instead of
+/// underflowing (clusters 57 to 64 used to pass its checked chain).
+#[test]
+#[should_panic(expected = "cluster is large enough for the PNG fixture")]
+fn d576_png_split_fixture_refuses_a_cluster_below_65() {
+    let _ = png_with_cluster_split(60);
+}
+
+#[test]
+fn d576_png_split_fixture_accepts_its_smallest_cluster() {
+    let png = png_with_cluster_split(65);
+    assert!(png.len() > 65 + 16);
 }
 
 #[cfg(feature = "fuzzing")]
