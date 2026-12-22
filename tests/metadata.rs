@@ -2911,3 +2911,46 @@ fn d604_fat32_root_beyond_the_readable_image_names_the_cause() {
     assert!(text.contains("beyond the readable image"), "{text}");
     assert!(!text.contains("marked free"), "{text}");
 }
+
+#[path = "../fuzz/fuzz_targets/common.rs"]
+mod fuzz_common;
+
+/// D-608 (review 2026-12-22, S18): the `ntfs_mft` fuzz target put its input
+/// at byte 4096 while its boot sector puts `$MFT` at byte 512, so record 0
+/// read as zeros and every input stopped at "$MFT record 0 has bad
+/// signature". The committed seeds that start with `FILE` now reach the
+/// record parser.
+#[test]
+fn d608_ntfs_mft_fuzz_seeds_reach_the_record_parser() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/ntfs_mft");
+    let mut reached = 0;
+    let mut seeds = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let seed = fs::read(entry.unwrap().path()).unwrap();
+        if !seed.starts_with(b"FILE") {
+            continue;
+        }
+        seeds += 1;
+        let image = fuzz_common::ntfs_image(&seed);
+        assert_eq!(&image[fuzz_common::NTFS_MFT_OFFSET..][..4], b"FILE");
+        let src = fuzz_common::MemSource::new(image);
+        let result = lazare::fs::probe(&src, 0, src.len(), None, None);
+        let text = match &result {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        let stopped = [
+            "record 0 has bad signature",
+            "cannot read $MFT record 0",
+            "is outside the volume",
+        ];
+        if !stopped.iter().any(|s| text.contains(s)) {
+            reached += 1;
+        }
+    }
+    assert!(seeds > 0, "no FILE seed in the corpus");
+    assert_eq!(
+        reached, seeds,
+        "seeds that stopped before the record parser"
+    );
+}
