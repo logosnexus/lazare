@@ -773,6 +773,21 @@ impl ScanArgs {
                 "--no-fs is incompatible with --mode unallocated/allocated".to_string(),
             ));
         }
+        // D-651: `--no-fs` scans the whole image, so a volume choice would be
+        // silently ignored.
+        if self.no_fs && (self.offset.is_some() || self.partition.is_some()) {
+            let flag = if self.offset.is_some() {
+                "--offset"
+            } else {
+                "--partition"
+            };
+            return Err((
+                ArgumentConflict,
+                format!(
+                    "--no-fs scans the whole image as raw bytes and cannot be used with {flag}"
+                ),
+            ));
+        }
         for method in &self.recover {
             if self.no_fs && method.needs_filesystem() {
                 return Err((

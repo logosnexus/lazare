@@ -167,7 +167,8 @@ names.
 | `allocated` | The complement of the free extents | Auditing files that still exist |
 
 `--no-fs` skips filesystem detection entirely, so the whole image is scanned
-raw; it cannot be combined with `--mode unallocated` or `--mode allocated`.
+raw; it cannot be combined with `--mode unallocated`, `--mode allocated`,
+`--offset` or `--partition`.
 `--offset BYTES` forces the boot-sector offset of a volume that detection
 misses.
 

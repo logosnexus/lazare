@@ -1316,3 +1316,26 @@ fn d650_a_report_cannot_replace_a_carved_file() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(fs::read(&carved_path).unwrap(), before);
 }
+
+/// D-651: `--no-fs` with `--offset` or `--partition` is a usage error
+/// instead of scanning the whole image and ignoring the volume choice.
+#[test]
+fn d651_no_fs_conflicts_with_a_volume_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("out");
+    for extra in [["--offset", "4"], ["--partition", "1"]] {
+        let mut list = vec![
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--no-fs",
+        ];
+        list.extend_from_slice(&extra);
+        let out = run(&list);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(extra[0]), "{}", stderr(&out));
+        assert!(!out_dir.exists());
+    }
+}
