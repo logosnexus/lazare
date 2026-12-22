@@ -2954,3 +2954,72 @@ fn d608_ntfs_mft_fuzz_seeds_reach_the_record_parser() {
         "seeds that stopped before the record parser"
     );
 }
+
+/// D-605 (review 2026-12-22, S3): one `$MFT` record may hold 4096 runs, each
+/// kept as a piece, and the scan budget counted records, so 4096 entries
+/// could retain about 1 GiB of pieces outside `--max-memory`. The pieces
+/// one scan keeps now come out of `max_work_bytes` (within `--max-memory`):
+/// the entry that reaches the budget keeps the pieces that fit, marked as
+/// truncated, and the records after it are counted as unscanned.
+#[test]
+fn d605_ntfs_pieces_kept_by_one_scan_are_bounded() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    let mut runs = runlist(1, 100);
+    for _ in 1..8 {
+        runs.extend(runlist(1, 2));
+    }
+    runs.push(0);
+    let size = 8 * CLUSTER as u64;
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("fragments.png")),
+            nonresident_attr(0x80, &runs, size, 0),
+        ],
+        false,
+    );
+    insert_mft_record(
+        &mut image,
+        9,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("after.png")),
+            resident_attr(0x80, &payload),
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let run = |limits: &lazare::fs::MetadataLimits| {
+        lazare::fs::ntfs::deleted_entries(&ctx, image.get(..512).unwrap(), limits).unwrap()
+    };
+    let named = |deleted: &lazare::fs::DeletedEntries, name: &str| {
+        deleted
+            .entries
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .cloned()
+    };
+
+    let full = run(&DEFAULT_METADATA_LIMITS);
+    assert_eq!(named(&full, "fragments.png").unwrap().pieces.len(), 8);
+    assert!(named(&full, "after.png").is_some());
+
+    let mut tight = DEFAULT_METADATA_LIMITS;
+    tight.max_work_bytes = 3 * std::mem::size_of::<lazare::fs::MetadataPiece>() as u64;
+    let cut = run(&tight);
+    let entry = named(&cut, "fragments.png").expect("the entry keeps what fits");
+    assert_eq!(entry.pieces.len(), 3);
+    assert!(
+        entry.notes.iter().any(|n| n == "truncated_by_limits"),
+        "{entry:?}"
+    );
+    assert_eq!(entry.clipped_from, Some(size));
+    assert!(named(&cut, "after.png").is_none());
+    assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
+}

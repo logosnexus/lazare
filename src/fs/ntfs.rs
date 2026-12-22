@@ -1206,6 +1206,8 @@ struct NtfsRunSpecCtx<'a, 'b> {
     bitmap: Option<&'a [u8]>,
     limits: &'a MetadataLimits,
     volume_end: u64,
+    /// D-605: most pieces this entry may hold.
+    pieces_left: u64,
 }
 
 fn ntfs_nonresident_pieces(
@@ -1246,6 +1248,12 @@ fn ntfs_nonresident_pieces(
         let declared = raw_len.min(data.data_size.saturating_sub(offset));
         if declared == 0 {
             continue;
+        }
+        // D-605: the pieces kept by one scan are bounded as a whole; the
+        // entry keeps the prefix that fits, as at the per-entry byte cap.
+        if entry.pieces.len() as u64 >= spec.pieces_left {
+            clipped = true;
+            break;
         }
         // D-151: keep the prefix the per-entry cap allows. The file used to be
         // dropped whole, with nothing but an anonymous counter to show for it.
@@ -1355,7 +1363,14 @@ struct MftScan<'a, 'b> {
     /// `max_mft_scan_bytes`, so extension records cannot multiply the I/O
     /// of one scan.
     extra_reads: std::cell::Cell<u64>,
+    /// D-605: pieces the entries this scan keeps may still hold, from
+    /// `max_work_bytes` (itself within `--max-memory`); shared with the
+    /// snapshot scans of the history pass.
+    pieces_left: std::cell::Cell<u64>,
 }
+
+/// D-605: what one kept [`MetadataPiece`] costs against the piece budget.
+const PIECE_COST: u64 = std::mem::size_of::<MetadataPiece>() as u64;
 
 impl MftScan<'_, '_> {
     /// D-252: take `bytes` from the extension-read budget.
@@ -1622,6 +1637,21 @@ struct RecordSpec {
 
 /// Build the deleted entry for one fixed-up record image.
 fn record_entry(scan: &MftScan<'_, '_>, rec: &[u8], spec: &RecordSpec) -> Result<RecordOutcome> {
+    let outcome = build_record_entry(scan, rec, spec)?;
+    // D-605: an entry that is kept takes its pieces from the scan's budget.
+    if let RecordOutcome::Entry(entry) = &outcome {
+        let used = entry.pieces.len() as u64;
+        scan.pieces_left
+            .set(scan.pieces_left.get().saturating_sub(used));
+    }
+    Ok(outcome)
+}
+
+fn build_record_entry(
+    scan: &MftScan<'_, '_>,
+    rec: &[u8],
+    spec: &RecordSpec,
+) -> Result<RecordOutcome> {
     let limits = scan.limits;
     let geom = &scan.geom;
     let index = spec.index;
@@ -1684,6 +1714,7 @@ fn record_entry(scan: &MftScan<'_, '_>, rec: &[u8], spec: &RecordSpec) -> Result
         bitmap: scan.bitmap.as_deref(),
         limits,
         volume_end: scan.volume_end,
+        pieces_left: scan.pieces_left.get(),
     };
     let (head, head_unreadable) = ntfs_nonresident_pieces(&run_spec, data, &mut entry)?;
     if entry.pieces.is_empty() {
@@ -1731,7 +1762,8 @@ pub fn deleted_entries(
                 .saturating_add(scan_records.saturating_sub(index));
             break;
         }
-        if out.len() >= limits.max_entries {
+        // D-605: so are the records left once the piece budget is spent.
+        if out.len() >= limits.max_entries || record_scan.pieces_left.get() == 0 {
             // D-210 (Low 5): the records left at the entry limit are
             // unscanned too, so the run warns instead of stopping silently.
             scan.mft_unscanned = scan
@@ -1808,6 +1840,7 @@ fn open_mft_scan<'a, 'b>(
             source_name,
             include_in_use: false,
             extra_reads: std::cell::Cell::new(limits.max_mft_scan_bytes),
+            pieces_left: std::cell::Cell::new(limits.max_work_bytes / PIECE_COST),
         },
         scan_records,
     ))
