@@ -131,10 +131,23 @@ impl MetaIndex {
         Self { ranges }
     }
 
-    /// Ranges that start in `[first, end)`.
+    /// Ranges that overlap `[first, end)`.
+    ///
+    /// D-582: a range that starts in an earlier group and runs into this one
+    /// is included too. Usable ranges never overlap (D-471), so only the
+    /// range just before the first one starting in `[first, end)` can.
     fn within(&self, first: u64, end: u64) -> &[(u64, u64)] {
-        let from = self.ranges.partition_point(|r| r.0 < first);
+        let mut from = self.ranges.partition_point(|r| r.0 < first);
         let to = self.ranges.partition_point(|r| r.0 < end);
+        if let Some(before) = from.checked_sub(1) {
+            if self
+                .ranges
+                .get(before)
+                .is_some_and(|r| r.0.saturating_add(r.1) > first)
+            {
+                from = before;
+            }
+        }
         self.ranges.get(from..to).unwrap_or(&[])
     }
 }
@@ -351,6 +364,7 @@ fn bitmap_consistent(sb: &Superblock, meta: &MetaIndex, group: u64, bitmap: &[u8
     }
     meta.within(first, end).iter().all(|&(start, len)| {
         let last = start.saturating_add(len).min(end);
+        let start = start.max(first);
         let (from, to) = ((start - first) / bpc, (last - first).div_ceil(bpc));
         (from..to.min(clusters)).all(|c| bit_set(bitmap, c))
     })

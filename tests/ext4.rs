@@ -886,3 +886,61 @@ fn d580_the_inode_table_scan_reads_each_block_once() {
     assert!(scan.mft_unscanned > 0, "{scan:?}");
     assert!(reads - base <= 64, "{} reads for 256 inodes", reads - base);
 }
+
+#[test]
+fn d582_a_metadata_range_running_into_the_next_group_must_be_marked_there() {
+    // ext4_uninit (flex_bg, metadata_csum, 64-byte descriptors, groups of
+    // 2048 blocks): group 3's inode table (128 blocks) is moved to blocks
+    // 2000-2127, which run from the end of group 0 into group 1. Group 0's
+    // bitmap is made to mark its part; group 1's does not mark 2113-2127,
+    // so group 1's bitmap is no longer trusted and those blocks are not
+    // called free.
+    let mut bytes = image("ext4_uninit");
+    let block = 4096usize;
+    let uuid = bytes[1024 + 0x68..1024 + 0x78].to_vec();
+    let seed = crc32c_raw(!0, &uuid);
+    let desc_at = |group: usize| block + group * 64;
+    let reseal_desc = |bytes: &mut [u8], group: usize| {
+        let at = desc_at(group);
+        let d = &bytes[at..at + 64];
+        let crc = crc32c_raw(seed, &(group as u32).to_le_bytes());
+        let crc = crc32c_raw(crc32c_raw(crc32c_raw(crc, &d[..0x1E]), &[0, 0]), &d[0x20..]);
+        bytes[at + 0x1E..at + 0x20].copy_from_slice(&((crc & 0xFFFF) as u16).to_le_bytes());
+    };
+    // The descriptors' checksums are computed as the test expects.
+    for group in 0..4 {
+        let before = bytes[desc_at(group) + 0x1E..desc_at(group) + 0x20].to_vec();
+        reseal_desc(&mut bytes, group);
+        assert_eq!(
+            bytes[desc_at(group) + 0x1E..desc_at(group) + 0x20],
+            before[..]
+        );
+    }
+    // Group 0's block bitmap (block 65) marks blocks 2000-2047 in use.
+    let bitmap = 65 * block;
+    bytes[bitmap + 250..bitmap + 256].fill(0xFF);
+    let sum = crc32c_raw(seed, &bytes[bitmap..bitmap + 2048 / 8]);
+    let d0 = desc_at(0);
+    bytes[d0 + 0x18..d0 + 0x1A].copy_from_slice(&((sum & 0xFFFF) as u16).to_le_bytes());
+    bytes[d0 + 0x38..d0 + 0x3A].copy_from_slice(&((sum >> 16) as u16).to_le_bytes());
+    reseal_desc(&mut bytes, 0);
+    let d3 = desc_at(3);
+    assert_eq!(&bytes[d3 + 0x08..d3 + 0x0C], &457u32.to_le_bytes());
+    bytes[d3 + 0x08..d3 + 0x0C].copy_from_slice(&2000u32.to_le_bytes());
+    reseal_desc(&mut bytes, 3);
+    let src = MemSource::new(bytes);
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let table = 2000 * 4096..2128 * 4096u64;
+    for e in &info.free_extents {
+        assert!(
+            e.offset + e.len <= table.start || e.offset >= table.end,
+            "{e:?} overlaps the moved inode table"
+        );
+    }
+    assert!(
+        info.details["warning"]
+            .contains("1 group(s) whose block bitmap does not mark its own metadata"),
+        "{:?}",
+        info.details
+    );
+}
