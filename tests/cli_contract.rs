@@ -1177,3 +1177,65 @@ fn d298_no_fs_with_unallocated_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("--no-fs"), "{}", stderr(&out));
 }
+
+/// D-648: a FIFO named as the image or as `--log-file` is refused at once
+/// instead of blocking the open until something writes to (or reads) it;
+/// a character device such as `/dev/null` is still a valid log.
+#[cfg(unix)]
+#[test]
+fn d648_a_fifo_image_or_log_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let limit = std::time::Duration::from_secs(60);
+    let fifo_arg = fifo.to_str().unwrap();
+    let (code, _, err) = common::lazare_within(dir.path(), &["info", fifo_arg], limit);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &["scan", fifo_arg, "-o", "o1", "--no-fs", "--mode", "raw"],
+        limit,
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let image_arg = image.to_str().unwrap();
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &[
+            "scan",
+            image_arg,
+            "-o",
+            "o2",
+            "--no-fs",
+            "--mode",
+            "raw",
+            "--log-file",
+            fifo_arg,
+        ],
+        limit,
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &[
+            "scan",
+            image_arg,
+            "-o",
+            "o3",
+            "--no-fs",
+            "--mode",
+            "raw",
+            "--log-file",
+            "/dev/null",
+        ],
+        limit,
+    );
+    assert_eq!(code, 0, "{err}");
+}
