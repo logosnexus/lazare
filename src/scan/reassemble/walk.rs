@@ -127,9 +127,16 @@ pub(super) struct Walker<'s, 'a, P: Plan> {
     pub(super) space: &'s Space<'a>,
     pub(super) plan: &'s P,
     pub(super) deadline: Instant,
+    /// D-627 (review S7): Ctrl-C and `--time-budget` end the walk too.
+    pub(super) stop: &'s Stop,
 }
 
 impl<P: Plan> Walker<'_, '_, P> {
+    /// D-627: whether the head's deadline or the run's stop ends the walk.
+    fn out_of_time(&self) -> bool {
+        Instant::now() >= self.deadline || self.stop.check()
+    }
+
     fn clusters(&self) -> u64 {
         self.plan.len().div_ceil(self.space.cs)
     }
@@ -159,7 +166,7 @@ impl<P: Plan> Walker<'_, '_, P> {
         let mut proven = self.plan.head_proven();
         let mut i = 0;
         while i < self.plan.count() {
-            if Instant::now() >= self.deadline {
+            if self.out_of_time() {
                 return Err(Miss::Deadline);
             }
             if let Some(end) = self.passes(&runs, i) {
@@ -371,7 +378,7 @@ impl<P: Plan> Walker<'_, '_, P> {
             (min_split..=max_split).take(MAX_SPLITS as usize).collect()
         };
         for split in splits {
-            if Instant::now() >= self.deadline {
+            if self.out_of_time() {
                 return Err(Miss::Deadline);
             }
             let mut hyp: Vec<Run> = closed.to_vec();
@@ -415,12 +422,20 @@ impl<P: Plan> Walker<'_, '_, P> {
                 proven_to = proven_to.max(end);
                 next += 1;
             }
-            let foreign = (lo..p)
-                .filter(|&fc| {
-                    read_file(self.space, &hyp, fc * cs, cs as usize)
-                        .is_some_and(|c| self.plan.foreign(&c))
-                })
-                .count();
+            // D-627 (review S7): `p` comes from the file's own index, so
+            // this range can span a whole free extent; each cluster is one
+            // read, and the deadline and the stop are polled before each.
+            let mut foreign = 0usize;
+            for fc in lo..p {
+                if self.out_of_time() {
+                    return Err(Miss::Deadline);
+                }
+                if read_file(self.space, &hyp, fc * cs, cs as usize)
+                    .is_some_and(|c| self.plan.foreign(&c))
+                {
+                    foreign += 1;
+                }
+            }
             found.push(Hypothesis {
                 place,
                 vol,
@@ -447,4 +462,111 @@ struct HypCtx<'r> {
     lo: u64,
     p: u64,
     place: u64,
+}
+
+/// D-627 (review S7): the foreign-cluster count of a hypothesis ends at a
+/// stop, however far the located checkpoint lies.
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::image::fuzz_support::MemSource;
+    use crate::scan::interrupt::Interrupt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CS: u64 = 512;
+    const MARK: &[u8; 8] = b"CHECKPT1";
+    /// File cluster of the second checkpoint, and where it really lies.
+    const FAR: u64 = 2000;
+    const PLACED: u64 = 3000;
+
+    /// Two checkpoints: the first cluster, which always passes, and file
+    /// cluster `FAR`, which passes only where `MARK` is. Every cluster a
+    /// hypothesis counts as foreign may set `interrupt`.
+    struct FarPlan {
+        calls: AtomicU64,
+        interrupt: Interrupt,
+        stop_after: u64,
+    }
+
+    impl Plan for FarPlan {
+        fn len(&self) -> u64 {
+            2100 * CS
+        }
+        fn head_proven(&self) -> u64 {
+            0
+        }
+        fn count(&self) -> usize {
+            2
+        }
+        fn span(&self, i: usize) -> (u64, u64) {
+            if i == 0 {
+                (0, CS)
+            } else {
+                (FAR * CS, FAR * CS + CS)
+            }
+        }
+        fn check(
+            &self,
+            i: usize,
+            read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
+        ) -> Option<u64> {
+            let (start, end) = self.span(i);
+            if i == 0 {
+                return Some(end);
+            }
+            let bytes = read(start, 8)?;
+            (bytes == MARK).then_some(end)
+        }
+        fn locator(&self, i: usize) -> Option<Locator> {
+            (i == 1).then_some(Locator::Fixed(FAR * CS, PLACED * CS))
+        }
+        fn locate(&self, _i: usize, _window: &[u8]) -> bool {
+            false
+        }
+        fn strong(&self) -> bool {
+            false
+        }
+        fn foreign(&self, _cluster: &[u8]) -> bool {
+            if self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.stop_after {
+                self.interrupt.request();
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn d627_foreign_cluster_count_ends_at_a_stop() {
+        let clusters = 4100u64;
+        let mut image = vec![0u8; (clusters * CS) as usize];
+        let at = (PLACED * CS) as usize;
+        image[at..at + 8].copy_from_slice(MARK);
+        let source = MemSource::new(image);
+        let space = Space {
+            source: &source,
+            cs: CS,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: clusters * CS,
+            }],
+        };
+        let interrupt = Interrupt::new();
+        let stop = Stop::new(Instant::now(), Duration::ZERO, Some(interrupt.clone()));
+        let plan = FarPlan {
+            calls: AtomicU64::new(0),
+            interrupt,
+            stop_after: 10,
+        };
+        let walker = Walker {
+            space: &space,
+            plan: &plan,
+            deadline: Instant::now() + Duration::from_secs(600),
+            stop: &stop,
+        };
+        // Unbounded, the count would read about FAR clusters for each of
+        // about FAR break positions.
+        assert!(matches!(walker.walk(0), Err(Miss::Deadline)));
+        assert_eq!(plan.calls.load(Ordering::SeqCst), 10);
+    }
 }
