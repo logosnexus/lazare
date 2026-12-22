@@ -219,10 +219,16 @@ struct FragmentHeadClassification {
 /// D-204/D-314: the PNG heads whose first bytes hold a chunk-CRC oracle gap.
 /// Each probe reads up to [`png_oracle_cap`] bytes into one buffer charged to
 /// `--max-memory`; a stop ends the probing.
-fn png_crc_join_heads(
+///
+/// D-505 (review N-S2): only the candidates the head pass can visit are
+/// probed (in a volume, on a cluster boundary), the fragment stage's deadline
+/// ends the probing (the head pass then reports the time limit), and it stops
+/// once `--max-frag-candidates` heads are found: each costs the head pass a
+/// work unit, so it could not try more.
+pub(in crate::scan) fn png_crc_join_heads(
     source: &dyn ImageSource,
-    candidates: &[Candidate],
-    (opts, stop): (&ScanOptions, &Stop),
+    (candidates, volumes): (&[Candidate], &[FsInfo]),
+    (opts, stop, deadline): (&ScanOptions, &Stop, Instant),
     budget: &MemoryBudget,
     warnings: &mut Vec<Warning>,
 ) -> HashSet<(u64, FileType)> {
@@ -252,19 +258,26 @@ fn png_crc_join_heads(
         return HashSet::new();
     }
     let _guard = BudgetGuard::assume(budget, cap);
-    candidates
-        .iter()
-        .take_while(|_| !stop.check())
-        .filter(|cand| png_head_needs_crc_join(source, cand, opts, (&mut head, cap)))
-        .map(|cand| (cand.offset, cand.kind))
-        .collect()
+    let mut found = HashSet::new();
+    for cand in candidates {
+        if found.len() >= opts.max_frag_candidates || stop.check() || Instant::now() >= deadline {
+            break;
+        }
+        let visited = cand.kind == FileType::Png
+            && volume_at(volumes, cand.offset)
+                .is_some_and(|fs| is_cluster_boundary(cand.offset, fs));
+        if visited && png_head_needs_crc_join(source, cand, opts, (&mut head, cap)) {
+            found.insert((cand.offset, cand.kind));
+        }
+    }
+    found
 }
 
 fn classify_fragment_heads(
     source: &dyn ImageSource,
     candidates: &[Candidate],
     (kept, volumes): (&[CarvedData], &[FsInfo]),
-    (opts, stop): (&ScanOptions, &Stop),
+    (opts, stop, deadline): (&ScanOptions, &Stop, Instant),
     (budget, warnings): (&MemoryBudget, &mut Vec<Warning>),
 ) -> FragmentHeadClassification {
     let mut required: HashMap<(u64, FileType), bool> = candidates
@@ -343,7 +356,13 @@ fn classify_fragment_heads(
         })
         .collect();
     let png_crc_heads = if opts.fragment_recovery {
-        png_crc_join_heads(source, candidates, (opts, stop), budget, warnings)
+        png_crc_join_heads(
+            source,
+            (candidates, volumes),
+            (opts, stop, deadline),
+            budget,
+            warnings,
+        )
     } else {
         HashSet::new()
     };
@@ -1153,6 +1172,32 @@ pub(super) struct FragmentRecoveryCtx<'a> {
     pub(super) stop: &'a Stop,
 }
 
+/// D-502: the fragment pass's gap-flag cache together with its budget
+/// charge. Dropping it frees the cached flags first and only then returns
+/// their bytes to the budget, also when the pass ends early with an error.
+struct HeldGapFlags<'a> {
+    cache: RefCell<GapFlagCache>,
+    budget: &'a MemoryBudget,
+}
+
+impl<'a> HeldGapFlags<'a> {
+    fn new(budget: &'a MemoryBudget) -> Self {
+        Self {
+            cache: RefCell::new(GapFlagCache::default()),
+            budget,
+        }
+    }
+}
+
+impl Drop for HeldGapFlags<'_> {
+    fn drop(&mut self) {
+        let cache = std::mem::take(self.cache.get_mut());
+        let bytes = cache.bytes;
+        drop(cache);
+        self.budget.release(bytes);
+    }
+}
+
 pub(super) fn recover_fragments(
     ctx: &FragmentRecoveryCtx<'_>,
     kept: Vec<CarvedData>,
@@ -1183,7 +1228,7 @@ pub(super) fn recover_fragments(
         source,
         candidates,
         (&kept, volumes),
-        (opts, stop),
+        (opts, stop, started + opts.frag_time_limit),
         (budget, warnings),
     );
     let mut state = FragmentScanState::new(started, &kept, opts, internal_errors);
@@ -1197,7 +1242,7 @@ pub(super) fn recover_fragments(
         classification: &classification,
     };
     let heads = probe_fragment_heads(&probe_ctx, &mut state, warnings, internal_errors)?;
-    let gap_flags = RefCell::new(GapFlagCache::default());
+    let gap_flags = HeldGapFlags::new(budget);
     let declared = declared_lengths(source, &heads, opts);
     // D-152: search only for the footers of the types that have a head, and
     // not at all when every head declares its length or time is up.
@@ -1245,7 +1290,7 @@ pub(super) fn recover_fragments(
                 budget,
                 stop,
                 frag_deadline: state.deadline(opts),
-                gap_flags: &gap_flags,
+                gap_flags: &gap_flags.cache,
             };
             let joined = match attempt_head_joins(&join_ctx, &mut state, warnings, internal_errors)?
             {
@@ -1261,7 +1306,9 @@ pub(super) fn recover_fragments(
         }
     }
 
-    budget.release(gap_flags.borrow().bytes);
+    // D-502: the cache is freed before its charge goes back to the budget,
+    // so image reassembly cannot reserve memory the cache still holds.
+    drop(gap_flags);
     // D-155: the JPEG and PNG heads left over, reassembled by boundary score.
     if opts.image_reassembly {
         let reassembly = super::prob_images::ReassemblyCtx {

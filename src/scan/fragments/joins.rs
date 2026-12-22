@@ -198,6 +198,28 @@ fn png_broken_joins(
     let chunk_end = chunk_data_end.saturating_add(4);
     let first_rel = spec.data_start.div_ceil(cluster).saturating_mul(cluster);
     let last_rel = chunk_end.min(spec.head.len()) / cluster * cluster;
+    // D-504 (review N-S3): one tail buffer, charged to `--max-memory`, serves
+    // every cut and gap. The longest tail is the first cut's; when the pool
+    // cannot hold it now, the CRC oracle is not tried for this head (D-314).
+    let longest = chunk_end
+        .saturating_sub(first_rel.max(spec.data_start))
+        .min(PNG_ORACLE_CHUNK_CAP.saturating_add(4));
+    let Ok(longest_u64) = u64::try_from(longest) else {
+        return;
+    };
+    if !ctx
+        .budget
+        .try_reserve(longest_u64, "reading PNG tails for CRC joins")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _tail_guard = BudgetGuard::assume(ctx.budget, longest_u64);
+    let mut tail_buf: Vec<u8> = Vec::new();
+    if tail_buf.try_reserve_exact(longest).is_err() {
+        return;
+    }
+    tail_buf.resize(longest, 0u8);
     let mut cut_rel = first_rel;
     let mut cuts = 0usize;
     while cut_rel <= last_rel && cuts < PNG_ORACLE_CUT_CAP {
@@ -207,7 +229,8 @@ fn png_broken_joins(
             let suffix_len = chunk_data_end.saturating_sub(cut_rel);
             let crc_rel = chunk_end.saturating_sub(cut_rel);
             for gap in 1..=ctx.opts.max_gap {
-                if ctx.stop.check() || out.len() >= limit {
+                // D-504: the fragment stage's deadline also ends this loop.
+                if ctx.stop.check() || out.len() >= limit || Instant::now() >= ctx.frag_deadline {
                     return;
                 }
                 let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
@@ -239,10 +262,13 @@ fn png_broken_joins(
                 {
                     continue;
                 }
-                let mut tail = vec![0u8; need];
-                if read_exact_at(ctx.source, &mut tail, tail_start).is_err() {
+                let Some(tail) = tail_buf.get_mut(..need) else {
+                    continue;
+                };
+                if read_exact_at(ctx.source, tail, tail_start).is_err() {
                     continue;
                 }
+                let tail: &[u8] = tail;
                 let Some(stored) = spec.stored_crc.or_else(|| {
                     tail.get(suffix_len..crc_rel)
                         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
