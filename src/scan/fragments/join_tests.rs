@@ -1,0 +1,248 @@
+//! D-622, D-623: the join enumeration ends at the fragment deadline, and the
+//! PNG chunk-CRC oracle handles a cut inside a chunk's CRC bytes.
+
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CLUSTER: u64 = 512;
+
+struct CountingSource {
+    data: Vec<u8>,
+    reads: AtomicU64,
+}
+
+impl CountingSource {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            reads: AtomicU64::new(0),
+        }
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl ImageSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.data.len() - start);
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(n)
+    }
+}
+
+fn volume(len: u64) -> FsInfo {
+    FsInfo {
+        kind: crate::fs::FsKind::Fat32,
+        offset: 0,
+        length: len,
+        bytes_per_sector: 512,
+        sectors_per_cluster: 1,
+        cluster_size: CLUSTER,
+        data_start: 0,
+        total_clusters: len / CLUSTER,
+        free_clusters: len / CLUSTER,
+        free_extents: vec![Extent { offset: 0, len }],
+        partition_index: None,
+        partition_type: None,
+        label: None,
+        details: std::collections::BTreeMap::new(),
+        fat_cache: None,
+        boot_at: None,
+    }
+}
+
+/// Bytes with no filler, no zero window and no file header.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8 | 1
+        })
+        .collect()
+}
+
+fn chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(data);
+    let mut crc = Hasher::new();
+    crc.update(ctype);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+    out
+}
+
+fn png_start() -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    out.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    out
+}
+
+struct Fixture {
+    source: CountingSource,
+    fs: FsInfo,
+    cand: Candidate,
+    extents: Vec<Extent>,
+    opts: ScanOptions,
+    budget: MemoryBudget,
+    stop: Stop,
+    gap_flags: RefCell<GapFlagCache>,
+}
+
+impl Fixture {
+    fn new(data: Vec<u8>, kind: FileType) -> Self {
+        let len = data.len() as u64;
+        Self {
+            source: CountingSource::new(data),
+            fs: volume(len),
+            cand: Candidate {
+                offset: 0,
+                extent_end: len,
+                extent_id: 0,
+                kind,
+            },
+            extents: vec![Extent { offset: 0, len }],
+            opts: ScanOptions {
+                fragment_recovery: true,
+                validate: ValidationMode::Decode,
+                ..ScanOptions::default()
+            },
+            budget: MemoryBudget::new(64 * 1024 * 1024),
+            stop: Stop::never(),
+            gap_flags: RefCell::new(GapFlagCache::default()),
+        }
+    }
+
+    fn joins(
+        &self,
+        footers: &[u64],
+        declared: Option<u64>,
+        frag_deadline: Instant,
+    ) -> Vec<FragmentJoin> {
+        candidate_joins(
+            &CandidateJoinsCtx {
+                source: &self.source,
+                cand: &self.cand,
+                fs: &self.fs,
+                extents: &self.extents,
+                opts: &self.opts,
+                budget: &self.budget,
+                stop: &self.stop,
+                frag_deadline,
+                gap_flags: &self.gap_flags,
+                declared,
+            },
+            footers,
+        )
+        .unwrap()
+    }
+}
+
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
+/// D-623 (review R17): a cut inside a chunk's four CRC bytes leaves the first
+/// CRC bytes in the head and the rest in the tail. The oracle reads the
+/// stored CRC from both and hashes only the chunk's data, so the join is
+/// found.
+#[test]
+fn d623_png_cut_inside_the_crc_bytes_is_joined() {
+    let mut file = png_start();
+    // The IDAT data ends one byte before the first cluster boundary, so the
+    // cut at 512 leaves one CRC byte in the head and three in the tail.
+    let idat_len = CLUSTER as usize - 1 - (file.len() + 8);
+    file.extend_from_slice(&chunk(b"IDAT", &noise(idat_len)));
+    file.extend_from_slice(&chunk(b"IEND", &[]));
+    let cut = CLUSTER as usize;
+    assert!(file.len() > cut && file.len() - cut < 16);
+    // Head, one cluster of another file's bytes, then the tail.
+    let mut data = file[..cut].to_vec();
+    data.extend_from_slice(&noise(CLUSTER as usize));
+    data.extend_from_slice(&file[cut..]);
+    let footer_end = data.len() as u64;
+    data.resize(8 * CLUSTER as usize, 0);
+    let fixture = Fixture::new(data, FileType::Png);
+    let joins = fixture.joins(&[footer_end], None, later());
+    assert!(
+        joins.iter().any(|join| join.png_oracle
+            && join.cut == CLUSTER
+            && join.tail_start == 2 * CLUSTER
+            && join.footer_end == footer_end
+            && join.gap_clusters == 1),
+        "{joins:?}"
+    );
+}
+
+/// D-622 (review R16): every join enumeration, the footer joins, the joins of
+/// a head that declares its length and the PNG chunk-boundary joins, ends at
+/// the fragment deadline. The gap flags are cached first, so the enumeration
+/// itself is what the expired deadline has to stop.
+#[test]
+fn d622_join_enumeration_ends_at_the_fragment_deadline() {
+    // Footer joins: plausible tails everywhere.
+    let data = noise(64 * CLUSTER as usize);
+    let footers = [40 * CLUSTER + 10, 60 * CLUSTER + 3];
+    let fixture = Fixture::new(data, FileType::Jpeg);
+    assert!(!fixture.joins(&footers, None, later()).is_empty());
+    let reads = fixture.source.reads();
+    assert!(fixture.joins(&footers, None, Instant::now()).is_empty());
+    assert_eq!(
+        fixture.source.reads(),
+        reads,
+        "nothing read past the deadline"
+    );
+
+    // A head that declares its length: a filler gap behind its fourth cluster.
+    let mut data = noise(64 * CLUSTER as usize);
+    data[3 * CLUSTER as usize..4 * CLUSTER as usize].fill(0);
+    let fixture = Fixture::new(data, FileType::Sqlite);
+    let declared = Some(16 * CLUSTER);
+    assert!(fixture
+        .joins(&[], declared, later())
+        .iter()
+        .any(|join| join.cut == 3 * CLUSTER && join.gap_clusters == 1));
+    let reads = fixture.source.reads();
+    assert!(fixture.joins(&[], declared, Instant::now()).is_empty());
+    assert_eq!(
+        fixture.source.reads(),
+        reads,
+        "nothing read past the deadline"
+    );
+
+    // PNG chunk-boundary joins: valid chunks past the first cluster, then
+    // bytes that are no chunk, so every gap behind the cut at 512 is probed.
+    let mut data = png_start();
+    data.extend_from_slice(&chunk(b"tEXt", &noise(600)));
+    data.extend_from_slice(&[0xFF; 64]);
+    data.resize(64 * CLUSTER as usize, 0xFF);
+    let fixture = Fixture::new(data, FileType::Png);
+    let footer = [32 * CLUSTER];
+    fixture.joins(&footer, None, later());
+    let reads = fixture.source.reads();
+    assert!(reads > fixture.opts.max_gap, "the boundary joins read");
+    assert!(fixture.joins(&footer, None, Instant::now()).is_empty());
+    assert_eq!(
+        fixture.source.reads(),
+        reads,
+        "nothing read past the deadline"
+    );
+}

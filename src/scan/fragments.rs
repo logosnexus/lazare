@@ -13,6 +13,11 @@ mod kinds;
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod ambiguity_tests;
 
+/// D-622/D-623: join enumeration bounds and the PNG CRC oracle.
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod join_tests;
+
 pub(in crate::scan) use gap::*;
 pub(in crate::scan) use head::*;
 pub(in crate::scan) use joins::*;
