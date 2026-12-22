@@ -152,7 +152,7 @@ impl FileType {
 
     /// The registry entry of this type ([`CUSTOM_SPEC`] for `custom`).
     ///
-    /// D-508 (review R3): the entry is found through [`registry_slot`],
+    /// D-508 (review R3): the entry is found through `registry_slot`,
     /// whose order a compile-time check ties to [`FORMATS`]. Before, a type
     /// missing from the registry silently took the first entry (JPEG).
     pub fn spec(self) -> &'static FormatSpec {

@@ -197,7 +197,7 @@ pub struct ResumeState {
 impl ResumeState {
     /// Read a state file. D-526: it sits beside the output, maybe in a
     /// shared directory, so only a regular file that is not a link is read,
-    /// and no more than [`MAX_STATE_BYTES`] of it.
+    /// and no more than `MAX_STATE_BYTES` of it.
     pub fn load(path: &Path) -> Result<Self> {
         let cannot = || format!("cannot read the resume state '{}'", path.display());
         let file = crate::util::open_regular_file(path, false).with_context(cannot)?;

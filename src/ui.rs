@@ -358,7 +358,7 @@ static NEXT_PHASE: AtomicU64 = AtomicU64::new(1);
 /// image), so a run that ends without releasing it does not create it.
 static HELD_LOG_REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// D-527: never create the held log (see [`HELD_LOG_REFUSED`]).
+/// D-527: never create the held log (see `HELD_LOG_REFUSED`).
 pub fn refuse_held_log() {
     HELD_LOG_REFUSED.store(true, Ordering::SeqCst);
 }

@@ -806,7 +806,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--time-budget <DURATION>` | `0` | Stop after this long and write a partial report (0 = no limit) |
 | `--max-memory <SIZE>` | `1G` | Memory the scan may hold: the image index and read buffers, volume maps and scan plan first, the rest for carve, join, reassembly and write buffers. Carved files are streamed, not held in RAM; decode checks are bounded by --max-validator-memory instead |
 | `--max-candidates <N>` | `1000000` | Most header candidates evaluated |
-| `--max-work-per-candidate <SIZE>` | `268435456` | Bytes analysed and validated for one candidate (0 = unlimited) |
+| `--max-work-per-candidate <SIZE>` | `off` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
 | `--max-validator-memory <SIZE>` | `268435456` | Working memory of one decode validator |
 | `--max-container-sections <N>` | `1048576` | Maximum sections in one container segment (0 = unlimited) |
 | `--threads <N>` | `0` | Worker threads (0 = one per CPU) |

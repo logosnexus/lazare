@@ -5257,3 +5257,67 @@ CLI. Unit tests in src/fs/xfs/*. Fuzz targets xfs_volume and xfs_metadata
 (D-395), 90 s each locally without a finding.
 Not done: log replay, realtime devices, names in short-form directories.
 ```
+
+### Review of 2026-12-21: fixes — D-470 to D-485, D-490 to D-509, D-520 to D-539, D-560 to D-577 (2026-12-21, branch `fix/review-2026-12-21`)
+
+```text
+Source: the review.md of 8686bd8 (re-review pass, previous-pass findings,
+this-pass findings, fix-first list). Its "Fixed in this pass" section
+described the reviewer's own uncommitted changes; each was checked on main
+and, where main lacked it, fixed here. Two ext4 claims were wrong (rec_len,
+backup descriptor location) and need no change.
+ext4: D-470 descriptor table bounded by the image and groups past its end
+reported, D-471 descriptor pointers and bitmaps checked as the kernel does
+and a bad descriptor checksum drives no inode read, D-472 inode scan by
+group, D-473 candidate loop charged and bounded, D-474 names on ext2 without
+file types, D-475 bitmap cache charged, D-476 partial journal replay
+reported, D-477 old tree nodes read from disk, D-478 64 KiB, ext2-nofiletype
+and external-journal fixtures.
+XFS: D-479 name walk at the cap, D-480 inode scan ends at its budget and
+counts the rest, D-481 groups past the image counted once and free clusters
+from clamped runs, D-482 metadir and zoned refused, D-483 names keyed by the
+whole inode number, D-484 kernel log-head search, D-485 realtime volumes
+unsupported.
+NTFS/FAT/exFAT: D-490 bad runlist contained per record, D-491 $LogFile
+budget, D-492 allocation-map sanity, D-493 FAT32 root cluster range, D-494
+non-resident header length, D-495 FAT long names across clusters, D-496
+deadline polls inside the walks.
+Scan and signatures: D-497 default work limit 8 x --max-size (at least 256
+MiB), D-498 custom anchors, --align, stops and linear footer search, D-499
+custom, B-06 and reassembly records charged, D-500 description shown, D-501
+lowered reason, D-502 gap-flag charge held with the cache, D-503 head grows
+by its tail, D-504 PNG tail buffer charged with the deadline, D-505 PNG CRC
+head probes bounded, D-506 no hold-and-wait in index reassembly, D-507
+refused fragment allocations fatal, D-508 registry slot checked at build
+time, D-509 signature fuzz target reaches the custom pass.
+Images, imaging and CLI: D-520 to D-522 verify streamed and bounded, sha256sum
+escapes, raw-byte names, opened beneath DIR, D-523 log owner-only on every
+path and links refused, D-524 man pages 0644, D-525 session and config only
+from regular files, D-526 to D-529 resume state bounded, saturating time,
+source kept out of auxiliary paths and next segments, dev/inode, one-pass
+comparison, D-530 to D-532 E01 resume after a group close, bounded
+compression batches, error2 within 32 bits, D-533 exclusive-rename publish,
+D-534 VMDK descriptor whole or refused, D-535 split segment choice, D-536
+finding line width, D-537 HTML examiner and EXIF bound, D-538 region log
+bound, D-539 imaging output documented.
+Tooling and docs: D-560 gate skips named and allow-listed in CI, D-561
+golden, D-562 Part O, D-563 X26, D-564 status words, D-565 shell
+diagnostics, D-566 Windows exit codes, D-567 perf thresholds, D-568 xfail
+list and X08, D-569 A/B harnesses, D-570 ntfs_history_eval and SBOM, D-571
+render_docs, D-572 fuzz.sh targets, D-573 docs claims, D-574 user and
+developer documents, D-575 nightly ignored tests, D-576 test fixtures and
+assertions, D-577 regressions for D-284, D-300 and D-301.
+Tests: d470_* to d485_* (ext4, xfs, unit tests in src/fs), d490_* to d509_*
+(ntfs, fat32, exfat, metadata, custom_signatures, fragments, reassemble,
+fuzz entry), d520_* to d539_* (verify_and_docs, ui_output, session,
+imaging_resume, imaging_e01, regress_vmdk_safety, html_report, cli_contract),
+d574_*, d576_*, d577_* and scripts/test_tooling.py.
+No dedicated test: D-475, D-502, D-504, D-531; D-281, D-282 and D-286 stay
+an accepted risk (cost-only changes, or an allocation failure a test cannot
+force).
+Not changed: lazy split segments, parallel carved writes, an indexed
+volume_at, a streamed JSON report, the rest of the architecture items,
+METADATA_UNSUPPORTED and METADATA_VERIFIED_ONLY at exit 0, the blocking UI
+send for output data, a rootless bench-image builder, csum-v2 journal,
+meta_bg and bigalloc fixtures, XFS log record CRCs, and the feature gaps.
+```
