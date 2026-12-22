@@ -711,7 +711,7 @@ fn ntfs_geometry(image: &[u8]) -> (u64, u64, u64, u64) {
 ///
 /// A missing `mkntfs` used to be printed as `SKIP` and then returned, which
 /// made the test a silent pass. The harness requires SKIP never to be silent:
-/// by default the five dependent tests carry a visible `#[ignore]` reason;
+/// by default the seven dependent tests carry a visible `#[ignore]` reason;
 /// `LAZARE_REQUIRE_MKNTFS=1` enables the `lazare_has_mkntfs` cfg so CI runs
 /// them and a missing tool fails with this actionable message.
 fn mkntfs_image(dir: &Path) -> Vec<u8> {
@@ -2666,4 +2666,92 @@ fn d189_metadata_analysis_panic_is_contained() {
             && w["message"].as_str().unwrap().contains("panicked")),
         "{warnings:?}"
     );
+}
+
+/// D-284 (regression for D-577): a deleted file whose only `$DATA` extent
+/// starts after VCN 0 (its base record's runs are gone) is not written from
+/// those runs, which would shift every byte; it is reported unsupported.
+#[test]
+fn d577_ntfs_runs_that_do_not_start_at_vcn_zero_are_not_recovered() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    // Two clusters long; this extent holds VCN 1, the base record held VCN 0.
+    let mut data = nonresident_attr(0x80, &runlist(1, 100), (2 * CLUSTER) as u64, 0);
+    le64_mut(&mut data, 0x10, 1); // starting VCN of this extent
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("late-extent.png")),
+            data,
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log: RegionLog = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let deleted = lazare::fs::ntfs::deleted_entries(
+        &ctx,
+        image.get(..512).unwrap(),
+        &DEFAULT_METADATA_LIMITS,
+    )
+    .unwrap();
+    let entry = deleted
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("late-extent.png"))
+        .expect("the late-extent record is listed");
+    assert!(entry.unsupported, "{:?}", entry.notes);
+    assert!(
+        entry.pieces.is_empty(),
+        "no piece is written from shifted runs"
+    );
+    assert!(
+        entry
+            .notes
+            .iter()
+            .any(|note| note == "runlist_not_contiguous_from_start"),
+        "{:?}",
+        entry.notes
+    );
+}
+
+/// D-284 (regression for D-577): the same record with its extent at VCN 0
+/// keeps its piece, so the test above is about the starting VCN alone.
+#[test]
+fn d577_ntfs_runs_from_vcn_zero_keep_their_piece() {
+    let mut image = synthetic_ntfs_image();
+    let payload = png_1x1();
+    insert_mft_record(
+        &mut image,
+        8,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("first-extent.png")),
+            nonresident_attr(0x80, &runlist(1, 100), payload.len() as u64, 0),
+        ],
+        false,
+    );
+    image[100 * CLUSTER..100 * CLUSTER + payload.len()].copy_from_slice(&payload);
+    let source = common::MemSource::new(image.clone());
+    let log: RegionLog = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let deleted = lazare::fs::ntfs::deleted_entries(
+        &ctx,
+        image.get(..512).unwrap(),
+        &DEFAULT_METADATA_LIMITS,
+    )
+    .unwrap();
+    let entry = deleted
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("first-extent.png"))
+        .expect("the first-extent record is listed");
+    assert!(!entry.pieces.is_empty(), "{:?}", entry.notes);
+    assert!(!entry
+        .notes
+        .iter()
+        .any(|note| note == "runlist_not_contiguous_from_start"));
 }
