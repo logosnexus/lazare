@@ -35,6 +35,7 @@ import perf_gate  # noqa: E402
 import perf_gate_o  # noqa: E402
 import render_docs  # noqa: E402
 import repro_x26  # noqa: E402
+import review_repro  # noqa: E402
 import sbom  # noqa: E402
 
 BASH = shutil.which("bash") or "/bin/bash"
@@ -411,6 +412,41 @@ class ChildDeadlineTest(TempDirTest):
                 text = (ROOT / "scripts" / script).read_text()
                 self.assertNotRegex(text, r"os\.wait4\([^)]*,\s*0\)")
                 self.assertIn("wait4_deadline", text)
+
+
+class ReviewReproScenarioTest(TempDirTest):
+    """D-674 and D-676: two review scenarios test what they name."""
+
+    def test_d674_x15_checks_the_median_pair(self) -> None:
+        times = [1.0] * 9
+        # Five slow pairs of nine: the median is slow, the second-smallest is not.
+        self.assertIn("exceeds", review_repro.x15_slow_median([1.0] * 4 + [1.2] * 5, times, times))
+        self.assertEqual(review_repro.x15_slow_median([1.0] * 5 + [1.2] * 4, times, times), "")
+        self.assertNotEqual(review_repro.x15_slow_median([], [], []), "")
+
+    def test_d676_x08_fixture_has_its_descriptor_where_the_header_says(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("X08 needs os.wait4")
+        stub = write_stub(
+            self.root / "lazare",
+            "echo 'error: no FAT32/NTFS filesystem found at offset 0' >&2; exit 1",
+        )
+        error = review_repro.case_x08(stub, self.root, self.root, None)
+        self.assertEqual(error, "")
+        data = (self.root / "x08.vmdk").read_bytes()
+        offset = int.from_bytes(data[28:36], "little")
+        size = int.from_bytes(data[36:44], "little")
+        self.assertEqual((offset, size), (1, 1))
+        self.assertTrue(data[offset * 512:].startswith(b"# Disk DescriptorFile"))
+
+    def test_d676_x08_fails_when_the_vmdk_is_refused(self) -> None:
+        refused = "error: VMDK sparse extent has no embedded descriptor"
+        self.assertNotEqual(review_repro.x08_reader_reached(1, refused), "")
+        self.assertNotEqual(review_repro.x08_reader_reached(2, "usage"), "")
+        self.assertEqual(review_repro.x08_reader_reached(0, ""), "")
+        self.assertEqual(
+            review_repro.x08_reader_reached(1, "error: no FAT32/NTFS filesystem found at offset 0"), ""
+        )
 
 
 class RenderDocsTest(TempDirTest):

@@ -21,6 +21,7 @@ import os
 import re
 import signal
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -703,11 +704,14 @@ def case_x08(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
     hdr = bytearray(512)
     hdr[0:4] = struct.pack("<I", 0x564D444B)  # magic KDMV
     hdr[4:8] = struct.pack("<I", 1)  # version
-    hdr[8:12] = struct.pack("<I", 1)  # flags
+    # D-676: as tests/regress_vmdk_safety.rs builds it: no flags, and the
+    # embedded descriptor at sector 1 (offset 0 named the header, so the
+    # open was refused before any grain directory was read).
+    hdr[8:12] = struct.pack("<I", 0)  # flags
     hdr[12:20] = struct.pack("<Q", capacity)  # capacity sectors
     hdr[20:28] = struct.pack("<Q", grain_size)
-    hdr[28:36] = struct.pack("<Q", 0)  # descriptor offset
-    hdr[36:44] = struct.pack("<Q", 1)  # descriptor size
+    hdr[28:36] = struct.pack("<Q", 1)  # descriptor offset (sector 1)
+    hdr[36:44] = struct.pack("<Q", 1)  # descriptor size (1 sector)
     hdr[44:48] = struct.pack("<I", num_gtes_per_gt)
     hdr[48:56] = struct.pack("<Q", 2)  # rgdOffset (unused)
     hdr[56:64] = struct.pack("<Q", 2)  # gdOffset
@@ -746,7 +750,24 @@ def case_x08(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
         return f"took {elapsed:.2f}s (possible unbounded table allocation)"
     if peak_mib > X08_MAX_RSS_MIB:
         return f"peak RSS {peak_mib:.1f} MiB > {X08_MAX_RSS_MIB} MiB (unbounded grain tables)"
-    return ""
+    # D-676: a refused open never reads a grain table, so it proves nothing.
+    res = run_cmd([str(lazare), "info", str(img), "--json"], timeout=30)
+    return x08_reader_reached(res.proc.returncode, res.stderr)
+
+
+def x08_reader_reached(code: int, stderr: str) -> str:
+    """Empty when `lazare info` read sectors through the grain tables.
+
+    D-676: the fixture holds zeros, so a reached reader either reports the
+    image (exit 0) or finds no filesystem in those zeros; any other exit,
+    such as a refused VMDK header, means the grain tables were never read.
+    """
+    if code == 0:
+        return ""
+    if code == 1 and "no FAT32/NTFS filesystem found" in stderr and "VMDK" not in stderr:
+        return ""
+    detail = " ".join(stderr.split())[:200]
+    return f"the VMDK reader was not reached (exit {code}): {detail}"
 
 
 # D-568: 128 grain directory entries that all name one 512-entry table; one
@@ -1668,6 +1689,30 @@ def _x15_signature(res: ScanResult) -> list[tuple]:
     )
 
 
+# D-674: B-06 may cost at most 10 % on input without fragments.
+X15_MAX_MEDIAN_RATIO = 1.10
+
+
+def x15_slow_median(paired_ratios: list[float], plain_times: list[float], bgc_times: list[float]) -> str:
+    """The X15 timing message when the median paired ratio is too high.
+
+    D-674: the median of the pairs, not the second-smallest ratio (which
+    fired only when eight of nine pairs were slow).
+    """
+    if not paired_ratios:
+        return "ordinary: no timed pairs"
+    median_ratio = statistics.median(paired_ratios)
+    if median_ratio <= X15_MAX_MEDIAN_RATIO:
+        return ""
+    return (
+        "ordinary: median paired B-06/plain runtime ratio {:.3f} exceeds {:.2f} "
+        "(plain median {:.3f}s, B-06 median {:.3f}s)".format(
+            median_ratio, X15_MAX_MEDIAN_RATIO,
+            statistics.median(plain_times), statistics.median(bgc_times)
+        )
+    )
+
+
 def case_x15(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
     """H-29: realistic B-06 recall without ordinary-image budget burn."""
     cluster = 4096
@@ -1778,9 +1823,6 @@ def case_x15(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
         bgc_times.append(bgc_elapsed)
         ordinary_res = with_bgc
         paired_ratios.append(bgc_elapsed / plain_elapsed if plain_elapsed > 0 else float("inf"))
-    plain_times.sort()
-    bgc_times.sort()
-    paired_ratios.sort()
     if plain_res is None or ordinary_res is None or plain_res.report is None or ordinary_res.report is None:
         return "ordinary: missing report"
     fragment_codes = {c for c in _x15_codes(ordinary_res) if c.startswith("FRAGMENT_")}
@@ -1788,13 +1830,9 @@ def case_x15(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
         return f"ordinary: unexpected fragment warning(s) {sorted(fragment_codes)}"
     if _x15_outputs(ordinary_res) != _x15_outputs(plain_res):
         return "ordinary: fragment recovery changed the carved outputs"
-    if paired_ratios[1] > 1.10:
-        failure = timing_failure(
-            "ordinary: median paired B-06/plain runtime ratio {:.3f} exceeds 1.10 "
-            "(plain median {:.3f}s, B-06 median {:.3f}s)".format(
-                paired_ratios[1], plain_times[1], bgc_times[1]
-            )
-        )
+    slow = x15_slow_median(paired_ratios, plain_times, bgc_times)
+    if slow:
+        failure = timing_failure(slow)
         if failure:
             return failure
 
