@@ -689,7 +689,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files already written. | Partial, `interrupted: true` |

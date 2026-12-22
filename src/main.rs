@@ -17,5 +17,13 @@ fn main() {
     };
     // Let the display thread print everything that is queued before exiting.
     lazare::ui::shutdown();
+    // D-649: a `--log-file` that stopped short is an output that was asked
+    // for and not written, like a report that cannot be written: an error,
+    // unless the run already ends with a more specific code.
+    let code = if lazare::ui::log_failed() && matches!(code, 0 | 3) {
+        1
+    } else {
+        code
+    };
     std::process::exit(code);
 }

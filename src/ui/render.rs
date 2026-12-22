@@ -481,14 +481,16 @@ impl Renderer {
             }
             self.buf.clear();
         }
+        let mut log_error = None;
         if !self.log_buf.is_empty() {
             match &mut self.log {
                 LogState::Open(log) => {
                     let result = log
                         .write_all(self.log_buf.as_bytes())
                         .and_then(|()| log.flush());
-                    if result.is_err() {
+                    if let Err(error) = result {
                         self.log = LogState::None;
+                        log_error = Some(error);
                     }
                 }
                 LogState::Held { text, dropped, .. } => {
@@ -508,6 +510,16 @@ impl Renderer {
                 LogState::None => {}
             }
             self.log_buf.clear();
+        }
+        // D-649: a log that can no longer be written is said once, on the
+        // terminal (the log itself is closed now), and the run ends with an
+        // error exit; it used to stop short without a word.
+        if let Some(error) = log_error {
+            self.shared.log_failed.store(true, Ordering::SeqCst);
+            let message =
+                format!("the log file can no longer be written ({error}); nothing more is logged");
+            self.log_line(Level::Warn, crate::util::unix_timestamp(), &message);
+            self.flush();
         }
     }
 

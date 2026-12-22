@@ -1239,3 +1239,30 @@ fn d648_a_fifo_image_or_log_is_refused_without_blocking() {
     );
     assert_eq!(code, 0, "{err}");
 }
+
+/// D-649: a `--log-file` that can no longer be written is said once on the
+/// terminal and the run exits with an error instead of 0 with an empty log.
+#[cfg(target_os = "linux")]
+#[test]
+fn d649_a_log_that_cannot_be_written_is_reported_and_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--no-fs",
+        "--mode",
+        "raw",
+        "--log-file",
+        "/dev/full",
+    ]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(
+        err.matches("the log file can no longer be written").count(),
+        1,
+        "{err}"
+    );
+}

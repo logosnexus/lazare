@@ -323,6 +323,8 @@ struct Shared {
     /// D-342: phases whose end event was dropped, so the renderer still
     /// clears their status line.
     ended: Mutex<Vec<u64>>,
+    /// D-649: a write to `--log-file` failed, so the log stops short.
+    log_failed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -585,6 +587,13 @@ pub fn init(config: Config) -> Result<()> {
         install_panic_hook(config.debug);
     }
     Ok(())
+}
+
+/// D-649: whether a write to `--log-file` failed during the run (the log
+/// stops short). Read it after [`shutdown`], which writes the last lines.
+pub fn log_failed() -> bool {
+    SINK.get()
+        .is_some_and(|sink| sink.shared.log_failed.load(Ordering::SeqCst))
 }
 
 /// Drain the queue and stop the renderer. Call once before the process exits;
