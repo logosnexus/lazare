@@ -559,8 +559,12 @@ built-in table.
 compares with the `sha256` of each `files[]` entry of a JSON report as well
 (or instead, with `--no-manifest`); when both are read, a path listed in only
 one of them, or with two different digests, is `INCONSISTENT`. `--strict` also
-fails on any file in `DIR` that neither lists (the manifest and the report
-themselves excepted).
+fails on anything in `DIR` that neither lists (the manifest and the report
+themselves excepted): a file, and also a symbolic link, a special file or a
+directory too deep to search, each shown with a note saying what it is. A
+directory that cannot be listed is an `ERROR` line, and the other lines are
+still printed. A manifest written by `sha256sum` for a name with a backslash or
+a line break (a line that starts with `\`) is read as `sha256sum -c` reads it.
 
 ```bash
 lazare verify recovered
@@ -571,9 +575,9 @@ lazare verify recovered --json > verify.ndjson
 Problems are printed one per line (`FAILED`, `MISSING`, `INCONSISTENT`,
 `UNLISTED`, `ERROR`) and a summary line ends the output; `-v` lists the files
 that match too, and `--json` writes one JSON object per file and a summary
-object. A listed path must stay inside `DIR`: an absolute path, `..`, a
-backslash or a symbolic link anywhere on the way is an `ERROR` and is not
-opened. The exit code is 0 when every file matches, 5 when any line is not
+object. A listed path must stay inside `DIR`: an absolute path, `..` or a
+symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
+so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
 `OK`, and 1 when there is nothing to compare with or a list cannot be read.
 
 ## Shell completions and manual pages
