@@ -136,6 +136,13 @@ fn parse_geometry(boot: &[u8], offset: u64, max_len: u64) -> Result<Fat32Geometr
     if total_clusters > 0x0FFF_FFF5 {
         bail!("FAT32: cluster count {total_clusters} exceeds FAT32 limit");
     }
+    // D-493: the root directory is a cluster chain in the data area. Entries
+    // 0 and 1 are reserved, so a root at 0 or 1 (or past the declared data
+    // area) could never be read, and the volume would look empty.
+    let declared_clusters = total_from_boot.saturating_sub(data_start_sector) / u64::from(spc);
+    if root_cluster < 2 || root_cluster >= declared_clusters.saturating_add(2) {
+        bail!("FAT32: root directory cluster {root_cluster} is outside the data area");
+    }
 
     let fat_entries = total_clusters
         .checked_add(2)
@@ -1010,6 +1017,12 @@ struct DirScan<'a, 'b> {
 struct DirState {
     queue: VecDeque<(u64, usize, bool)>,
     out: Vec<DeletedEntry>,
+    /// D-495: long-name slots read so far in the current directory. A
+    /// directory is walked one cluster at a time and a long-name set may
+    /// start in one cluster and end in the next, so the slots are kept
+    /// across blocks (at most 32, see [`parse_fat32_lfn_slot`]) and cleared
+    /// when a new directory starts.
+    lfn_parts: Vec<(u8, Vec<u16>, u8)>,
 }
 
 /// One block of directory entries: a cluster, or the fixed FAT12/16 root.
@@ -1032,9 +1045,9 @@ fn scan_dir_block(
         volume_end,
     } = *scan;
     let geom = &layout.geom;
-    let mut lfn_parts: Vec<(u8, Vec<u16>, u8)> = Vec::new();
+    let mut lfn_parts = std::mem::take(&mut state.lfn_parts);
     for (entry_index, entry) in block.data.as_chunks::<32>().0.iter().enumerate() {
-        if state.out.len() >= limits.max_entries {
+        if state.out.len() >= limits.max_entries || ctx.reads.stop.reached() {
             break;
         }
         let first = entry.first().copied().unwrap_or(0);
@@ -1099,6 +1112,7 @@ fn scan_dir_block(
         }
         lfn_parts.clear();
     }
+    state.lfn_parts = lfn_parts;
     Ok(())
 }
 
@@ -1130,6 +1144,7 @@ pub fn deleted_entries(
     let mut state = DirState {
         queue: VecDeque::new(),
         out: Vec::new(),
+        lfn_parts: Vec::new(),
     };
     if layout.width == FatWidth::Fat32 {
         state.queue.push_back((geom.root_cluster, 0, false));
@@ -1160,10 +1175,13 @@ pub fn deleted_entries(
         {
             continue;
         }
+        state.lfn_parts.clear();
         let mut current = cluster;
         let mut steps = 0usize;
         loop {
-            if steps >= limits.max_depth.saturating_mul(16).max(16)
+            // D-496: a long directory chain polls the deadline too.
+            if ctx.reads.stop.reached()
+                || steps >= limits.max_depth.saturating_mul(16).max(16)
                 || state.out.len() >= limits.max_entries
                 || work >= limits.max_work_bytes
             {

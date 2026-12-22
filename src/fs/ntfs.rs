@@ -2,7 +2,7 @@
 use super::{
     fat32::SliceSource, read_or_unreadable, sanitize_name, DeletedEntries, DeletedEntry, FsInfo,
     FsKind, MetadataLimits, MetadataPiece, MetadataPieceKind, MetadataReads, MetadataScanStats,
-    VolumeCtx,
+    MetadataStop, VolumeCtx,
 };
 use crate::fs::push_free;
 use crate::io::{read_vec_at, ImageSource, OnReadError};
@@ -292,6 +292,9 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
             needed_bitmap
         );
     }
+    if let Some(problem) = bitmap_problem(&bitmap, &mft_runs, &bitmap_attr.runs) {
+        bail!("NTFS: $Bitmap cannot be trusted: {problem}");
+    }
 
     let (free_clusters, extents) = bitmap_free_extents(
         &bitmap,
@@ -454,6 +457,11 @@ fn parse_attrs(rec: &[u8]) -> Result<Vec<DataAttr>> {
                     resident: Some(value),
                 });
             } else {
+                // D-494: the non-resident header is 0x40 bytes; a shorter
+                // attribute would borrow its sizes from the next one.
+                if len < NONRESIDENT_HEADER {
+                    bail!("NTFS: non-resident attribute shorter than its header");
+                }
                 let start_vcn = u64_at(rec, pos + 0x10)?;
                 let run_off = u16_at(rec, pos + 0x20)? as usize;
                 let data_size = u64_at(rec, pos + 0x30)?;
@@ -833,6 +841,10 @@ fn parse_deleted_attrs(rec: &[u8], limits: &MetadataLimits) -> Result<Vec<Delete
         };
 
         let (resident, runs, data_size, initialized_size, start_vcn) = if non_resident {
+            // D-494: every field below lies inside the 0x40-byte header.
+            if len < NONRESIDENT_HEADER {
+                bail!("NTFS: non-resident attribute shorter than its header");
+            }
             let data_size = u64_at(rec, pos.saturating_add(0x30))?;
             let initialized_size = u64_at(rec, pos.saturating_add(0x38))?;
             let run_off = u16_at(rec, pos.saturating_add(0x20))? as usize;
@@ -952,10 +964,33 @@ fn read_volume_bitmap(
     if needed as u64 > limits.max_work_bytes {
         return Ok(None);
     }
-    if let Some(bytes) = &attr.resident {
-        return Ok(bytes.get(..needed).map(<[u8]>::to_vec));
+    let bitmap = match &attr.resident {
+        Some(bytes) => bytes.get(..needed).map(<[u8]>::to_vec),
+        None => Some(ntfs.read_logical(&attr.runs, 0, needed as u64)?),
+    };
+    // D-492: a map that marks the volume's own metadata free is no map; the
+    // allocation state is then unknown, as for an unreadable one.
+    Ok(bitmap.filter(|bitmap| bitmap_problem(bitmap, mft_runs, &attr.runs).is_none()))
+}
+
+/// D-492: why `$Bitmap` cannot describe this volume, or `None` when it marks
+/// the clusters every NTFS volume uses as in use: the boot sector (cluster
+/// 0), the first cluster of `$MFT` and the first cluster of each of
+/// `$Bitmap`'s own runs. A zeroed or foreign map fails at once, and treating
+/// it as valid would make allocated space look free.
+fn bitmap_problem(bitmap: &[u8], mft_runs: &[Run], bitmap_runs: &[Run]) -> Option<String> {
+    if !bitmap_used(bitmap, 0) {
+        return Some("the boot sector cluster is marked free".into());
     }
-    ntfs.read_logical(&attr.runs, 0, needed as u64).map(Some)
+    let first_mft = mft_runs.iter().find_map(|run| run.lcn);
+    if let Some(lcn) = first_mft.filter(|&lcn| !bitmap_used(bitmap, lcn)) {
+        return Some(format!("the first $MFT cluster {lcn} is marked free"));
+    }
+    bitmap_runs
+        .iter()
+        .filter_map(|run| run.lcn)
+        .find(|&lcn| !bitmap_used(bitmap, lcn))
+        .map(|lcn| format!("its own cluster {lcn} is marked free"))
 }
 
 /// Resolve `$Bitmap` for a metadata scan, honouring `--on-read-error`.
@@ -1183,10 +1218,12 @@ fn ntfs_nonresident_pieces(
         entry.notes.push("allocation_state_unknown".to_string());
     }
     for run in &data.runs {
-        let offset = run
-            .vcn
-            .checked_mul(spec.ntfs.cluster_size)
-            .context("NTFS: run VCN overflow")?;
+        // D-490: a VCN whose byte offset overflows is a malformed runlist of
+        // this one record; it must not abort the whole volume's scan.
+        let Some(offset) = run.vcn.checked_mul(spec.ntfs.cluster_size) else {
+            bad_run = true;
+            break;
+        };
         if offset >= data.data_size {
             break;
         }
@@ -1215,11 +1252,13 @@ fn ntfs_nonresident_pieces(
                     bad_run = true;
                     break;
                 }
-                let phys = spec
-                    .ctx
-                    .offset
-                    .checked_add(lcn.saturating_mul(spec.ntfs.cluster_size))
-                    .context("NTFS: run physical offset overflow")?;
+                let Some(phys) = lcn
+                    .checked_mul(spec.ntfs.cluster_size)
+                    .and_then(|bytes| spec.ctx.offset.checked_add(bytes))
+                else {
+                    bad_run = true;
+                    break;
+                };
                 if phys.saturating_add(length) > spec.volume_end {
                     bad_run = true;
                     break;
@@ -1356,6 +1395,10 @@ enum RecordOutcome {
 /// Limit on the extension records one `$ATTRIBUTE_LIST` may pull in.
 const MAX_EXTENSION_RECORDS: usize = 32;
 
+/// Length of a non-resident attribute header up to its runlist offset field
+/// group: `start_vcn` (0x10) to `initialized_size` (0x38..0x40).
+const NONRESIDENT_HEADER: usize = 0x40;
+
 /// One entry of an `$ATTRIBUTE_LIST`.
 struct ListEntry {
     type_id: u32,
@@ -1416,7 +1459,7 @@ fn resolve_attribute_list(
         }
         let mut from_extensions: Vec<DeletedAttr> = Vec::new();
         for record in extensions {
-            if record >= scan.total_records {
+            if record >= scan.total_records || scan.ctx.reads.stop.reached() {
                 return None;
             }
             scan.charge_extra(scan.geom.record_size)?;
@@ -1670,8 +1713,9 @@ pub fn deleted_entries(
     let mut out = Vec::new();
     for index in 0..scan_records {
         // D-290: the walk polls the pass's deadline and interrupt; the
-        // records it leaves are counted as unscanned.
-        if index % 256 == 0 && ctx.reads.stop.reached() {
+        // records it leaves are counted as unscanned. D-496: every record,
+        // since one record can resolve an attribute list of 32 more.
+        if ctx.reads.stop.reached() {
             scan.mft_unscanned = scan
                 .mft_unscanned
                 .saturating_add(scan_records.saturating_sub(index));
@@ -1788,8 +1832,11 @@ pub fn history_parsers_fuzz(data: &[u8]) -> usize {
         max_ops: 256,
         max_op_bytes: 256 * 1024,
         max_images: 64,
+        max_seen: 1 << 16,
     };
-    let parsed = logfile::parse_log(data, &geom, &log_limits);
+    let mut log = data.to_vec();
+    let parsed = logfile::parse_log(&mut log, &geom, &log_limits, &MetadataStop::default());
+    drop(log);
     let images = logfile::replay(&parsed.ops, &geom, &log_limits);
 
     let source = SliceSource { data };
@@ -1871,6 +1918,25 @@ mod tests {
         rec[0xF8..0xFC].copy_from_slice(&0x80u32.to_le_bytes());
         rec[0xFC..0x100].copy_from_slice(&0x18u32.to_le_bytes());
         assert!(parse_attrs(&rec).is_err());
+    }
+
+    /// D-494: a non-resident attribute shorter than its 0x40-byte header
+    /// would read its sizes and runlist offset from the next attribute; both
+    /// attribute parsers refuse it.
+    #[test]
+    fn d494_short_nonresident_header_is_refused() {
+        let mut rec = vec![0u8; 0x200];
+        rec[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+        rec[0x38..0x3C].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[0x3C..0x40].copy_from_slice(&0x18u32.to_le_bytes());
+        rec[0x40] = 1;
+        rec[0x50..0x54].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // Bytes the short header would borrow: a runlist offset inside it and
+        // a data size.
+        rec[0x58..0x5A].copy_from_slice(&0x10u16.to_le_bytes());
+        rec[0x68..0x70].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert!(parse_attrs(&rec).is_err());
+        assert!(parse_deleted_attrs(&rec, &crate::fs::DEFAULT_METADATA_LIMITS).is_err());
     }
 
     #[test]

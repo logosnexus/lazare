@@ -198,10 +198,14 @@ fn logfile_entries(
     // read; a quarter the operations kept while parsing (the log is still
     // held then); a quarter the replay, which holds up to three record copies
     // per image (the image being rebuilt, its best version and the output).
+    // D-491: the page fixups are applied in the log buffer itself (no second
+    // copy), each kept operation is charged with its own size, and the LSN
+    // de-duplication set gets a sixteenth, so parse plus replay stay inside
+    // the budget.
     let work = limits.max_work_bytes;
     let want = size.min(work / 2);
     stats.limited |= want < size;
-    let Ok(log) = scan.ntfs.read_logical(&runs, 0, want) else {
+    let Ok(mut log) = scan.ntfs.read_logical(&runs, 0, want) else {
         stats.unreadable += 1;
         return Ok(());
     };
@@ -223,8 +227,9 @@ fn logfile_entries(
                 .unwrap_or(usize::MAX)
                 .max(1),
         ),
+        max_seen: usize::try_from(work / 16).unwrap_or(usize::MAX) / logfile::SEEN_ENTRY_BYTES,
     };
-    let parsed = logfile::parse_log(&log, &geom, &log_limits);
+    let parsed = logfile::parse_log(&mut log, &geom, &log_limits, &scan.ctx.reads.stop);
     drop(log);
     stats.logfile_pages = parsed.stats.pages;
     stats.logfile_bad_pages = parsed.stats.bad_pages;

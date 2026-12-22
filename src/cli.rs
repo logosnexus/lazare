@@ -1042,7 +1042,9 @@ fn build_scan_options(
         partition: args.partition.unwrap_or(PartitionSel::All).to_string(),
         include_gaps,
         max_candidates: args.max_candidates,
-        max_work_per_candidate: args.max_work_per_candidate,
+        max_work_per_candidate: args
+            .max_work_per_candidate
+            .unwrap_or_else(|| scan::default_max_work_per_candidate(args.max_size)),
         max_output: args.max_output,
         time_budget: std::time::Duration::from_secs(args.time_budget),
         max_regions: args.max_regions,

@@ -19,6 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fs::MetadataStop;
+
 /// Log page multi-sector protection stride (NTFS block size).
 const LOG_BLOCK: usize = 512;
 /// Size of the log record header that precedes the client data.
@@ -65,7 +67,16 @@ pub(super) struct LogLimits {
     pub max_op_bytes: usize,
     /// Most record images tracked or emitted by the replay.
     pub max_images: usize,
+    /// D-491: most distinct LSNs remembered for de-duplication.
+    pub max_seen: usize,
 }
+
+/// D-491: memory one remembered LSN costs in the de-duplication set (the key
+/// plus its share of a B-tree node), for sizing [`LogLimits::max_seen`].
+pub(super) const SEEN_ENTRY_BYTES: usize = 32;
+
+/// D-491: memory a kept operation costs beyond its redo and undo bytes.
+const OP_OVERHEAD: usize = std::mem::size_of::<MftOp>() + SEEN_ENTRY_BYTES;
 
 /// One client record that acts on an `$MFT` record.
 #[derive(Debug, Clone)]
@@ -220,17 +231,24 @@ fn likely(head: &[u8]) -> bool {
     }
 }
 
-/// One page of the log after its fixups.
-struct Page {
-    data: Vec<u8>,
+/// One page of the log after its fixups: a view into the log buffer.
+struct Page<'a> {
+    data: &'a [u8],
     /// Offset of the last record that starts in this page.
     last_record: usize,
     /// The page's `last_lsn`/`file_offset` field.
     last_lsn: u64,
 }
 
-fn load_pages(log: &[u8], page_size: usize, stats: &mut LogStats) -> Vec<Option<Page>> {
-    log.chunks_exact(page_size)
+/// D-491: apply the fixups of every record page in place, in the log buffer
+/// itself, and return a view per page. The pages used to be copied, which
+/// held a second copy of the whole log beside the one read.
+fn load_pages<'a>(
+    log: &'a mut [u8],
+    page_size: usize,
+    stats: &mut LogStats,
+) -> Vec<Option<Page<'a>>> {
+    log.chunks_exact_mut(page_size)
         .skip(2)
         .map(|chunk| {
             if chunk.get(0..4) != Some(b"RCRD") {
@@ -239,15 +257,15 @@ fn load_pages(log: &[u8], page_size: usize, stats: &mut LogStats) -> Vec<Option<
                 }
                 return None;
             }
-            let mut data = chunk.to_vec();
-            if !fixup_page(&mut data) {
+            if !fixup_page(chunk) {
                 stats.bad_pages += 1;
                 return None;
             }
             stats.pages += 1;
+            let data: &'a [u8] = chunk;
             Some(Page {
-                last_record: usize::from(le16(&data, 0x18).unwrap_or(0)),
-                last_lsn: le64(&data, 8).unwrap_or(0),
+                last_record: usize::from(le16(data, 0x18).unwrap_or(0)),
+                last_lsn: le64(data, 8).unwrap_or(0),
                 data,
             })
         })
@@ -257,7 +275,7 @@ fn load_pages(log: &[u8], page_size: usize, stats: &mut LogStats) -> Vec<Option<
 /// Read the whole record that starts at `offset` of page `index`, following
 /// it into the next pages when it spans them. Returns the record bytes.
 fn gather(
-    pages: &[Option<Page>],
+    pages: &[Option<Page<'_>>],
     index: usize,
     offset: usize,
     data_offset: usize,
@@ -361,7 +379,12 @@ fn mft_op(record: &[u8], geom: &LogGeometry) -> Option<MftOp> {
 /// from where the previous page's spanning record ends), and a record whose
 /// tail would come from an older pass is dropped. Tail-copy pages repeat
 /// records; the LSN de-duplication folds them.
-pub(super) fn parse_log(log: &[u8], geom: &LogGeometry, limits: &LogLimits) -> LogParse {
+pub(super) fn parse_log(
+    log: &mut [u8],
+    geom: &LogGeometry,
+    limits: &LogLimits,
+    stop: &MetadataStop<'_>,
+) -> LogParse {
     let mut stats = LogStats::default();
     let Some((page_size, data_offset)) = restart_geometry(log) else {
         return LogParse::default();
@@ -376,7 +399,12 @@ pub(super) fn parse_log(log: &[u8], geom: &LogGeometry, limits: &LogLimits) -> L
     // Where the walk resumes after a record that spans pages: the page index
     // and the offset in it at which the next record starts.
     let mut resume: Option<(usize, usize)> = None;
-    for index in 0..pages.len() {
+    'pages: for index in 0..pages.len() {
+        // D-496: the walk polls the pass's deadline and interrupt per page.
+        if stop.reached() {
+            stats.limited = true;
+            break;
+        }
         let Some(page) = pages.get(index).and_then(Option::as_ref) else {
             resume = None;
             continue;
@@ -408,10 +436,22 @@ pub(super) fn parse_log(log: &[u8], geom: &LogGeometry, limits: &LogLimits) -> L
             let Some(record) = gather(&pages, index, offset, data_offset, page_size) else {
                 break;
             };
+            // D-491: the de-duplication set is bounded too; once it is full
+            // the walk stops and says so.
+            if seen.len() >= limits.max_seen {
+                stats.limited = true;
+                break 'pages;
+            }
             if seen.insert(lsn) {
                 stats.records += 1;
                 if let Some(found) = mft_op(&record, geom) {
-                    let size = found.redo.len().saturating_add(found.undo.len());
+                    // D-491: each kept operation costs its bytes plus its own
+                    // size and its map node.
+                    let size = found
+                        .redo
+                        .len()
+                        .saturating_add(found.undo.len())
+                        .saturating_add(OP_OVERHEAD);
                     if ops.len() >= limits.max_ops
                         || bytes.saturating_add(size) > limits.max_op_bytes
                     {

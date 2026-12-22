@@ -314,7 +314,7 @@ a partial report, emits a coded warning and exits 3.
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
 | `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
-| `--max-work-per-candidate` | 256 MiB | Analyzer and validator bytes for one candidate. |
+| `--max-work-per-candidate` | 8 × `--max-size` (512 MiB), at least 256 MiB | Analyzer and validator bytes for one candidate; the default grows with `--max-size`, so a valid file the size limit allows is not refused for work. |
 | `--max-validator-memory` | 256 MiB | Working memory of one decode validator. |
 | `--max-container-sections` | 1 048 576 | Sections in one container segment. |
 | `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. |

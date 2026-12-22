@@ -21,16 +21,16 @@ fn limit_defaults_match_the_library_constants() {
         "[default: {}]",
         lazare::signatures::DEFAULT_MAX_VALIDATOR_MEMORY
     );
-    let work = format!(
-        "[default: {}]",
-        lazare::scan::DEFAULT_MAX_WORK_PER_CANDIDATE
-    );
+    // D-497: the work default follows --max-size, with the constant as its
+    // floor.
+    assert_eq!(lazare::scan::DEFAULT_MAX_WORK_PER_CANDIDATE, 256 << 20);
+    let work = "default: 8 x --max-size, at least 256 MiB";
     assert!(
         help.contains(&validator),
         "--max-validator-memory default is not the library constant: {help}"
     );
     assert!(
-        help.contains(&work),
+        help.contains(work),
         "--max-work-per-candidate default is not the library constant: {help}"
     );
 }

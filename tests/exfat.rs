@@ -993,3 +993,33 @@ fn d154_deleted_office_and_zip_files_are_recovered_from_exfat_entries() {
         assert_eq!(&read_back(&image, entry), original, "{name}");
     }
 }
+
+/// D-492: an allocation bitmap that marks its own cluster and the root
+/// directory free (here: zeroed) is no map; the volume is refused instead of
+/// reporting the whole heap free.
+#[test]
+fn d492_zeroed_exfat_bitmap_is_refused_not_all_free() {
+    let (png, _, _) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let a = w.add_file(FileSpec::new("a.png"), &png);
+    w.delete(&a, true, false);
+    let mut image = w.image();
+    let at = HEAP_OFFSET * BPS;
+    image[at..at + CLUSTERS.div_ceil(8)].fill(0);
+    let source = MemSource::new(image.clone());
+    let err = fs::probe(&source, 0, image.len() as u64, None, None).unwrap_err();
+    assert!(format!("{err:#}").contains("cannot be trusted"), "{err:#}");
+    // The metadata pass treats the same map as unknown, not as all free.
+    let ctx = VolumeCtx {
+        source: &source,
+        offset: 0,
+        max_len: image.len() as u64,
+        partition_index: None,
+        partition_type: None,
+        reads: MetadataReads::default(),
+        fat: None,
+    };
+    let entries = fs::deleted_entries(&ctx, &limits()).unwrap().entries;
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|e| e.allocation_unknown), "{entries:?}");
+}
