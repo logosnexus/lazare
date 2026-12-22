@@ -208,6 +208,12 @@ behind it where one exists.
   record is checked against today's `$Bitmap`; a shadow-copy record is read
   with its snapshot's data and is not. Only the newest bytes of `$UsnJrnl`,
   up to the work budget, are read.
+- **Metadata notes that keep exit code 0.** With `--verified-only`,
+  `--recover metadata` writes no rows, because deleted metadata cannot make a
+  file `verified` (`METADATA_VERIFIED_ONLY`); a deleted entry that uses a
+  feature Lazare does not read is kept as a `partial` row with
+  `validity_reason: unsupported` (`METADATA_UNSUPPORTED`). Both are listed in
+  `warnings[]`, but neither makes the run incomplete.
 - **The extent-end hint is a heuristic.** `PARTIAL_AT_EXTENT_END` fires only
   when the analyzer read the carve to the end of its free extent. A carve that
   stopped earlier for another reason, such as a PNG whose decode ended before
@@ -230,6 +236,13 @@ behind it where one exists.
   quarter of the pool, and the candidates it keeps another quarter. Files
   added by fragment recovery, index-guided reassembly and custom signatures
   are charged with the other kept records after each of those stages.
+- **Scale.** A split image keeps every segment file open for the whole run,
+  so a set with more segments than the process may hold open fails to open.
+  Carved files are written one at a time through one 64 KiB write buffer.
+  The JSON report is built whole in memory before it is written (it is
+  outside `--max-memory`, as above). The list of unreadable ranges keeps at
+  most 1,048,577 entries whatever `--max-memory` is; further ranges are folded
+  into the last one.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the

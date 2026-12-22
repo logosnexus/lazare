@@ -150,3 +150,33 @@ according to the degree of completeness of the evidence.
   `RawFile` directly, which also serves raw disk and volume devices opened
   read-only (D-136); unreadable ranges are listed in the report's
   `unreadable_regions[]` (A-08).
+
+## 8. Known limits and design debt
+
+Recorded so they are not mistaken for regressions (review of 2026-12-22,
+R30, R32 to R34); none is a correctness bug today.
+
+- **Scale.** `SplitRaw::open` (`src/image/split.rs`) opens every segment up
+  front; carved-file writes are serial through one 64 KiB buffer
+  (`src/scan/output.rs`); `volume_at` (`src/scan/candidates.rs`) is a linear
+  scan of the volume list; the JSON report is materialised as a
+  `serde_json::Value` tree (`src/report.rs`) before it is streamed to disk;
+  `MAX_LOGGED_REGIONS` (`src/image.rs`) is a fixed cap outside
+  `--max-memory`. `docs/LIMITATIONS.md` (Resources, Scale) states the
+  user-visible effect.
+- **Supported caps.** A VMDK descriptor lists at most 4096 extents and is at
+  most 1 MiB (`src/image/vmdk.rs`, D-534); documented in
+  `docs/LIMITATIONS.md` (Containers).
+- **Structure.** `ScanOptions::default()` is the library's conservative
+  default (64 KiB chunks, `largest` partition, no gaps, quiet), not the CLI's
+  (4 MiB chunks, all partitions, gaps on) (D-227). `src/cli.rs`,
+  `src/signatures.rs` and `src/fs.rs` each still mix several
+  responsibilities. There is no tracing or metrics layer; the UI sink is
+  process-global (`src/ui.rs`); a Ctrl-C goes to the newest scan
+  (`src/scan/interrupt.rs`); the library API is unstable by design
+  (`src/lib.rs`, D-147).
+- **Accepted risks.** `METADATA_UNSUPPORTED` and `METADATA_VERIFIED_ONLY` are
+  not in `Warning::incomplete()` and keep exit code 0 (documented in
+  `docs/LIMITATIONS.md`, Metadata). Output data (`--output -`) and the log
+  release keep a blocking UI send, because dropping them would lose content
+  (D-342).
