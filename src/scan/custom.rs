@@ -532,3 +532,98 @@ fn carved_data(
         }),
     }
 }
+
+/// D-509 (review P-S5): hidden fuzz entry point for the custom-signature
+/// pass. `text` is a signature file and `image` one extent of an image, so
+/// the anchor walk, the footer search, the size limits and the hashing all
+/// see hostile definitions and bytes. The first image byte picks
+/// `--max-size` and `--max-truncated-size`, so short limits are reached too.
+/// Returns the number of carves kept.
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub fn fuzz_custom_signatures(text: &str, image: &[u8]) -> usize {
+    use crate::image::fuzz_support::{MemSource, MAX_FUZZ_PAYLOAD};
+    use crate::signatures::custom::parse;
+
+    let image = image.get(..MAX_FUZZ_PAYLOAD).unwrap_or(image);
+    let (Ok(defs), Some(&knob)) = (parse(text, "fuzz.toml"), image.first()) else {
+        return 0;
+    };
+    let len = image.len() as u64;
+    let opts = ScanOptions {
+        min_size: 1,
+        max_size: 1u64 << (u32::from(knob % 24) + 1),
+        max_truncated_size: 1u64 << (u32::from(knob / 24 % 24) + 1),
+        custom_signatures: Some(Arc::new(CustomSignatures {
+            defs,
+            path: "fuzz.toml".into(),
+            sha256: String::new(),
+        })),
+        ..ScanOptions::default()
+    };
+    let source = MemSource::new(image.to_vec());
+    let extents = [Extent { offset: 0, len }];
+    let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    let run = CustomRun {
+        source: &source,
+        candidates: &[],
+        extents: &extents,
+        volumes: &[],
+        opts: &opts,
+        budget: &budget,
+        stop: &stop,
+    };
+    let mut records = HeldCharge::new(&budget);
+    let carves = carve_custom(
+        &run,
+        &mut records,
+        &mut ScanStats::default(),
+        &mut Vec::new(),
+    )
+    .unwrap_or_else(|error| panic!("the custom-signature pass failed: {error:#}"));
+    for carve in &carves {
+        let end = carve.candidate.offset.saturating_add(carve.output_len);
+        assert!(
+            end <= len && carve.output_len > 0,
+            "a custom carve leaves the image"
+        );
+    }
+    drop(records);
+    assert_eq!(
+        *budget
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        0,
+        "the custom-signature pass leaks --max-memory"
+    );
+    carves.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzz_custom_signatures;
+
+    /// D-509: the fuzz entry point runs the pass over overlapping anchors,
+    /// a footer that never comes, a header at the very end and tiny limits.
+    #[test]
+    fn d509_custom_pass_fuzz_entry_carves_inside_the_image() {
+        let sigs = "[[signature]]\nname = \"aa\"\nextension = \"bin\"\nheader = \"41 41\"\n\
+                    footer = \"42 42\"\nmax-size = \"1K\"\n\n[[signature]]\nname = \"end\"\nextension = \"e\"\n\
+                    header = \"43 44\"\nheader-offset = 3\nrequire-footer = true\n\
+                    footer = \"45 46\"\nmax-size = \"64\"\n";
+        let mut kept = 0;
+        for knob in [0u8, 7, 23, 100, 255] {
+            let mut image = vec![knob];
+            image.extend_from_slice(&[0x41; 300]);
+            image.extend_from_slice(b"BBxyzCDEF");
+            image.extend_from_slice(&[0x00; 50]);
+            image.extend_from_slice(b"CD");
+            kept += fuzz_custom_signatures(sigs, &image);
+        }
+        assert!(kept > 0);
+        assert_eq!(fuzz_custom_signatures("not toml", &[1, 2, 3]), 0);
+        assert_eq!(fuzz_custom_signatures(sigs, &[]), 0);
+    }
+}

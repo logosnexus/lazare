@@ -99,6 +99,8 @@ mod summary;
 use budget::*;
 use candidates::*;
 use carve::*;
+#[cfg(any(test, feature = "fuzzing"))]
+pub use custom::fuzz_custom_signatures;
 use filter::*;
 use fragments::*;
 #[cfg(any(test, feature = "fuzzing"))]
