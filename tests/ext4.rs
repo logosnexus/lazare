@@ -10,7 +10,12 @@
 //! - `NAME.deleted` lists `sha256 size name` for each file the script wrote
 //!   and then deleted (through the kernel, or with `debugfs` for the
 //!   `*_debugfs`, `ext2_nofiletype` and `ext4_64k` volumes, which keep the
-//!   removed file's block map).
+//!   removed file's block map; `ext4_1k_metabg4` is such a volume too,
+//!   with `meta_bg` and four groups, so it has backup superblocks, and so is
+//!   `ext4_1k_bigalloc`, with 1 KiB blocks in 16 KiB clusters);
+//! - `ext4_jcsum2` holds one unreplayed transaction with jbd2 checksum v2,
+//!   written by debugfs, and `ext4_extjournal` has its journal on another
+//!   device, as mke2fs makes such a volume.
 
 mod common;
 
@@ -74,7 +79,7 @@ fn deleted_oracle(name: &str) -> Vec<(String, u64, String)> {
         .collect()
 }
 
-const FIXTURES: [(&str, FsKind, u64); 11] = [
+const FIXTURES: [(&str, FsKind, u64); 15] = [
     ("ext2_kernel", FsKind::Ext2, 1024),
     ("ext3_kernel", FsKind::Ext3, 1024),
     ("ext4_kernel", FsKind::Ext4, 4096),
@@ -86,6 +91,10 @@ const FIXTURES: [(&str, FsKind, u64); 11] = [
     ("ext4_debugfs", FsKind::Ext4, 4096),
     ("ext2_nofiletype", FsKind::Ext2, 1024),
     ("ext4_64k", FsKind::Ext4, 65536),
+    ("ext4_1k_metabg4", FsKind::Ext4, 1024),
+    ("ext4_1k_bigalloc", FsKind::Ext4, 1024),
+    ("ext4_jcsum2", FsKind::Ext4, 4096),
+    ("ext4_extjournal", FsKind::Ext4, 4096),
 ];
 
 #[test]
@@ -139,7 +148,11 @@ fn file_bytes(src: &dyn ImageSource, entry: &fs::DeletedEntry) -> Vec<u8> {
 }
 
 fn recovered(name: &str) -> Vec<(String, u64, Option<String>, &'static str)> {
-    let src = MemSource::new(image(name));
+    recovered_from(image(name))
+}
+
+fn recovered_from(bytes: Vec<u8>) -> Vec<(String, u64, Option<String>, &'static str)> {
+    let src = MemSource::new(bytes);
     let info = fs::detect(&src, src.len(), None, None).unwrap();
     let ctx = fs::VolumeCtx {
         source: &src,
@@ -210,6 +223,8 @@ fn d381_a_deleted_inode_that_kept_its_map_is_read_from_the_inode_table() {
         "ext4_debugfs",
         "ext2_nofiletype",
         "ext4_64k",
+        "ext4_1k_metabg4",
+        "ext4_1k_bigalloc",
     ] {
         let found = recovered(name);
         assert_eq!(found.len(), 2, "{name}: {found:?}");
@@ -943,4 +958,80 @@ fn d582_a_metadata_range_running_into_the_next_group_must_be_marked_there() {
         "{:?}",
         info.details
     );
+}
+
+#[test]
+fn d583_a_meta_bg_volume_is_read_through_its_backup_superblock() {
+    // ext4_1k_metabg4: meta_bg, 1 KiB blocks, four groups of 2048. The
+    // backup superblock of group 1 is at block 2049, and its descriptor copy
+    // is the meta_bg one in the same group (block 2050), not the copy right
+    // after the superblock that a volume without meta_bg would have.
+    let mut bytes = image("ext4_1k_metabg4");
+    bytes[1024..2048].fill(0);
+    let src = MemSource::new(bytes.clone());
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    assert_eq!(info.kind, FsKind::Ext4);
+    assert_eq!(
+        info.details["superblock"],
+        format!("backup in group 1 at byte {}", 2049 * 1024),
+        "{:?}",
+        info.details
+    );
+    let ours: Vec<(u64, u64)> = info
+        .free_extents
+        .iter()
+        .map(|e| (e.offset, e.offset + e.len))
+        .collect();
+    assert_eq!(
+        ours,
+        oracle_free("ext4_1k_metabg4", 1024, info.cluster_size)
+    );
+    let found = recovered_from(bytes);
+    let oracle = deleted_oracle("ext4_1k_metabg4");
+    assert_eq!(found.len(), oracle.len(), "{found:?}");
+    for (sha, _, file) in oracle {
+        let hit = found.iter().find(|f| f.0 == sha);
+        let hit = hit.unwrap_or_else(|| panic!("{file} not recovered"));
+        assert_eq!(hit.2.as_deref(), Some(file.as_str()));
+    }
+}
+
+#[test]
+fn d583_a_checksum_v2_journal_is_replayed_and_its_bad_copies_left_out() {
+    // ext4_jcsum2's one transaction copies a pattern into block 1500. Its
+    // journal (inode 8) starts at block 8; log block 2, the copy, is block 10.
+    let bytes = image("ext4_jcsum2");
+    let info = fs::ext4::parse_fuzz(&bytes).unwrap();
+    assert!(
+        info.details["features"].contains("metadata_csum"),
+        "{:?}",
+        info.details
+    );
+    assert_eq!(
+        info.details["journal"], "internal, 1 block(s) replayed from it",
+        "{:?}",
+        info.details
+    );
+    assert_eq!(&bytes[10 * 4096..10 * 4096 + 4], &[0, 1, 2, 3]);
+    let mut bad = bytes;
+    bad[10 * 4096 + 100] ^= 0xFF;
+    let info = fs::ext4::parse_fuzz(&bad).unwrap();
+    assert!(
+        info.details["journal"].contains("1 block copy(ies) with a bad checksum left out"),
+        "{:?}",
+        info.details
+    );
+}
+
+#[test]
+fn d583_a_volume_made_with_an_external_journal_is_reported_and_not_read() {
+    let bytes = image("ext4_extjournal");
+    let info = fs::ext4::parse_fuzz(&bytes).unwrap();
+    assert!(
+        info.details["journal"].starts_with("external device"),
+        "{:?}",
+        info.details
+    );
+    survives(&bytes, "ext4_extjournal");
+    assert!(fs::ext4::deleted_entries_fuzz(&bytes, &fs::DEFAULT_METADATA_LIMITS).is_empty());
 }

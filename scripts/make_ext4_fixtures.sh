@@ -143,6 +143,66 @@ debugfs_volume ext4_debugfs 4M -t ext4 -b 4096 -O ^has_journal
 # directory blocks end with a record length of 0xFFFF.
 debugfs_volume ext2_nofiletype 2M -t ext2 -b 1024 -O ^filetype
 debugfs_volume ext4_64k 16M -t ext4 -b 65536 -O ^has_journal
+# meta_bg with several groups of 2048 1 KiB blocks, so the backup superblock
+# of group 1 and the meta_bg descriptor placement are read together.
+debugfs_volume ext4_1k_metabg4 8M -t ext4 -b 1024 -g 2048 -O meta_bg,^resize_inode
+# bigalloc with 1 KiB blocks: 16 blocks to a cluster, and the first data
+# block is block 1, so clusters do not start on a multiple of 16 blocks.
+debugfs_volume ext4_1k_bigalloc 16M -t ext4 -b 1024 -O bigalloc -C 16384
+
+# A journal with jbd2 checksum v2 (the kernel now writes v3), written by
+# debugfs's journal writer: one committed transaction, not yet replayed,
+# that copies a pattern into block 1500, a free block. The free oracle is
+# the volume's own: the block stays free once replayed.
+image="$work/ext4_jcsum2.img"
+truncate -s 8M "$image"
+mke2fs -q -F -U "$uuid" -E hash_seed="$uuid" -L ext4_jcsum2 -t ext4 -b 4096 "$image"
+python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 16)' >"$work/pattern.bin"
+debugfs -w "$image" >/dev/null <<DEBUGFS
+jo -c -v 2
+jw -b 1500 $work/pattern.bin
+jc
+DEBUGFS
+# debugfs stamps the commit block with the real time; set it to the fixed
+# clock and seal the block again, so the image repeats.
+python3 - "$image" "$(debugfs -R "bmap <8> 0" "$image" 2>/dev/null)" \
+    "$(debugfs -R "bmap <8> 3" "$image" 2>/dev/null)" <<'PY'
+import struct, sys
+def crc32c(crc, data):
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc
+path, jsb_at, commit_at = sys.argv[1], int(sys.argv[2]) * 4096, int(sys.argv[3]) * 4096
+img = bytearray(open(path, "rb").read())
+assert struct.unpack(">II", img[commit_at:commit_at + 8]) == (0xC03B3998, 2)
+seed = crc32c(0xFFFFFFFF, img[jsb_at + 0x30:jsb_at + 0x40])
+img[commit_at + 48:commit_at + 60] = struct.pack(">QI", 1797724800, 0)
+img[commit_at + 16:commit_at + 20] = bytes(4)
+sum_ = crc32c(seed, img[commit_at:commit_at + 4096])
+img[commit_at + 16:commit_at + 20] = struct.pack(">I", sum_)
+open(path, "wb").write(img)
+PY
+oracles ext4_jcsum2 "$image"
+: >"$out/ext4_jcsum2.deleted"
+
+# A volume whose journal is on another device, as mke2fs makes it: the
+# superblock names the journal by UUID and has no journal inode. The journal
+# device (a loop device over a scratch file) is not kept, and the device
+# number mke2fs recorded is cleared so the image repeats.
+jdev="$work/journal_dev.img"
+truncate -s 4M "$jdev"
+mke2fs -q -F -O journal_dev -b 4096 -U 6c617a61-7265-4e00-8000-000000000371 "$jdev"
+loop=$(losetup -f --show "$jdev")
+image="$work/ext4_extjournal.img"
+truncate -s 8M "$image"
+mke2fs -q -F -U "$uuid" -E hash_seed="$uuid" -L ext4_extjournal -t ext4 -b 4096 \
+    -J device="$loop" "$image"
+losetup -d "$loop"
+debugfs -w -R "ssv journal_dev 0" "$image" >/dev/null
+oracles ext4_extjournal "$image"
+: >"$out/ext4_extjournal.deleted"
 
 # A volume copied while still mounted: its journal holds committed blocks the
 # kernel has not written back yet, so the on-disk bitmaps are out of date.
