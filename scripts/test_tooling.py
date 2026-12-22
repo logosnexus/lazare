@@ -471,6 +471,28 @@ class RenderDocsTest(TempDirTest):
         self.assertEqual(records["--types"]["description"], "File types to look for, comma-separated")
         self.assertEqual(records["--types"]["alias"], "--type")
 
+    def test_d679_computed_default_is_read_from_the_help(self) -> None:
+        text = (
+            "Limits:\n"
+            "      --max-work-per-candidate <SIZE>\n"
+            "          Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB)\n"
+            "\n"
+            "      --max-memory <SIZE>\n"
+            "          Memory the scan may hold (default: half of it)\n"
+            "\n"
+            "          [default: 1G]\n"
+            "\n"
+            "      --verify\n"
+            "          Check every file again\n"
+        )
+        records = {r["long"]: r for r in render_docs.parse_scan_help(text)}
+        self.assertEqual(records["--max-work-per-candidate"]["default"], "8 x --max-size, at least 256 MiB")
+        # clap's own default wins over a prose one.
+        self.assertEqual(records["--max-memory"]["default"], "1G")
+        table = render_docs.render_table(list(records.values()))
+        self.assertIn("| `--max-work-per-candidate <SIZE>` | `8 x --max-size, at least 256 MiB` |", table)
+        self.assertIn("| `--verify` | `off` |", table)
+
     def test_d571_binary_older_than_sources_is_stale(self) -> None:
         binary = write_stub(self.root / "lazare", "exit 0")
         os.utime(binary, (0, 0))
