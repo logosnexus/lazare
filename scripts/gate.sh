@@ -6,6 +6,16 @@
 # reason; record SKIPPED items in docs/PROGRESS.md.  The gate must pass on a
 # clean checkout without root.  Run from anywhere: the script changes to the
 # repo root.
+#
+# D-560: a skip is never silent.  Every skipped step has a key, and a skip
+# passes only when LAZARE_GATE_ALLOW_SKIPS lists that key (space or comma
+# separated; the default `all` allows every skip, for a local run).  The last
+# line is `GATE GREEN` only when nothing was skipped; otherwise it names the
+# skipped keys.  CI lists exactly the steps a hosted runner cannot run, so any
+# other skip fails it.  LAZARE_REQUIRE_IMAGES=1 forbids the bench-image skips.
+# Keys: actionlint, cargo-deny, coverage, fuzz-smoke, part-o-synth,
+# perf-read-counter, perf-o-images, bench-images, golden and repro:ID for a
+# scenario of scripts/review_repro.py.
 set -euo pipefail
 
 # D-147: `--ci` skips the steps that other CI jobs already run on the same
@@ -31,6 +41,9 @@ shared() {
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+# shellcheck source=scripts/gate_skips.sh
+. "$ROOT/scripts/gate_skips.sh"
 
 # Keep the failing command visible in CI annotations even when the command's
 # own output does not start with FAIL/XPASS (cargo, Python checks, perf).
@@ -97,7 +110,7 @@ if ! shared "actionlint"; then
     if command -v actionlint >/dev/null; then
         actionlint .github/workflows/*.yml
     else
-        echo "SKIPPED actionlint (not installed)"
+        skip actionlint "not installed"
     fi
 fi
 
@@ -106,7 +119,7 @@ if ! shared "cargo-deny"; then
     if command -v cargo-deny >/dev/null; then
         cargo deny check
     else
-        echo "SKIPPED cargo-deny (not installed)"
+        skip cargo-deny "not installed"
     fi
 fi
 
@@ -128,11 +141,24 @@ echo "== performance gate (G8) =="
 python3 scripts/perf_gate.py --lazare target/release/lazare
 
 echo "== Part O performance gate (H-46) =="
-if python3 -c "import PIL" >/dev/null 2>&1; then
-    python3 scripts/perf_gate_o.py --lazare target/release/lazare --self-check
+# D-562: the read counter (strace) and the benchmark image are required unless
+# their skip is allowed; perf_gate_o.py then fails instead of printing SKIP.
+PERF_O_ARGS=(--lazare target/release/lazare)
+if ! command -v strace >/dev/null; then
+    skip perf-read-counter "strace not installed; read amplification not measured"
 else
-    echo "SKIPPED Part O O-SYNTH (Pillow not installed); image scenarios below still SKIP without LAZARE_BENCH_E01"
-    python3 scripts/perf_gate_o.py --lazare target/release/lazare
+    PERF_O_ARGS+=(--require-counter)
+fi
+if [ -z "${LAZARE_BENCH_E01:-}" ]; then
+    skip perf-o-images "LAZARE_BENCH_E01 not set; DeletedImage scenarios not run"
+else
+    PERF_O_ARGS+=(--require)
+fi
+if python3 -c "import PIL" >/dev/null 2>&1; then
+    python3 scripts/perf_gate_o.py "${PERF_O_ARGS[@]}" --self-check
+else
+    skip part-o-synth "Pillow not installed; the O-SYNTH self-check is not run"
+    python3 scripts/perf_gate_o.py "${PERF_O_ARGS[@]}"
 fi
 
 if ! shared "coverage (G5)"; then
@@ -140,7 +166,7 @@ if ! shared "coverage (G5)"; then
     if cargo llvm-cov --version >/dev/null 2>&1; then
         scripts/coverage.sh "${LAZARE_COVERAGE_MIN:-70}"
     else
-        echo "SKIPPED coverage (cargo-llvm-cov not installed)"
+        skip coverage "cargo-llvm-cov not installed"
     fi
 fi
 
@@ -149,12 +175,15 @@ if ! shared "fuzz smoke (G5)"; then
     if command -v cargo-fuzz >/dev/null 2>&1 && cargo +"${FUZZ_TOOLCHAIN:-nightly-2026-12-14}" fuzz --version >/dev/null 2>&1; then
         scripts/fuzz.sh "${LAZARE_FUZZ_SECONDS:-60}"
     else
-        echo "SKIPPED fuzz smoke (cargo-fuzz or nightly toolchain not installed)"
+        skip fuzz-smoke "cargo-fuzz or the nightly toolchain not installed"
     fi
 fi
 
 echo "== review repro runner tests =="
 python3 scripts/test_review_repro.py
+
+echo "== tooling tests (D-560) =="
+python3 scripts/test_tooling.py
 
 echo "== install.sh checks (D-345) =="
 bash scripts/test_install.sh
@@ -162,11 +191,17 @@ bash scripts/test_install.sh
 echo "== review repro =="
 NTFS_IMG=bench/images/all-deleted_ntfs.img
 FAT32_IMG=bench/images/all-deleted_fat32.img
-if [ ! -f "$NTFS_IMG" ] || [ ! -f "$FAT32_IMG" ]; then
-    if command -v mkfs.vfat >/dev/null && command -v mkntfs >/dev/null; then
-        python3 bench/make_images.py >/dev/null 2>&1 || echo "SKIPPED bench image generation (make_images.py failed)"
+# D-560: build the bench images when they are missing.  make_images.py needs
+# root (loop mounts) and the mkfs tools; without them the step is a skip with
+# its reason, and with them a failure fails the gate instead of being hidden.
+if ! bench_images_present; then
+    if [ "$(id -u)" != 0 ]; then
+        skip bench-images "bench/make_images.py needs root for loop mounts"
+    elif ! command -v mkfs.vfat >/dev/null || ! command -v mkntfs >/dev/null \
+        || ! command -v parted >/dev/null || ! command -v losetup >/dev/null; then
+        skip bench-images "mkfs.vfat, mkntfs, parted or losetup missing"
     else
-        echo "SKIPPED bench image generation (mkfs.vfat/mkntfs missing)"
+        python3 bench/make_images.py --lazare target/release/lazare
     fi
 fi
 # Work dir under target/ (the 967 MB /tmp tmpfs is too small for R8's 125 MiB
@@ -176,49 +211,49 @@ trap 'rm -rf "$REPRO_WORK"' EXIT
 # D-143 (LZ-11): X06 needs the panic-injection seam, which only a
 # `test-hooks` build has; the release binary must not honour it (X06b).
 cargo build --locked --features test-hooks --target-dir target/hooks
+REPRO_SKIPS="$REPRO_WORK/skips.txt"
 REPRO_ARGS=(--lazare target/release/lazare --lazare-hooks target/hooks/debug/lazare
             --corpus bench/corpus
-            --workdir "$REPRO_WORK" --assert --xfail scripts/repro_xfail.txt)
-if [ "${LAZARE_REQUIRE_IMAGES:-0}" = 1 ]; then
+            --workdir "$REPRO_WORK" --assert --xfail scripts/repro_xfail.txt
+            --skip-log "$REPRO_SKIPS")
+# D-560: a scenario SKIP fails unless its repro:ID key is allowed.
+if ! skip_allowed "repro:*"; then
     REPRO_ARGS+=(--require-all)
+    for id in $(allowed_repro_ids); do
+        REPRO_ARGS+=(--allow-skip "$id")
+    done
 fi
 if [ -f "$NTFS_IMG" ]; then
     REPRO_ARGS+=(--ntfs-image "$NTFS_IMG")
-else
-    echo "SKIPPED R7 NTFS fallback (bench image missing)"
 fi
 if [ -f "$FAT32_IMG" ]; then
     REPRO_ARGS+=(--fat32-image "$FAT32_IMG")
 else
     # D-147: bench/make_images.py needs root for loop mounts. Without it, use
-    # the no-root smoke FAT32 fixture so the FAT32-dependent controls still
-    # run (this replaces the separate CI review-repro job).
+    # the no-root smoke FAT32 fixture so the FAT32-only controls (X20) still
+    # run. R8 also needs the NTFS bench image, so it stays a SKIP (D-560).
     python3 scripts/make_smoke_image.py --out "$REPRO_WORK/fixture" >/dev/null
     REPRO_ARGS+=(--fat32-image "$REPRO_WORK/fixture/smoke_fat32.img")
-    echo "NOTE R8 S1 multipart uses the smoke FAT32 fixture (bench image missing)"
+    echo "NOTE FAT32-only controls use the smoke FAT32 fixture; R7 and R8 need the NTFS bench image"
 fi
 python3 scripts/review_repro.py "${REPRO_ARGS[@]}"
+record_repro_skips "$REPRO_SKIPS"
 
 echo "== declared-size scan plans (X08b/X26) =="
 python3 scripts/repro_x08b.py --lazare target/release/lazare
 python3 scripts/repro_x26.py --lazare target/release/lazare
 
 echo "== golden (G7) =="
-if [ -f "bench/images/all-deleted_fat32.img" ]; then
+if bench_images_present; then
     python3 scripts/golden.py --lazare target/release/lazare
 else
-    echo "SKIPPED golden (bench images missing)"
+    skip golden "bench images missing (see bench-images)"
 fi
 
 echo "== benchmark smoke =="
-if python3 -c "import json, hashlib" >/dev/null 2>&1; then
-    if ! python3 bench/run_benchmark.py --smoke; then
-        echo "SKIPPED benchmark smoke (failed; see output above)"
-        echo "GATE INCOMPLETE (smoke skipped)"
-        exit 1
-    fi
-else
-    echo "SKIPPED benchmark smoke (python deps missing)"
+if ! python3 bench/run_benchmark.py --smoke; then
+    echo "FAIL benchmark smoke (see output above)"
+    exit 1
 fi
 
-echo "GATE GREEN"
+gate_summary

@@ -9,29 +9,29 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 | Crate | Version | Purpose | License |
 |---|---:|---|---|
 | `anyhow` | 1.0.105 | Context for errors in the CLI/binary; lib returns `Result` with context | MIT OR Apache-2.0 |
-| `anstream` | 1.0.1 | Colour-aware writer for the terminal UI: strips escape sequences when colour is off, enables VT or translates to the console API on Windows (D-126); already in the tree through clap | MIT OR Apache-2.0 |
-| `anstyle` | 1.0.15 | Style values (colour, bold) rendered by the terminal UI (D-126); already in the tree through clap | MIT OR Apache-2.0 |
+| `anstream` | 1.0.1 | Colour-aware writer for the terminal UI: strips escape sequences when colour is off, enables VT or translates to the console API on Windows; already in the tree through clap | MIT OR Apache-2.0 |
+| `anstyle` | 1.0.15 | Style values (colour, bold) rendered by the terminal UI; already in the tree through clap | MIT OR Apache-2.0 |
 | `clap` (derive) | 4.6.10 | Argument parsing, `--help`, enum values | MIT OR Apache-2.0 |
-| `clap_complete` | 4.6.12 | Shell completion scripts of `lazare completions`, generated from the clap command (D-416) | MIT OR Apache-2.0 |
-| `clap_mangen` | 0.3.4 | Manual pages of `lazare man`, generated from the clap command; brings `roff` 1.1.1 (D-416) | MIT OR Apache-2.0 |
-| `ctrlc` | 3.5.4 | Cooperative SIGINT/Ctrl-C handler for scans (H-28) | MIT OR Apache-2.0 |
+| `clap_complete` | 4.6.12 | Shell completion scripts of `lazare completions`, generated from the clap command | MIT OR Apache-2.0 |
+| `clap_mangen` | 0.3.4 | Manual pages of `lazare man`, generated from the clap command; brings `roff` 1.1.1 | MIT OR Apache-2.0 |
+| `ctrlc` | 3.5.4 | Cooperative SIGINT/Ctrl-C handler for scans | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | CRC-32 of PNG chunks and ZIP/RAR entries | MIT OR Apache-2.0 |
 | `flate2` | 1.1.11 | Inflate PNG IDAT and deflated ZIP entries when validating | MIT OR Apache-2.0 |
 | `jpeg-decoder` | 0.3.2 | JPEG decoding when `--validate decode` (not used in the benchmark); see the note below | MIT OR Apache-2.0 |
 | `md-5` | 0.11.0 | MD5 of E01 images written by `lazare image` | MIT OR Apache-2.0 |
-| `sha1` | 0.11.0 | SHA-1 of E01 images: the `digest` section written, and stored hashes checked (D-446, D-447) | MIT OR Apache-2.0 |
+| `sha1` | 0.11.0 | SHA-1 of E01 images: the `digest` section written, and stored hashes checked | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Fast header/footer search on large images | Unlicense OR MIT |
-| `miniz_oxide` | 0.9.1 | Inflater state that can be cloned at a cluster boundary, to follow a deflated ZIP entry through several pieces (`--recover index`, D-156); already in the tree through `flate2` | MIT OR Zlib OR Apache-2.0 |
+| `miniz_oxide` | 0.9.1 | Inflater state that can be cloned at a cluster boundary, to follow a deflated ZIP entry through several pieces (`--recover index`); already in the tree through `flate2` | MIT OR Zlib OR Apache-2.0 |
 | `rayon` | 1.12.0 | Parallel carving by chunk, deterministic results | MIT OR Apache-2.0 |
 | `serde` | 1.0.230 | Serialize report | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.157 | JSON report | MIT OR Apache-2.0 |
-| `sha2` | 0.11.3 | File/image SHA-256, streaming (moved to 0.11 with `md-5`, D-149) | MIT OR Apache-2.0 |
+| `sha2` | 0.11.3 | File/image SHA-256, streaming (moved to 0.11 with `md-5`) | MIT OR Apache-2.0 |
 | `tempfile` | 3.27.0 | Temporary spool for stdin images; temporary directories in integration tests | MIT OR Apache-2.0 |
-| `terminal_size` | 0.4.4 | Console width for the status line and tables on Linux and Windows without `unsafe` in Lazare (D-126) | MIT OR Apache-2.0 |
-| `toml_edit` | 0.25.19 | Reads `--config` files, parse only, with the positions used to name the line of a bad key (D-158); already in the tree through `proc-macro-crate` | MIT OR Apache-2.0 |
-| `rustix` (`fs`) | 1.1.6 | Unix: `syncfs` of the output file system for `--sync batch` on Linux (H-56), and `flock` of the `lazare image` lock file (D-443) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `terminal_size` | 0.4.4 | Console width for the status line and tables on Linux and Windows without `unsafe` in Lazare | MIT OR Apache-2.0 |
+| `toml_edit` | 0.25.19 | Reads `--config` files, parse only, with the positions used to name the line of a bad key; already in the tree through `proc-macro-crate` | MIT OR Apache-2.0 |
+| `rustix` (`fs`) | 1.1.6 | Unix: `syncfs` of the output file system for `--sync batch` on Linux, and `flock` of the `lazare image` lock file | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `mimalloc` | 0.1.52 | musl targets only: allocator of the static release binaries (R2-02) | MIT |
-| `lazare-winio` | 0.1.0 (path, `crates/winio`) | Windows only: length and logical sector size of a raw disk or volume through `DeviceIoControl` (D-136); the only `unsafe` code of the project, outside the `lazare` crate | MIT |
+| `lazare-winio` | 0.1.0 (path, `crates/winio`) | Windows only: length and logical sector size of a raw disk or volume, extended volume reads (`DeviceIoControl`) and the final path of an opened handle (`GetFinalPathNameByHandleW`); the only `unsafe` code of the project, outside the `lazare` crate | MIT |
 | `windows-sys` | 0.101.0 | Windows only, through `lazare-winio`: the `DeviceIoControl` binding and the IOCTL structures (0.61.2 stays in the lock file through other dependencies) | MIT OR Apache-2.0 |
 
 ## Dev dependencies
@@ -86,7 +86,7 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 - `cargo deny check` runs in the `dependencies` job of
   `.github/workflows/ci.yml` and in `scripts/gate.sh` when `cargo-deny` is
   installed. `cargo-audit` is not used.
-- Dependabot proposes weekly updates for Cargo and GitHub Actions (D-147);
+- Dependabot proposes weekly updates for Cargo and GitHub Actions;
   each is merged only after CI passes.
 
 ## Upgrade rules
@@ -96,4 +96,4 @@ versions below are taken from `Cargo.lock` at release time; builds/gates use
 3. Do not add a crate whose `unsafe` spreads into Lazare's parsers; crates already
    used (`sha2`, `flate2`, `rayon`, `jpeg-decoder`) are allowed internal
    `unsafe`, but the `lazare` crate stays `#![forbid(unsafe_code)]`.
-4. Do not use a decode library as an oracle for the benchmark (see D-15).
+4. Do not use a decode library as an oracle for the benchmark (the reason is recorded in `docs/DECISIONS.md`).

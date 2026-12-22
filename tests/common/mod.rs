@@ -215,16 +215,20 @@ pub fn jpeg_with_cluster_split(cluster: usize) -> Vec<u8> {
 /// Insert a tEXt chunk so the IEND boundary crosses a cluster boundary after
 /// the IDAT payload starts.  Both PNG fragments carry valid chunk bytes; only
 /// their concatenation has valid CRCs and a complete zlib stream.
+///
+/// D-576: `cluster` must be at least 65 (the `Comment\0` keyword is part of
+/// the payload); a smaller one used to underflow below the checked chain.
 pub fn png_with_cluster_split(cluster: usize) -> Vec<u8> {
     let base = png_1x1();
-    let payload_len = cluster
+    let filler = cluster
         .checked_sub(33)
         .and_then(|v| v.checked_sub(12))
         .and_then(|v| v.checked_sub(8))
         .and_then(|v| v.checked_sub(4))
+        .and_then(|v| v.checked_sub(8))
         .expect("cluster is large enough for the PNG fixture");
     let mut text_chunk = b"Comment\0".to_vec();
-    text_chunk.extend(std::iter::repeat_n(b'P', payload_len - 8));
+    text_chunk.extend(std::iter::repeat_n(b'P', filler));
     let mut out = vec![];
     out.extend_from_slice(&base[..33]); // signature + IHDR
     out.extend_from_slice(&chunk(b"tEXt", &text_chunk));

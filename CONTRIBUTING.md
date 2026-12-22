@@ -45,9 +45,17 @@ Release and distributed builds never enable it (D-143).
 ## Hard rules
 
 - **No `unsafe`.** The crate root forbids `unsafe_code` (`#![forbid(unsafe_code)]`).
-  The one exception is `crates/winio` (D-136): two Windows `DeviceIoControl`
-  calls that size a disk or volume, each with its safety argument beside it.
-  It is compiled only on Windows and holds no parser.
+  The one exception is `crates/winio` (D-136): three `unsafe` blocks, the
+  Windows `DeviceIoControl` calls that size a disk or volume and allow
+  extended volume reads, and `GetFinalPathNameByHandleW`, each with its safety
+  argument beside it. It is compiled only on Windows and holds no parser.
+- **Internal IDs stay out of user-facing text.** Decision and finding
+  numbers (`D-…`, `H-…` and the like) may appear in code comments and in the
+  developer documents (this file, `docs/ARCHITECTURE.md`,
+  `docs/PERFORMANCE.md`, `docs/VALIDATION.md`, `docs/BENCHMARK_PROTOCOL.md`,
+  `docs/STYLE.md` and the records `DECISIONS.md`, `PROGRESS.md`, `REVIEW_RESPONSE.md`), never
+  in program output, reports or the user documents. `tests/no_internal_codes.rs`
+  lists both sets and fails on a new document that is in neither.
 - **No panic/`unwrap`/`expect`/unchecked indexing on image data.** The
   `src/fs/*` and `src/signatures/*` modules enable
   `#![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]`;

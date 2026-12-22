@@ -8,7 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rustc-check-cfg=cfg(lazare_has_mkntfs)");
 
-    // H-29: the five mkntfs-dependent integration tests are visible SKIPs by
+    // H-29: the seven mkntfs-dependent integration tests are visible SKIPs by
     // default. CI opts in (and installs ntfs-3g) so a missing tool is a hard
     // failure there instead of a silent pass.
     if require_mkntfs() {

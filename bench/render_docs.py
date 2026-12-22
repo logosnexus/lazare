@@ -62,13 +62,18 @@ def parse_scan_help(text: str) -> list[dict[str, str]]:
             continue
 
         default = DEFAULT_RE.search(stripped)
-        if default:
-            current["default"] = default.group(1).strip()
-            collecting_description = False
-            continue
         alias = ALIAS_RE.search(stripped)
-        if alias:
-            current["alias"] = alias.group(1).strip()
+        if default or alias:
+            if default:
+                current["default"] = default.group(1).strip()
+            if alias:
+                current["alias"] = alias.group(1).strip()
+            # D-571: clap puts a short help and its marker on one line
+            # ("Volumes to scan ... [default: all]"); keep the text before it.
+            first = min(m.start() for m in (default, alias) if m)
+            text = stripped[:first].strip()
+            if collecting_description and text and not current["description"]:
+                current["description"] = text
             collecting_description = False
             continue
         if stripped.startswith("[possible values:") or stripped.startswith("- "):
@@ -112,9 +117,39 @@ def render_table(records: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def generated_block(lazare: Path) -> str:
+# Sources that a rebuilt binary would reflect (D-571).
+SOURCE_GLOBS = ("src/**/*.rs", "build.rs")
+
+
+def default_binary() -> Path:
+    """The release binary of the current target directory."""
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    return target / "release" / "lazare"
+
+
+def stale_against_sources(lazare: Path) -> Path | None:
+    """The newest source file when it is newer than `lazare`, else None."""
+    built = lazare.stat().st_mtime
+    newest = None
+    for pattern in SOURCE_GLOBS:
+        for path in ROOT.glob(pattern):
+            if path.stat().st_mtime > built and (newest is None or path.stat().st_mtime > newest.stat().st_mtime):
+                newest = path
+    return newest
+
+
+def generated_block(lazare: Path, allow_stale: bool = False) -> str:
     if not lazare.is_file():
         raise SystemExit(f"lazare binary not found: {lazare}")
+    # D-571: a binary older than the sources prints an old --help, so --check
+    # would report a mismatch that is not in the docs and --write would write
+    # an old table. Refuse it unless --allow-stale.
+    newer = None if allow_stale else stale_against_sources(lazare)
+    if newer is not None:
+        raise SystemExit(
+            f"G9 FAIL: {lazare} is older than {newer.relative_to(ROOT)}; rebuild it "
+            "(cargo build --release --locked) or pass --lazare with a current binary"
+        )
     text = subprocess.run(
         [str(lazare), "scan", "--help"],
         check=True,
@@ -205,7 +240,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="fail if a generated block is stale")
     parser.add_argument("--write", action="store_true", help="rewrite the generated blocks")
-    parser.add_argument("--lazare", type=Path, default=Path("target/release/lazare"))
+    parser.add_argument(
+        "--lazare", type=Path, default=None,
+        help="binary whose --help is rendered (default: the release binary of $CARGO_TARGET_DIR or target/)",
+    )
+    parser.add_argument(
+        "--allow-stale", action="store_true",
+        help="use the binary even when a source file is newer than it",
+    )
     parser.add_argument(
         "--flags-doc", type=Path, default=Path("docs/USAGE.md"),
         help="file holding the generated scan flag table",
@@ -218,7 +260,9 @@ def main() -> int:
     if args.check == args.write:
         parser.error("choose exactly one of --check or --write")
 
-    flags = generated_block(args.lazare.resolve())
+    lazare = (args.lazare or default_binary()).resolve()
+    args.lazare = lazare
+    flags = generated_block(lazare, args.allow_stale)
     tests, total = generated_test_block()
     flags_doc = args.flags_doc.resolve()
     tests_doc = args.tests_doc.resolve()

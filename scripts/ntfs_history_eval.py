@@ -90,4 +90,7 @@ def main():
         }, indent=1))
 
 
-main()
+# D-570: only a run as a script evaluates; importing the module (a test, a
+# notebook) must not read sys.argv.
+if __name__ == "__main__":
+    main()

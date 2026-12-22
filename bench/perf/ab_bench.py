@@ -14,7 +14,9 @@ SHA-256) and the JSON report with timing/path keys stripped.
 With --matrix it runs the H-59 option set (threads 2, --sync none) once per
 binary and compares the digest, file count, exit code, leftover temporaries
 and the stripped report.  A differing row must be named in
-identity-exceptions.toml with a reason, otherwise the command exits 1.
+identity-exceptions.toml with a reason, otherwise the command exits 1.  Each
+run must also finish (exit 0, or 3 with warnings) unless its exception lists
+the code in `allowed_rc`; the exit codes are printed per row (D-569).
 """
 import argparse
 import hashlib
@@ -25,6 +27,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 TIMING_KEYS = {
@@ -120,14 +123,18 @@ def run(binary, image, args, outroot, tag):
     cmd = [binary, "scan", image, "-o", out, "--quiet", "--json-report", rep] + args
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    peak = 0
-    while proc.poll() is None:
+    # D-569: stderr goes to a file, not a pipe nobody drains while polling;
+    # a child that wrote more than the pipe buffer blocked forever.
+    with tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err_file)
+        peak = 0
+        while proc.poll() is None:
+            peak = max(peak, vmhwm(proc.pid))
+            time.sleep(0.005)
+        wall = time.monotonic() - t0
         peak = max(peak, vmhwm(proc.pid))
-        time.sleep(0.005)
-    wall = time.monotonic() - t0
-    peak = max(peak, vmhwm(proc.pid))
-    err = proc.stderr.read().decode(errors="replace")
+        err_file.seek(0)
+        err = err_file.read().decode(errors="replace")
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
     digest, files = tree(out) if os.path.isdir(out) else ("-", 0)
@@ -161,6 +168,20 @@ def report_diff(left, right):
     return [key for key in keys if left.get(key) != right.get(key)]
 
 
+# D-569: a scan that finished. 3 is "finished with warnings", which budget
+# rows such as max-memory-16m reach; 1, 2, 4 or a signal never count.
+COMPLETED_RC = (0, 3)
+
+
+def rc_failures(runs, allowed):
+    """Runs whose exit code is not a completed scan (or an allowed code)."""
+    return [
+        f"{key} exited {run['rc']}"
+        for key, run in sorted(runs.items())
+        if run["rc"] not in COMPLETED_RC and run["rc"] not in allowed
+    ]
+
+
 def compare(run_a, run_b):
     diffs = []
     if run_a["rc"] != run_b["rc"]:
@@ -189,7 +210,7 @@ def load_exceptions(path):
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
     return {
-        row["row"]: row.get("reason", "")
+        row["row"]: {"reason": row.get("reason", ""), "rc": set(row.get("allowed_rc", []))}
         for row in data.get("exception", [])
         if "row" in row
     }
@@ -214,9 +235,17 @@ def matrix(a, args):
                 bins[key], a.image, row_args, os.path.join(out, f"{index:02d}-{name}"), f"{key}{index}"
             )
         diffs = compare(runs["A"], runs["B"])
-        if diffs and name in exceptions:
+        exception = exceptions.get(name, {"reason": "", "rc": set()})
+        # D-569: identical failures are not identical output. A run that did
+        # not finish fails the row unless its exception names that exit code.
+        bad_rc = rc_failures(runs, exception["rc"])
+        if bad_rc:
+            status = "FAILED"
+            note = "; ".join(bad_rc + diffs)
+            failed = True
+        elif diffs and name in exceptions:
             status = "exception"
-            note = exceptions[name]
+            note = exception["reason"]
         elif diffs:
             status = "DIFF"
             note = "; ".join(diffs)
@@ -252,6 +281,7 @@ def matrix(a, args):
                 "identical": sum(row["status"] == "identical" for row in rows),
                 "exceptions": sum(row["status"] == "exception" for row in rows),
                 "diff": sum(row["status"] == "DIFF" for row in rows),
+                "rc_failed": sum(row["status"] == "FAILED" for row in rows),
                 "failed": failed,
                 "results": rows,
             }

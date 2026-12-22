@@ -1,0 +1,61 @@
+# D-575: the `#[ignore]`d tests on a schedule.
+#
+# They are the broadest regression guards (the 10,000-mutation PDF
+# differentials, the every-cut PNG sweep) and too slow for every push, so
+# nothing ran them. The mkntfs tests are not ignored here: LAZARE_REQUIRE_MKNTFS
+# turns them on in the ordinary test job, which runs them on every push. The
+# exFAT export test writes its images for exfatprogs' fsck.exfat, which checks
+# them in the next step.
+name: ignored tests
+
+on:
+  schedule:
+    - cron: "41 20 * * *" # 03:41 Asia/Saigon
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ignored-tests-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  ignored:
+    name: cargo test -- --ignored
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      LAZARE_REQUIRE_MKNTFS: "1"
+      LAZARE_EXFAT_FIXTURE_DIR: ${{ github.workspace }}/target/exfat-fixture
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ignored-tests
+      - uses: ./.github/actions/test-deps
+      - name: Install exfatprogs
+        run: |
+          set -euo pipefail
+          for _ in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y exfatprogs; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
+      - name: Ignored tests (release build, as their reasons ask)
+        run: |
+          set -euo pipefail
+          mkdir -p "$LAZARE_EXFAT_FIXTURE_DIR"
+          cargo test --release --all-features --locked -- --ignored
+      - name: fsck.exfat accepts the exported exFAT fixtures
+        run: |
+          set -euo pipefail
+          for image in "$LAZARE_EXFAT_FIXTURE_DIR"/live.img "$LAZARE_EXFAT_FIXTURE_DIR"/deleted.img; do
+            fsck.exfat -n "$image"
+          done

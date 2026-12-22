@@ -135,6 +135,23 @@ def run_case(args: argparse.Namespace, image: Path, image_format: str) -> tuple[
     return code, elapsed, usage.ru_maxrss / 1024.0, log
 
 
+# D-563: the typed error each hostile declaration is refused with.
+REFUSALS = {
+    "vhd": "VHD BAT has 1 entries but",
+    "e01": "table entries were found",
+    "split": "is empty",
+}
+
+
+def outcome_ok(code: int, has_report: bool, log: str, refusal: str) -> bool:
+    """A finished scan with its report, or exit 1 with the expected refusal."""
+    if code in (0, 3):
+        return has_report
+    if code == 1:
+        return refusal in log and "panicked" not in log
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lazare", type=Path, required=True)
@@ -150,22 +167,25 @@ def main() -> int:
     ok = True
     with tempfile.TemporaryDirectory(prefix="lazare-x26-") as td:
         work = Path(td)
+        # D-563: each declaration is either scanned (exit 0/3 with a report)
+        # or refused up front with exit 1 and its own typed error. Exit 1 for
+        # any other reason, or without that error, is a failure.
         fixtures = [
-            ("vhd", build_vhd(work), "vhd"),
-            ("e01", build_e01(work), "e01"),
-            ("split", build_split(work, args.split_count), "split"),
+            ("vhd", build_vhd(work), "vhd", REFUSALS["vhd"]),
+            ("e01", build_e01(work), "e01", REFUSALS["e01"]),
+            ("split", build_split(work, args.split_count), "split", REFUSALS["split"]),
         ]
-        for name, image, image_format in fixtures:
+        for name, image, image_format, refusal in fixtures:
             code, elapsed, rss_mib, log = run_case(args, image, image_format)
             report = image.parent / f"report-{image.stem}.json"
+            text = log.read_text(errors="replace")
             passed = (
-                code in (0, 1, 3)
+                outcome_ok(code, report.exists(), text, refusal)
                 and rss_mib <= args.max_rss_mib
                 and elapsed <= args.max_seconds
-                and (report.exists() or code == 1)
             )
             ok &= passed
-            detail = " ".join(log.read_text(errors="replace").split())[:160]
+            detail = " ".join(text.split())[:160]
             print(
                 f"X26 {name.upper()} {'PASS' if passed else 'FAIL'} exit={code} "
                 f"elapsed={elapsed:.2f}s peak_rss_mib={rss_mib:.1f} "

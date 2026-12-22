@@ -105,7 +105,9 @@ pinned fixture SHA-256 `a98712942c7043326c93ec51917c2bf3e0dd34b0eb884b22be8440c1
 and output digest `d6f4379f…` with its Pillow build; this machine with Pillow
 12.3.0 and Python 3.13 regenerates SHA-256
 `0f9e0de56b2ad9d0ccdb71ca2479888fd7e90bc7401506eae20e1c67050d9aff` and output
-digest `8c9d5607…`. Both are pinned separately in `thresholds_o.toml`. When
+digest `8c9d5607…`. Only this local pair is pinned in `thresholds_o.toml`;
+the harness run C hash is kept here as history, because nothing compares a
+fixture with it (the gate refuses a threshold key it does not read). When
 the generated fixture hash differs from the pinned local one, the gate keeps
 enforcing the read ratio and requires A/B identity but prints a `WARN` instead
 of comparing to a foreign digest. Rebuild the fixture only on a hash match; a
@@ -119,7 +121,9 @@ alternately (rule 2). Counters are read from C only; wall speed-up is
 identity against `thresholds_o.toml`; the committed baseline file is the
 reference, never a seconds threshold. `scripts/perf_gate.py`,
 `bench/perf/thresholds.toml` and `bench/perf/baseline-0.0.2.json` are frozen
-(D-96) and are not read or edited by Part O.
+(D-96) and are not read or edited by Part O. D-567 removed the entries of
+`thresholds.toml` that `perf_gate.py` never evaluated and made it refuse such
+entries; the limits it does check are unchanged.
 
 ## 7. Reproducing a measurement
 

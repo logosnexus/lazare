@@ -26,7 +26,39 @@ def main() -> int:
             text=True,
         ).stdout
     )
-    root = metadata["resolve"]["root"] if metadata.get("resolve") else None
+    try:
+        doc = build_document(metadata)
+    except ValueError as exc:
+        print(f"SBOM FAIL: {exc}")
+        return 1
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    print(f"SBOM OK: {len(doc['packages'])} packages -> {args.out}")
+    return 0
+
+
+ROOT_ID = "SPDXRef-Package-lazare"
+
+
+def root_package_id(metadata: dict) -> str:
+    """The cargo id of the package the SBOM describes.
+
+    D-570: `resolve.root` when cargo gives one, else the one workspace member
+    named `lazare`. Without either the SBOM would describe a package it never
+    lists, so that is an error.
+    """
+    resolve = metadata.get("resolve") or {}
+    if resolve.get("root"):
+        return resolve["root"]
+    members = set(metadata.get("workspace_members") or [])
+    named = [p["id"] for p in metadata["packages"] if p["id"] in members and p["name"] == "lazare"]
+    if len(named) == 1:
+        return named[0]
+    raise ValueError("cannot tell the root package: no resolve.root and no single workspace member named lazare")
+
+
+def build_document(metadata: dict) -> dict:
+    root = root_package_id(metadata)
     packages = sorted(
         metadata["packages"],
         key=lambda p: (p["name"], p["version"], str(p.get("source") or "")),
@@ -39,13 +71,13 @@ def main() -> int:
         "name": "Lazare",
         "documentNamespace": "https://example.invalid/lazare/spdx/cargo-lock",
         "creationInfo": {"created": "1970-01-01T00:00:00Z", "creators": ["Tool: cargo-metadata"]},
-        "documentDescribes": ["SPDXRef-Package-lazare"],
+        "documentDescribes": [ROOT_ID],
         "packages": [],
         "relationships": [],
     }
     seen: set[str] = set()
     for package in packages:
-        ident = "SPDXRef-Package-lazare" if package["id"] == root else "SPDXRef-Package-" + hashlib.sha256(
+        ident = ROOT_ID if package["id"] == root else "SPDXRef-Package-" + hashlib.sha256(
             f"{package['name']}@{package['version']}@{package.get('source')}".encode()
         ).hexdigest()[:16]
         if ident in seen:
@@ -64,16 +96,15 @@ def main() -> int:
         if package["id"] != root:
             doc["relationships"].append(
                 {
-                    "spdxElementId": "SPDXRef-Package-lazare",
+                    "spdxElementId": ROOT_ID,
                     "relationshipType": "DEPENDS_ON",
                     "relatedSpdxElement": ident,
                 }
             )
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
-    print(f"SBOM OK: {len(doc['packages'])} packages -> {args.out}")
-    return 0
+    if not any(p["SPDXID"] == ROOT_ID for p in doc["packages"]):
+        raise ValueError(f"the root package {root} is not in cargo metadata's package list")
+    return doc
 
 
 if __name__ == "__main__":

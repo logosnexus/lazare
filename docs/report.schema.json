@@ -299,7 +299,7 @@
       "additionalProperties": false,
       "properties": {
         "offset": { "type": "integer", "minimum": 0 },
-        "type": { "enum": ["jpeg", "png", "pdf", "docx", "xlsx", "sqlite", "pptx", "mp4", "zip", "rar"] },
+        "type": { "enum": ["jpeg", "png", "pdf", "docx", "xlsx", "sqlite", "pptx", "mp4", "zip", "rar", "custom"], "description": "The same file types as files[].type" },
         "message": { "type": "string" }
       }
     },
