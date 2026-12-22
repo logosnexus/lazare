@@ -28,7 +28,9 @@ behind it where one exists.
   in use. A bigalloc volume whose primary superblock is lost is not read
   through a backup, since only the group sizes of volumes without clusters
   are looked for. A journal whose replay stops early (a deadline, the
-  transaction limit or the read budget) is reported as only partly replayed,
+  transaction limit, the read budget, or the memory it may keep for block
+  copies and revoke records, 64 MiB or less under `--max-memory`) is
+  reported as only partly replayed,
   and block copies whose tag checksum fails are left out. The readers were
   checked against volumes made by `mke2fs` 1.47 and
   written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
