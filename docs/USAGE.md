@@ -579,7 +579,8 @@ that match too, and `--json` writes one JSON object per file and a summary
 object. A listed path must stay inside `DIR`: an absolute path, `..` or a
 symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
 so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
-`OK`, and 1 when there is nothing to compare with or a list cannot be read.
+`OK`, and 1 when there is nothing to compare with or a list cannot be read
+(a report that holds one string longer than 1 MiB is refused as unreadable).
 
 ## Shell completions and manual pages
 

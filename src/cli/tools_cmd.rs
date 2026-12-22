@@ -531,10 +531,77 @@ fn unescape_name(name: &[u8]) -> Option<Vec<u8>> {
 
 fn read_report(path: &Path, lists: &mut Lists) -> Result<()> {
     let file = open_list(path, true)?;
-    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(StringCap::new(
+        file,
+        MAX_REPORT_STRING_BYTES,
+    )));
     serde::de::DeserializeSeed::deserialize(ReportSink { lists }, &mut reader)
         .and_then(|()| reader.end())
         .with_context(|| format!("'{}' is not a Lazare JSON report", path.display()))
+}
+
+/// D-645: the longest string a report may hold, as it stands in the JSON
+/// text (escapes included). The JSON reader keeps each key and kept value
+/// whole before [`Lists`] can charge it, so without this one multi-GiB
+/// string would be held before the lists' bound could refuse it. A report
+/// path is a carved file's relative name, far shorter.
+const MAX_REPORT_STRING_BYTES: usize = 1 << 20;
+
+/// D-645: a reader that fails as soon as one JSON string in what it passes on
+/// is longer than `limit` bytes. It follows only quotes and backslashes, which
+/// is enough: outside a string a quote can only open one.
+struct StringCap<R> {
+    inner: R,
+    limit: usize,
+    in_string: bool,
+    escaped: bool,
+    run: usize,
+}
+
+impl<R> StringCap<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            in_string: false,
+            escaped: false,
+            run: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for StringCap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        for &byte in buf.get(..n).unwrap_or_default() {
+            if !self.in_string {
+                if byte == b'"' {
+                    self.in_string = true;
+                    self.run = 0;
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+                continue;
+            }
+            self.run += 1;
+            if self.run > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "a string in the report is longer than {}",
+                        crate::util::human_size(self.limit as u64)
+                    ),
+                ));
+            }
+        }
+        Ok(n)
+    }
 }
 
 /// D-520: the report's `files[]` entries go into the lists one at a time,
@@ -1031,6 +1098,24 @@ fn shown_path(path: &[u8]) -> String {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-645: a string longer than the cap fails the read; escaped quotes
+    /// stay inside the string, and strings within the cap pass whole.
+    #[test]
+    fn d645_the_report_reader_refuses_an_overlong_string() {
+        let read = |text: &str, limit: usize| {
+            let mut out = Vec::new();
+            StringCap::new(text.as_bytes(), limit)
+                .read_to_end(&mut out)
+                .map(|_| out)
+        };
+        let ok = r#"{"files":[{"path":"abcd","sha256":"0123"}],"x":"a\"b"}"#;
+        assert_eq!(read(ok, 6).unwrap(), ok.as_bytes());
+        assert!(read(r#"{"path":"abcde"}"#, 4).is_err());
+        // The escaped quote does not end the string, so it is 6 bytes long.
+        assert!(read(r#"{"k":"ab\"cd"}"#, 5).is_err());
+        assert!(read(r#"{"k":"ab\"cd"}"#, 6).is_ok());
+    }
 
     #[test]
     fn d521_listed_form_is_relative_and_normal() {
