@@ -934,7 +934,7 @@ fn attempt_head_joins(
             declared,
         },
         footers,
-    );
+    )?;
     // H-30: a PNG CRC hit is only an oracle, not proof. Keep every distinct
     // deep-validated `(cut, gap)` solution so two good-looking joins cannot be
     // collapsed into a silent first-success `verified` result.

@@ -110,7 +110,7 @@ fn d143_gap_flags_are_charged_before_allocation() {
     // (D-144): the window is held by the guard and not cached.
     let budget = MemoryBudget::new(gap_flag_bytes(17) + 8);
     let mut cache = GapFlagCache::default();
-    let (flags, permit) = cache.fetch(&source, &budget, &stop, &request);
+    let (flags, permit) = cache.fetch(&source, &budget, &stop, &request).unwrap();
     assert_eq!(flags.start, 8 * CLUSTER);
     assert_eq!(flags.filler.len(), 17);
     assert!(flags.bytes() <= gap_flag_bytes(17));
@@ -127,7 +127,7 @@ fn d143_gap_flags_are_charged_before_allocation() {
 
     // No room even for the window: empty flags, nothing charged.
     let tiny = MemoryBudget::new(8);
-    let (flags, permit) = cache.fetch(&source, &tiny, &stop, &request);
+    let (flags, permit) = cache.fetch(&source, &tiny, &stop, &request).unwrap();
     assert!(flags.filler.is_empty() && permit.is_none());
     assert_eq!(*tiny.used.lock().unwrap(), 0);
 
@@ -136,9 +136,9 @@ fn d143_gap_flags_are_charged_before_allocation() {
         key: (0, CLUSTER, 64 * CLUSTER),
         ..request
     };
-    let (first, permit) = cache.fetch(&source, &budget, &stop, &small);
+    let (first, permit) = cache.fetch(&source, &budget, &stop, &small).unwrap();
     assert!(permit.is_none());
-    let (second, _) = cache.fetch(&source, &budget, &stop, &small);
+    let (second, _) = cache.fetch(&source, &budget, &stop, &small).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(cache.bytes, first.bytes());
     assert_eq!(*budget.used.lock().unwrap(), cache.bytes);
@@ -171,7 +171,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     let budget = MemoryBudget::new(64 * 1024);
     let mut cache = GapFlagCache::default();
 
-    let (first, permit) = cache.fetch(&source, &budget, &stop, &request(18 * CLUSTER));
+    let (first, permit) = cache
+        .fetch(&source, &budget, &stop, &request(18 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none(), "the window is cached, not guarded");
     assert_eq!(first.start, 16 * CLUSTER, "aligned to the block");
     assert_eq!(first.filler.len(), 32, "two blocks cover head + span");
@@ -180,7 +182,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     assert!(reads > 0);
 
     // Another head in the same block: no new reads, same flags.
-    let (second, permit) = cache.fetch(&source, &budget, &stop, &request(31 * CLUSTER));
+    let (second, permit) = cache
+        .fetch(&source, &budget, &stop, &request(31 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none());
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(source.reads.load(Ordering::SeqCst), reads);
@@ -188,7 +192,9 @@ fn d144_nearby_heads_share_a_cached_window() {
     // Heads in later blocks add windows up to the bound; the oldest is
     // evicted and its bytes released.
     for block in 2..2 + GAP_FLAG_WINDOWS as u64 {
-        let _ = cache.fetch(&source, &budget, &stop, &request(block * 16 * CLUSTER));
+        let _ = cache
+            .fetch(&source, &budget, &stop, &request(block * 16 * CLUSTER))
+            .unwrap();
     }
     assert_eq!(cache.windows.len(), GAP_FLAG_WINDOWS);
     assert!(cache
@@ -201,8 +207,10 @@ fn d144_nearby_heads_share_a_cached_window() {
     // A tighter budget evicts the cached windows before giving up on one.
     let tight = MemoryBudget::new(gap_flag_bytes(32));
     let mut cache = GapFlagCache::default();
-    let _ = cache.fetch(&source, &tight, &stop, &request(0));
-    let (flags, permit) = cache.fetch(&source, &tight, &stop, &request(64 * CLUSTER));
+    let _ = cache.fetch(&source, &tight, &stop, &request(0)).unwrap();
+    let (flags, permit) = cache
+        .fetch(&source, &tight, &stop, &request(64 * CLUSTER))
+        .unwrap();
     assert!(permit.is_none());
     assert_eq!(flags.start, 64 * CLUSTER);
     assert_eq!(cache.windows.len(), 1);
@@ -463,4 +471,24 @@ fn d505_png_crc_probes_are_bounded() {
     assert_eq!(probe(&source, &candidates, &one, later).len(), 1);
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-507 (review R4): gap flags whose charge was granted but which the
+/// allocator still refuses end the scan as an allocation failure, as a
+/// fragment head does, instead of a silent miss.
+#[test]
+fn d507_refused_gap_flags_are_a_fatal_allocation_failure() {
+    let source = CountingSource::new(vec![0u8; 4096]);
+    let error = gap_cluster_flags(
+        &source,
+        0,
+        4096,
+        u64::MAX >> 2,
+        &Stop::new(Instant::now(), Duration::ZERO, None),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .err()
+    .expect("the allocator cannot hold 2^62 flags");
+    assert!(crate::scan::budget::is_fatal(&error), "{error:#}");
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
 }
