@@ -72,8 +72,10 @@ pub(super) fn effective_max_output(opts: &ScanOptions) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScanMode {
-    /// Detect volumes and scan every allocated and unallocated region (default).
-    #[value(help = "detect volumes and scan all regions")]
+    /// Detect volumes and scan their unallocated space and the gaps between
+    /// them, or the whole image when no supported volume is found (default).
+    /// D-653: it used to say "every allocated and unallocated region".
+    #[value(help = "free space of the detected volumes, or the whole image if none is found")]
     Auto,
     /// Scan only unallocated space of the detected volumes.
     #[value(help = "scan only unallocated space")]

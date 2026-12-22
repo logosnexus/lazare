@@ -1372,3 +1372,16 @@ fn d652_threads_are_bounded() {
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
+
+/// D-653: `--mode auto`'s help says what it scans when a volume is found
+/// (its free space), not "all regions".
+#[test]
+fn d653_mode_auto_help_matches_what_it_scans() {
+    let out = run(&["scan", "--help"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("free space of the detected volumes, or the whole image if none is found"),
+        "{text}"
+    );
+    assert!(!text.contains("scan all regions"), "{text}");
+}
