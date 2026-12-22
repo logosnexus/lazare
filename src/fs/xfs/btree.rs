@@ -65,6 +65,10 @@ pub struct Walk<'v, 'a, 'b> {
     pub shape: Shape,
     pub max_blocks: usize,
     pub blocks_read: usize,
+    /// D-581: blocks after which [`Self::leaves`] ends quietly, with
+    /// [`Self::truncated`] set, instead of failing as at `max_blocks`.
+    pub stop_at: usize,
+    pub truncated: bool,
     visited: BTreeSet<u64>,
 }
 
@@ -75,6 +79,8 @@ impl<'v, 'a, 'b> Walk<'v, 'a, 'b> {
             shape,
             max_blocks,
             blocks_read: 0,
+            stop_at: usize::MAX,
+            truncated: false,
             visited: BTreeSet::new(),
         }
     }
@@ -179,6 +185,10 @@ impl<'v, 'a, 'b> Walk<'v, 'a, 'b> {
         while let Some((ptr, level)) = stack.pop() {
             if self.volume.ctx.reads.stop.reached() {
                 bail!("xfs: the tree walk was stopped");
+            }
+            if self.blocks_read >= self.stop_at {
+                self.truncated = true;
+                return Ok(());
             }
             let (bytes, records) = self.block(ptr, level)?;
             if level == 0 {

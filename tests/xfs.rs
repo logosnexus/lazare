@@ -686,31 +686,52 @@ fn scan_with(bytes: Vec<u8>, limits: &fs::MetadataLimits) -> fs::DeletedEntries 
 
 #[test]
 fn d480_the_inode_scan_ends_at_the_cap_and_counts_every_group_it_left() {
+    // D-581: the free slots left are counted from the AGI and superblock
+    // free counts. Group 0 of xfs_v5 holds every free inode; group 1 none.
     let bytes = image("xfs_v5");
-    let src = MemSource::new(bytes.clone());
-    let info = fs::detect(&src, src.len(), None, None).unwrap();
-    let per_block = info.cluster_size / detail(&info, "inode_size");
-    let second_group = detail(&info, "ag_blocks") * per_block;
-    // One candidate is the cap: the scan ends in the first group, and the
-    // second group, never reached, counts as unscanned in full.
+    let be32 =
+        |b: &[u8], at: usize| u64::from(u32::from_be_bytes(b[at..at + 4].try_into().unwrap()));
+    let be64 = |b: &[u8], at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
+    let group0_free = be32(&bytes, 1024 + 28);
+    assert!(group0_free > 1);
+    assert_eq!(be64(&bytes, 136), group0_free, "sb_ifree");
+    // One candidate is the cap: the scan lists one slot of group 0, and the
+    // rest of its free slots count as unscanned.
     let limits = fs::MetadataLimits {
         max_candidates: 1,
         ..fs::DEFAULT_METADATA_LIMITS
     };
     let found = scan_with(bytes.clone(), &limits);
-    assert!(
-        found.scan.mft_unscanned >= second_group,
-        "{} < {second_group}",
-        found.scan.mft_unscanned
+    assert_eq!(
+        found.scan.mft_unscanned,
+        group0_free - 1,
+        "{:?}",
+        found.scan
     );
-    // So does the scan budget.
+    // So does the scan budget, which here also leaves group 1 unreached:
+    // the free inodes the superblock counts beyond group 0's are its own.
     let limits = fs::MetadataLimits {
         max_mft_scan_bytes: 512,
         ..fs::DEFAULT_METADATA_LIMITS
     };
-    let found = scan_with(bytes, &limits);
+    let found = scan_with(bytes.clone(), &limits);
     assert_eq!(found.scan.mft_scanned, 1);
-    assert!(found.scan.mft_unscanned >= second_group);
+    assert_eq!(
+        found.scan.mft_unscanned,
+        group0_free - 1,
+        "{:?}",
+        found.scan
+    );
+    let mut more = bytes;
+    more[136..144].copy_from_slice(&(group0_free + 100).to_be_bytes());
+    reseal_superblock(&mut more);
+    let found = scan_with(more, &limits);
+    assert_eq!(
+        found.scan.mft_unscanned,
+        group0_free - 1 + 100,
+        "{:?}",
+        found.scan
+    );
 }
 
 #[test]
@@ -757,4 +778,110 @@ fn d485_files_of_a_volume_with_a_realtime_section_are_unsupported() {
             entry.notes
         );
     }
+}
+
+/// An image source that counts its reads.
+struct CountingSource {
+    inner: MemSource,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl ImageSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// Reads of the inode scan of `bytes` under `limits`, and what it found.
+fn scan_reads(bytes: Vec<u8>, limits: &fs::MetadataLimits) -> (u64, fs::DeletedEntries) {
+    let src = CountingSource {
+        inner: MemSource::new(bytes),
+        reads: Default::default(),
+    };
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let ctx = fs::VolumeCtx {
+        source: &src,
+        offset: info.offset,
+        max_len: info.length,
+        partition_index: None,
+        partition_type: None,
+        reads: Default::default(),
+        fat: None,
+    };
+    src.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+    let found = fs::deleted_entries_for(&ctx, &info, limits).unwrap();
+    (src.reads.load(std::sync::atomic::Ordering::Relaxed), found)
+}
+
+/// `xfs_v5` with group 0's one-leaf inode tree replaced by a root node (block
+/// 100) over `leaves` copies of that leaf (blocks 101 on, free space).
+fn xfs_v5_with_inode_leaves(leaves: usize) -> Vec<u8> {
+    let mut bytes = image("xfs_v5");
+    let block = 4096usize;
+    let leaf = 3 * block;
+    assert_eq!(&bytes[leaf..leaf + 4], b"IAB3");
+    let original = bytes[leaf..leaf + block].to_vec();
+    let seal = |buf: &mut [u8]| {
+        buf[52..56].fill(0);
+        let sum = crc32c(buf);
+        buf[52..56].copy_from_slice(&sum.to_le_bytes());
+    };
+    for i in 0..leaves {
+        let at = (101 + i) * block;
+        let copy = &mut bytes[at..at + block];
+        copy.copy_from_slice(&original);
+        copy[16..24].copy_from_slice(&((at / 512) as u64).to_be_bytes());
+        seal(copy);
+    }
+    let node_at = 100 * block;
+    let node = &mut bytes[node_at..node_at + block];
+    node.fill(0);
+    node[..56].copy_from_slice(&original[..56]);
+    node[4..6].copy_from_slice(&1u16.to_be_bytes());
+    node[6..8].copy_from_slice(&(leaves as u16).to_be_bytes());
+    node[16..24].copy_from_slice(&((node_at / 512) as u64).to_be_bytes());
+    let max = (block - 56) / 8;
+    for i in 0..leaves {
+        let ptr = 56 + max * 4 + i * 4;
+        node[ptr..ptr + 4].copy_from_slice(&((101 + i) as u32).to_be_bytes());
+    }
+    seal(node);
+    let agi = 1024;
+    bytes[agi + 20..agi + 24].copy_from_slice(&100u32.to_be_bytes());
+    bytes[agi + 24..agi + 28].copy_from_slice(&2u32.to_be_bytes());
+    bytes[agi + 312..agi + 316].fill(0);
+    let sum = crc32c(&bytes[agi..agi + 512]);
+    bytes[agi + 312..agi + 316].copy_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn d581_the_inode_tree_walk_ends_at_the_cap_and_the_work_budget() {
+    // The tree is read: with no limit hit, two leaves list each slot twice.
+    let (_, two) = scan_reads(xfs_v5_with_inode_leaves(2), &fs::DEFAULT_METADATA_LIMITS);
+    let (_, one) = scan_reads(xfs_v5_with_inode_leaves(1), &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(two.scan.mft_scanned, 2 * one.scan.mft_scanned);
+    // At a cap of one candidate the walk ends in the first leaf, so 64
+    // leaves cost what two do.
+    let capped = fs::MetadataLimits {
+        max_candidates: 1,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let (few, _) = scan_reads(xfs_v5_with_inode_leaves(2), &capped);
+    let (many, _) = scan_reads(xfs_v5_with_inode_leaves(64), &capped);
+    assert_eq!(many, few, "{many} reads with 64 leaves, {few} with 2");
+    // A work budget of a few blocks ends the walk too, before the leaves.
+    let small = fs::MetadataLimits {
+        max_work_bytes: 8 * 4096,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let (few, _) = scan_reads(xfs_v5_with_inode_leaves(2), &small);
+    let (many, _) = scan_reads(xfs_v5_with_inode_leaves(64), &small);
+    assert!(many < few + 8, "{many} reads with 64 leaves, {few} with 2");
 }
