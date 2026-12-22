@@ -465,7 +465,7 @@ fn d505_png_crc_probes_are_bounded() {
     // One head allowed: the probing ends after the first.
     let one = ScanOptions {
         max_frag_candidates: 1,
-        ..opts.clone()
+        ..opts
     };
     let source = CountingSource::new(data);
     assert_eq!(probe(&source, &candidates, &one, later).len(), 1);
