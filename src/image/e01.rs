@@ -872,6 +872,21 @@ fn allocate_chunk(bytes: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// D-640: the most compressed input one chunk may consume to produce
+/// `output` bytes.
+///
+/// Deflate's worst expansion is the encoder's choice: stored blocks add 5
+/// bytes per 65 535 (about 0.01 %), fixed Huffman codes at most 9 bits per
+/// literal (12.5 %), and a dynamic block's literals at most 15 bits (under
+/// 88 %) plus a header of under 300 bytes. Twice the output plus 4 KiB (zlib
+/// header, Adler-32 and the block headers) covers any of them, and EWF writers
+/// store a chunk raw once compression stops shrinking it. A stream that needs
+/// more is hostile (for instance a run of empty stored blocks) and ends as a
+/// short chunk.
+fn max_inflate_input(output: usize) -> u64 {
+    (output as u64).saturating_mul(2).saturating_add(4096)
+}
+
 /// Inflate one chunk from at most `reference.stored_len` bytes.
 ///
 /// Returns the number of decoded bytes (the caller records a short tail when
@@ -886,7 +901,11 @@ fn inflate_windows(
     out: &mut [u8],
     counter: &AtomicU64,
 ) -> Result<usize> {
-    let stored_len = reference.stored_len;
+    // D-640: never consume more input than a real encoder needs for this
+    // chunk's output, whatever distance to the next distinct chunk start the
+    // table implies; duplicate table entries otherwise each re-read a whole
+    // crafted extent of empty blocks.
+    let stored_len = reference.stored_len.min(max_inflate_input(out.len()));
     let mut read_total = 0u64;
     let mut filled = 0usize;
     let mut produced = 0usize;
