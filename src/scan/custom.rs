@@ -44,6 +44,9 @@ struct Cursor {
     next_free: u64,
     /// No footer of this signature starts before here (already searched).
     footer_clear: u64,
+    /// D-620 (review R14): the first footer at or after `footer_clear`, once
+    /// a search has seen it, also when it lay past that search's limit.
+    next_footer: Option<u64>,
 }
 
 /// The two read buffers of the pass.
@@ -320,19 +323,16 @@ fn carve_one(
     }
     let footer_end = match &def.footer {
         Some(footer) => {
-            let from = header_end.max(cursor.footer_clear);
-            let found = match find_footer(run, footer, from, limit, work)? {
+            let search = FooterQuery {
+                from: header_end,
+                limit,
+                extent_end: hit.extent_end,
+            };
+            let found = match find_footer(run, footer, &search, cursor, work)? {
                 FooterSearch::Found(at) => Some(at),
                 FooterSearch::Absent => None,
                 FooterSearch::Stopped => return Ok(Carve::Stopped),
             };
-            if found.is_none() {
-                // Every footer start below this point was searched.
-                cursor.footer_clear = limit
-                    .saturating_sub(footer.len() as u64)
-                    .saturating_add(1)
-                    .max(cursor.footer_clear);
-            }
             found.map(|at| at.saturating_add(footer.len() as u64))
         }
         None => None,
@@ -383,32 +383,78 @@ enum FooterSearch {
     Stopped,
 }
 
+/// One footer search: the first footer that starts in
+/// `[from, limit - footer.len()]` of a carve that may not run past
+/// `extent_end`.
+struct FooterQuery {
+    from: u64,
+    limit: u64,
+    extent_end: u64,
+}
+
 /// The first footer that starts in `[from, limit - footer.len()]`, read in
 /// windows that overlap by one byte less than the footer. D-498: the run's
 /// stop is polled between windows.
+///
+/// D-620 (review R14): what a search learns is kept in `cursor`, so the
+/// headers that follow read nothing again: every window is read whole, up to
+/// the extent's end, even past the carve's limit; a window without a footer
+/// moves `footer_clear` to its end, and the first footer seen is remembered
+/// in `next_footer` until a header passes it. A run of headers whose footer
+/// never comes costs one read per window, not one per header.
 fn find_footer(
     run: &CustomRun<'_>,
     footer: &[u8],
-    from: u64,
-    limit: u64,
+    query: &FooterQuery,
+    cursor: &mut Cursor,
     work: &mut [u8],
 ) -> Result<FooterSearch> {
     let flen = footer.len() as u64;
+    let answer = |at: u64| {
+        if at.saturating_add(flen) <= query.limit {
+            FooterSearch::Found(at)
+        } else {
+            FooterSearch::Absent
+        }
+    };
+    let from = query.from.max(cursor.footer_clear);
+    match cursor.next_footer {
+        // No footer starts in `[footer_clear, at)`, so `at` is the first one
+        // from `from` on.
+        Some(at) if at >= from => return Ok(answer(at)),
+        Some(_) => cursor.next_footer = None,
+        None => {}
+    }
     let step = (work.len() as u64).saturating_sub(flen).max(1);
     let mut pos = from;
-    while pos.saturating_add(flen) <= limit {
+    while pos.saturating_add(flen) <= query.limit {
         if run.stop.check() {
             return Ok(FooterSearch::Stopped);
         }
-        let read = usize::try_from((limit - pos).min(work.len() as u64)).unwrap_or(0);
+        let read = usize::try_from(
+            query
+                .extent_end
+                .max(query.limit)
+                .saturating_sub(pos)
+                .min(work.len() as u64),
+        )
+        .unwrap_or(0);
         let Some(window) = work.get_mut(..read) else {
             bail!("custom-signature footer buffer is too small");
         };
         read_exact_at(run.source, window, pos)
             .with_context(|| format!("cannot read the image at offset {pos}"))?;
         if let Some(rel) = memchr::memmem::find(window, footer) {
-            return Ok(FooterSearch::Found(pos + rel as u64));
+            let at = pos + rel as u64;
+            cursor.footer_clear = cursor.footer_clear.max(pos);
+            cursor.next_footer = Some(at);
+            return Ok(answer(at));
         }
+        // Every footer start below this point was searched.
+        let window_end = pos.saturating_add(read as u64);
+        cursor.footer_clear = cursor
+            .footer_clear
+            .max(window_end.saturating_sub(flen).saturating_add(1));
         if (read as u64) < work.len() as u64 {
             break;
         }
@@ -602,8 +648,100 @@ pub fn fuzz_custom_signatures(text: &str, image: &[u8]) -> usize {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
-    use super::fuzz_custom_signatures;
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CountingSource {
+        data: Vec<u8>,
+        reads: AtomicU64,
+    }
+
+    impl ImageSource for CountingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    /// The carves (offset, length) of one pass over `image`, and its reads.
+    fn custom_pass(sigs: &str, image: Vec<u8>) -> (Vec<(u64, u64)>, u64) {
+        let len = image.len() as u64;
+        let opts = ScanOptions {
+            min_size: 1,
+            custom_signatures: Some(Arc::new(CustomSignatures {
+                defs: crate::signatures::custom::parse(sigs, "test.toml").unwrap(),
+                path: "test.toml".into(),
+                sha256: String::new(),
+            })),
+            ..ScanOptions::default()
+        };
+        let source = CountingSource {
+            data: image,
+            reads: AtomicU64::new(0),
+        };
+        let extents = [Extent { offset: 0, len }];
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+        let stop = Stop::never();
+        let run = CustomRun {
+            source: &source,
+            candidates: &[],
+            extents: &extents,
+            volumes: &[],
+            opts: &opts,
+            budget: &budget,
+            stop: &stop,
+        };
+        let mut records = HeldCharge::new(&budget);
+        let carves = carve_custom(
+            &run,
+            &mut records,
+            &mut ScanStats::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let carves = carves
+            .iter()
+            .map(|carve| (carve.candidate.offset, carve.output_len))
+            .collect();
+        (carves, source.reads.load(Ordering::SeqCst))
+    }
+
+    /// D-620 (review R14): a run of headers whose required footer never
+    /// comes reads the image about once, not once per header, and a footer
+    /// past one carve's limit is still found for the next header that
+    /// reaches it.
+    #[test]
+    fn d620_footer_search_reads_each_window_once() {
+        let sigs = "[[signature]]\nname = \"aa\"\nextension = \"bin\"\nheader = \"41 41\"\n\
+                    footer = \"42 42\"\nrequire-footer = true\nmax-size = \"64\"\n";
+        // 20 000 overlapping headers and no footer.
+        let (carves, reads) = custom_pass(sigs, vec![0x41; 20_000]);
+        assert!(carves.is_empty());
+        assert!(reads < 100, "{reads} reads for 20 000 headers");
+
+        // Headers every 100 bytes; the footer behind the last one is past
+        // the 64-byte limit of every header but the last.
+        let mut image = vec![0u8; 1000];
+        for at in (0..1000).step_by(100) {
+            image[at..at + 2].copy_from_slice(b"AA");
+        }
+        image[950..952].copy_from_slice(b"BB");
+        let (carves, reads) = custom_pass(sigs, image);
+        assert_eq!(carves, vec![(900, 52)]);
+        assert!(reads < 10, "{reads} reads");
+    }
 
     /// D-509: the fuzz entry point runs the pass over overlapping anchors,
     /// a footer that never comes, a header at the very end and tiny limits.
