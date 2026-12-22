@@ -2,8 +2,8 @@
 
 All terminal output comes from `src/ui/`; the engine never prints (a clippy
 deny and a `scripts/gate.sh` step enforce it). Nothing here changes what is
-carved, the report files or the exit status (D-126). The look follows the
-external design brief recorded in D-134: a carving-window banner, green headings,
+carved, the report files or the exit status. The look follows an external
+design brief (the decision is in `docs/DECISIONS.md`): a carving-window banner, green headings,
 gray frames and a column header above the findings.
 
 ## Layout
@@ -101,7 +101,7 @@ backtraces:
 | `--debug` | off | like `-vv`, plus error chains and backtraces (all commands) |
 | `--color auto\|always\|never` | `auto` | `auto` colours only a terminal and honours `NO_COLOR`, `CLICOLOR=0` and `TERM=dumb`; `always` overrides `NO_COLOR` (all commands) |
 | `--no-color` | off | same as `--color never`, and wins over `--color` (all commands) |
-| `--no-banner` | off | omit the logo, tagline and disclaimer (also the way out if the automatic character-set choice is wrong for a console); also on `info` and `image` (D-138) |
+| `--no-banner` | off | omit the logo, tagline and disclaimer (also the way out if the automatic character-set choice is wrong for a console); also on `info` and `image` |
 | `--json` | off | NDJSON on stdout: one object per finding, then a summary object |
 | `--log-file PATH` | off | append a plain-text copy (a `# Lazare v... log started ...` header, then configuration, log lines, findings, table, summary; no colour, banner or status line); an unwritable path is an error |
 
@@ -120,10 +120,10 @@ never gets the status line, and gets the banner and colour only with
 for the "output directory is not empty" check.
 
 **`lazare info`** and **`lazare image`** show the same banner as `scan` on a
-terminal (D-138; before, only `scan` had one) and take `--no-banner`. `info`
+terminal (before 0.1.0 only `scan` had one) and take `--no-banner`. `info`
 keeps its data on stdout; the banner is on stderr.
 
-**`lazare image`** (D-132) uses the same layers: an `Imaging` status line
+**`lazare image`** uses the same layers: an `Imaging` status line
 (bytes, rate, ETA and the unreadable sectors so far, in a terminal only),
 `[*]` log lines, a `Summary` block ending with `ending @ ...` and
 `warning[IMAGE_UNREADABLE_RANGES]` when ranges could not be read. Its `--json`
@@ -207,7 +207,7 @@ that `--on-read-error abort` stops prints the lines of its partial report:
 
 `src/ui/banner.rs` holds two, and only one is shown.
 
-**Window banner** (D-134, from the external design brief): a frame cut like a
+**Window banner** (from the external design brief): a frame cut like a
 carving window, from the JPEG start marker `FF D8 FF` at offset `0x0000A000` to
 the end marker `FF D9` at `0x0000D133`, around a six-row block-letter name. The
 frame is 58 columns and the wordmark 48, so it needs a terminal of 59 columns or
@@ -229,15 +229,15 @@ rows, yellow the disclaimer, which is wrapped to the width rather than cut:
     v0.1.0                            FAT/exFAT · NTFS
 ```
 
-The design's last row said `FAT32 · NTFS`; since D-133 the filesystem
-detection also reads FAT12/16 and exFAT, so the banner says so. Since D-141 a
+The design's last row said `FAT32 · NTFS`; the filesystem detection also
+reads FAT12/16 and exFAT, so the banner says so. A
 scan with no `--types` covers every supported signature, so the format row
 says `multi-format` instead of listing three; the exact set appears under
 `Signatures` in the run configuration and in `lazare signatures`. Every
 non-ASCII character is on a whitelist that a test enforces (box drawing, block
 elements, `·`), so no character of unknown width can slip into the frame.
 
-**ASCII banner** (D-126): the logo is a window carved out of a field of
+**ASCII banner**: the logo is a window carved out of a field of
 raw-data noise. Six rows of 58 columns, pure ASCII, one raw string literal per
 row, coloured at render time only. It is what every terminal that is not known
 to draw the window banner gets, and a terminal narrower than 59 columns gets
@@ -255,9 +255,9 @@ only its title row:
 The ASCII logo was chosen over two drafts: a `#` pixel wordmark over a
 `=====/=====` blade rule (clear, but generic) and a noise strip cut by a
 diagonal blade around an `FFD8` fragment (on theme, but no name and unreadable
-without colour). D-126 rejected a Unicode variant because telling a UTF-8
+without colour). A Unicode variant was first rejected because telling a UTF-8
 console from a legacy one on Windows needs an unsafe Win32 call or one more
-dependency; D-134 adds one by choosing from the environment instead (see
+dependency; the window banner adds one by choosing from the environment instead (see
 *Characters* above) and keeps the ASCII banner for everything the environment
 cannot vouch for.
 

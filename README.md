@@ -189,7 +189,7 @@ Every command, option and exit code is described in the
 
 | Input | Support |
 |---|---|
-| Filesystems | FAT12, FAT16, FAT32, exFAT, NTFS (including `$ATTRIBUTE_LIST`), ext2, ext3, ext4 (the journal is replayed in memory); other filesystems are scanned raw |
+| Filesystems | FAT12, FAT16, FAT32, exFAT, NTFS (including `$ATTRIBUTE_LIST`), ext2, ext3, ext4 (the journal is replayed in memory), XFS V4 and V5 (the log is not replayed); other filesystems are scanned raw |
 | Partitioning | MBR, GPT, superfloppy (no partition table), gaps between partitions |
 | Containers | Raw/dd, split raw (`.001`, `.002`, …), EnCase E01 (`.E01` … `.ZZZ`), VHD (fixed and dynamic), VMDK (flat and sparse), stdin |
 | Devices | `/dev/sdX` on Linux, `\\.\PhysicalDriveN` and `\\.\X:` on Windows (with `lazare image` and `scan`) |
