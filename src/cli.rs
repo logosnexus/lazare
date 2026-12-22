@@ -670,19 +670,7 @@ fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
         ui::info(format_args!("CSV report : {}", path.display()));
     }
     if let Some(path) = &args.html_report {
-        // D-135 (review bug 3): one preview decode is bounded like one
-        // decode validator, and never by more than `--max-memory`.
-        let validator = if args.max_validator_memory == 0 {
-            DEFAULT_MAX_VALIDATOR_MEMORY
-        } else {
-            args.max_validator_memory
-        };
-        let html = crate::html::HtmlOptions {
-            max_decode_memory: validator.min(args.max_memory),
-            sync: args.sync,
-            ..crate::html::HtmlOptions::default()
-        };
-        let summary = crate::html::write_html_report(report, path, &html)?;
+        let summary = crate::html::write_html_report(report, path, &html_options(args))?;
         ui::info(format_args!(
             "HTML report: {} ({} file(s), {} preview(s))",
             path.display(),
@@ -691,6 +679,31 @@ fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The HTML page's bounds for this run.
+fn html_options(args: &ScanArgs) -> crate::html::HtmlOptions {
+    // D-135 (review bug 3): one preview decode is bounded like one decode
+    // validator, and never by more than `--max-memory`.
+    let validator = if args.max_validator_memory == 0 {
+        DEFAULT_MAX_VALIDATOR_MEMORY
+    } else {
+        args.max_validator_memory
+    };
+    // D-646: so are the carved bytes one preview reads and the bytes read in
+    // total for camera lines, which had fixed bounds of their own.
+    let within = |bound: u64| match args.max_memory {
+        0 => bound,
+        limit => bound.min(limit),
+    };
+    let defaults = crate::html::HtmlOptions::default();
+    crate::html::HtmlOptions {
+        max_decode_memory: validator.min(args.max_memory),
+        max_source_bytes: within(defaults.max_source_bytes),
+        max_exif_bytes: within(defaults.max_exif_bytes),
+        sync: args.sync,
+        ..defaults
+    }
 }
 
 #[derive(Default)]
@@ -2238,6 +2251,20 @@ mod display_flag_tests {
             Ok((scan, _)) => scan,
             Err(err) => panic!("{extra:?} did not parse: {err}"),
         }
+    }
+
+    /// D-646: the HTML page's preview source and camera-line reads stay
+    /// within `--max-memory`, and keep their own bounds below it.
+    #[test]
+    fn d646_html_reads_stay_within_max_memory() {
+        let defaults = crate::html::HtmlOptions::default();
+        let html = html_options(&scan_ok(&[]));
+        assert_eq!(html.max_source_bytes, defaults.max_source_bytes);
+        assert_eq!(html.max_exif_bytes, defaults.max_exif_bytes);
+        let html = html_options(&scan_ok(&["--max-memory", "32M"]));
+        assert_eq!(html.max_source_bytes, 32 << 20);
+        assert_eq!(html.max_exif_bytes, 32 << 20);
+        assert!(html.max_decode_memory <= 32 << 20);
     }
 
     #[test]
