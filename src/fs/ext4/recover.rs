@@ -951,4 +951,48 @@ mod tests {
         assert_eq!(work, limits.max_work_bytes);
         assert_eq!(reads, n_copies);
     }
+
+    #[test]
+    fn d585_each_block_bitmap_is_read_and_charged_once() {
+        // D-475: ext4_uninit has four groups of 2048 blocks. Looking up blocks
+        // of groups 0 and 2 again and again reads and charges each bitmap
+        // once.
+        let source = Counting {
+            data: fixture("ext4_uninit"),
+            reads: Default::default(),
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        let mut recovery = Recovery {
+            volume: &volume,
+            limits: &limits,
+            names: Names::default(),
+            work: 0,
+            bitmaps: BitmapCache::default(),
+            stats: MetadataScanStats::default(),
+            out: Vec::new(),
+            emitted: BTreeSet::new(),
+        };
+        source.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Block 100 is the inode table (in use); 5000 is used by the
+        // journal in group 2, 5200 is free there.
+        for _ in 0..10 {
+            assert_eq!(recovery.bitmap_used(100), Some(true));
+            assert_eq!(recovery.bitmap_used(5000), Some(true));
+            assert_eq!(recovery.bitmap_used(5200), Some(false));
+        }
+        assert_eq!(recovery.work, 2 * sb.block_size);
+        assert_eq!(source.reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(recovery.bitmaps.order.len(), 2);
+    }
 }
