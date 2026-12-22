@@ -1490,9 +1490,11 @@ fn d490_overflowing_run_vcn_spoils_only_its_own_record() {
 
 /// D-492: a `$Bitmap` that marks the volume's own boot sector, `$MFT` and
 /// `$Bitmap` clusters free is refused, instead of reporting every cluster as
-/// free and carving allocated space as if it were unallocated.
+/// free and carving allocated space as if it were unallocated. D-600: the
+/// volume is kept, with no cluster counted as free and allocation unknown,
+/// instead of vanishing from detection.
 #[test]
-fn d492_zeroed_ntfs_bitmap_is_refused_not_all_free() {
+fn d600_zeroed_ntfs_bitmap_keeps_the_volume_not_all_free() {
     let mut image = synthetic_ntfs_image();
     let source = common::MemSource::new(image.clone());
     lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
@@ -1505,14 +1507,24 @@ fn d492_zeroed_ntfs_bitmap_is_refused_not_all_free() {
     let image = common::mbr_image(&[(2048, 0x07, &image)]);
     let source = common::MemSource::new(image.clone());
     let set = lazare::fs::detect_all(&source, image.len() as u64).unwrap();
-    assert!(set.volumes.is_empty(), "{:?}", set.volumes);
-    assert!(
-        set.errors
-            .iter()
-            .any(|e| e.reason.contains("cannot be trusted")),
-        "{:?}",
-        set.errors
-    );
+    assert!(set.errors.is_empty(), "{:?}", set.errors);
+    let [volume] = set.volumes.as_slice() else {
+        panic!("{:?}", set.volumes);
+    };
+    assert!(volume.allocation_unknown(), "{:?}", volume.details);
+    assert!(volume.free_extents.is_empty());
+    assert_eq!(volume.free_clusters, 0);
+    assert!(volume.details["warning"].contains("cannot be trusted"));
+    // Unallocated mode reads none of it; auto reads it whole.
+    let len = image.len() as u64;
+    let (_, none) =
+        lazare::scan::plan_extents(lazare::scan::ScanMode::Unallocated, &set.volumes, &[], len)
+            .unwrap();
+    assert!(none.is_empty(), "{none:?}");
+    let (_, all) =
+        lazare::scan::plan_extents(lazare::scan::ScanMode::Auto, &set.volumes, &[], len).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].offset, all[0].len), (volume.offset, volume.length));
 }
 
 /// D-495: a long name whose slots start at the end of one directory cluster

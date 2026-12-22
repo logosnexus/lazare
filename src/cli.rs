@@ -406,8 +406,10 @@ fn info(args: InfoArgs) -> Result<i32> {
     };
     if args.offset.is_some() || wanted.is_some() {
         let fs = fs::detect_guarded(source, len, args.offset, wanted.flatten())?;
+        let unknown = warn_allocation_unknown(std::slice::from_ref(&fs));
         let volumes = vec![VolumeSummary::from_fs(1, &fs, true)];
-        return print_info(&args, len, &fs, volumes, Vec::new());
+        let code = print_info(&args, len, &fs, volumes, Vec::new())?;
+        return Ok(if unknown { code.max(3) } else { code });
     }
 
     let set = fs::detect_all_guarded(source, len)?;
@@ -438,14 +440,40 @@ fn info(args: InfoArgs) -> Result<i32> {
             VolumeSummary::from_fs(i + 1, v, chosen)
         })
         .collect();
+    let unknown = warn_allocation_unknown(&set.volumes);
     let (whole, free, alloc, gaps) = default_scan_flags();
-    let regions = set.regions(&selected, whole, free, alloc, gaps);
+    let regions = set.regions_with_plan(fs::RegionPlanSpec {
+        selected: &selected,
+        whole_image_scanned: whole,
+        scans_free: free,
+        scans_allocated: alloc,
+        include_gaps: gaps,
+        // The default scan is `--mode auto`.
+        scans_unknown: true,
+        plan: &[],
+        max_regions: 0,
+    });
     let code = print_info(&args, len, primary, volumes, regions)?;
-    Ok(if set.errors.is_empty() {
+    Ok(if set.errors.is_empty() && !unknown {
         code
     } else {
         code.max(3)
     })
+}
+
+/// D-600: `info` names each volume whose allocation map could not be used,
+/// as `scan` does, and exits 3. Returns true when there was one.
+fn warn_allocation_unknown(volumes: &[FsInfo]) -> bool {
+    let mut any = false;
+    for volume in volumes.iter().filter(|v| v.allocation_unknown()) {
+        ui::warn(format_args!(
+            "warning[VOLUME_ALLOCATION_UNKNOWN]: {}; the default scan reads the whole volume, \
+             live files included",
+            allocation_unknown_cause(volume)
+        ));
+        any = true;
+    }
+    any
 }
 
 fn announce_fs(f: &FsInfo) {
@@ -729,6 +757,7 @@ fn forced_offset_selection(
         scans_free,
         scans_allocated: scans_alloc,
         include_gaps: false,
+        scans_unknown: args.mode == ScanMode::Auto,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -756,6 +785,7 @@ fn detection_failure_selection(
         scans_free: false,
         scans_allocated: false,
         include_gaps,
+        scans_unknown: false,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -863,6 +893,7 @@ fn selected_volumes_selection(
         scans_free,
         scans_allocated: scans_alloc,
         include_gaps,
+        scans_unknown: args.mode == ScanMode::Auto,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -942,6 +973,33 @@ fn detect_all_selection(
     }
 }
 
+/// D-600: a selected volume whose allocation map could not be used, and
+/// what this mode did with it.
+fn allocation_unknown_warning(volume: &FsInfo, mode: ScanMode) -> Warning {
+    let done = match mode {
+        ScanMode::Auto => "the whole volume was scanned, live files included",
+        ScanMode::Unallocated => {
+            "none of it was scanned; use --mode auto or raw to scan the whole volume"
+        }
+        ScanMode::Allocated | ScanMode::Raw => {
+            "the whole volume was scanned, its free space included"
+        }
+    };
+    Warning::new(
+        "VOLUME_ALLOCATION_UNKNOWN",
+        format!("{}; {done}", allocation_unknown_cause(volume)),
+    )
+}
+
+/// D-600: which volume, and why its allocation map could not be used.
+fn allocation_unknown_cause(volume: &FsInfo) -> String {
+    let why = volume
+        .details
+        .get("warning")
+        .map_or("its allocation map could not be used", String::as_str);
+    format!("{} volume at byte {}: {why}", volume.kind, volume.offset)
+}
+
 fn select_scan_regions(
     args: &ScanArgs,
     source: &dyn crate::io::ImageSource,
@@ -976,6 +1034,16 @@ fn select_scan_regions(
                 ),
             ));
         }
+    }
+    let raw = args.mode == ScanMode::Raw;
+    for volume in selection
+        .volumes
+        .iter()
+        .filter(|v| !raw && v.allocation_unknown())
+    {
+        selection
+            .warnings
+            .push(allocation_unknown_warning(volume, args.mode));
     }
     if args.mode == ScanMode::Raw && !selection.volumes.is_empty() {
         selection.warnings.push(Warning::new(

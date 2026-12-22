@@ -995,10 +995,11 @@ fn d154_deleted_office_and_zip_files_are_recovered_from_exfat_entries() {
 }
 
 /// D-492: an allocation bitmap that marks its own cluster and the root
-/// directory free (here: zeroed) is no map; the volume is refused instead of
-/// reporting the whole heap free.
+/// directory free (here: zeroed) is no map; it is refused instead of
+/// reporting the whole heap free. D-600: the volume itself is kept, with no
+/// cluster counted as free and allocation unknown.
 #[test]
-fn d492_zeroed_exfat_bitmap_is_refused_not_all_free() {
+fn d600_zeroed_exfat_bitmap_keeps_the_volume_with_allocation_unknown() {
     let (png, _, _) = sample_files();
     let mut w = Writer::new("CARDVOL");
     let a = w.add_file(FileSpec::new("a.png"), &png);
@@ -1007,8 +1008,18 @@ fn d492_zeroed_exfat_bitmap_is_refused_not_all_free() {
     let at = HEAP_OFFSET * BPS;
     image[at..at + CLUSTERS.div_ceil(8)].fill(0);
     let source = MemSource::new(image.clone());
-    let err = fs::probe(&source, 0, image.len() as u64, None, None).unwrap_err();
-    assert!(format!("{err:#}").contains("cannot be trusted"), "{err:#}");
+    let info = fs::probe(&source, 0, image.len() as u64, None, None)
+        .unwrap()
+        .expect("D-600: the volume is kept");
+    assert_eq!(info.kind, FsKind::ExFat);
+    assert!(info.allocation_unknown(), "{:?}", info.details);
+    assert!(info.free_extents.is_empty());
+    assert_eq!(info.free_clusters, 0);
+    assert!(
+        info.details["warning"].contains("cannot be trusted"),
+        "{:?}",
+        info.details
+    );
     // The metadata pass treats the same map as unknown, not as all free.
     let ctx = VolumeCtx {
         source: &source,
@@ -1022,4 +1033,19 @@ fn d492_zeroed_exfat_bitmap_is_refused_not_all_free() {
     let entries = fs::deleted_entries(&ctx, &limits()).unwrap().entries;
     assert!(!entries.is_empty());
     assert!(entries.iter().all(|e| e.allocation_unknown), "{entries:?}");
+
+    // D-600: a scan names the volume and, in unallocated mode, reads none of
+    // it instead of failing or reading it as free.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zeroed-bitmap.img");
+    stdfs::write(&path, &image).unwrap();
+    let (report, stderr) = scan_report(&path, dir.path(), &["--mode", "unallocated"]);
+    assert_eq!(report["filesystem"]["kind"], "exfat", "{stderr}");
+    assert_eq!(report["filesystem"]["details"]["allocation"], "unknown");
+    assert!(report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "VOLUME_ALLOCATION_UNKNOWN"));
+    assert!(report["files"].as_array().unwrap().is_empty());
 }

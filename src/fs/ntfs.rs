@@ -285,24 +285,34 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         ntfs.read_logical(&bitmap_attr.runs, 0, bitmap_data_size.min(needed))?
     };
     let needed_bitmap = geom.total_clusters.div_ceil(8) as usize;
-    if bitmap.len() < needed_bitmap {
-        bail!(
-            "NTFS: $Bitmap is too small ({} bytes, {} required)",
+    // D-600: a map that is too short or frees the volume's own metadata says
+    // nothing about allocation, but the volume and its $MFT are still there:
+    // keep the volume, count no cluster as free, and say why.
+    let untrusted = if bitmap.len() < needed_bitmap {
+        Some(format!(
+            "$Bitmap is too small ({} bytes, {} required)",
             bitmap.len(),
             needed_bitmap
-        );
+        ))
+    } else {
+        bitmap_problem(&bitmap, &mft_runs, &bitmap_attr.runs)
+            .map(|problem| format!("$Bitmap cannot be trusted: {problem}"))
+    };
+    let (free_clusters, extents) = if untrusted.is_some() {
+        (0, Vec::new())
+    } else {
+        bitmap_free_extents(
+            &bitmap,
+            geom.total_clusters,
+            ntfs.cluster_size,
+            ctx.offset,
+            geom.volume_len,
+        )?
+    };
+    let mut details = ntfs_details(&geom, mft_data_size, mft_records, bitmap.len());
+    if let Some(why) = &untrusted {
+        super::mark_allocation_unknown(&mut details, why);
     }
-    if let Some(problem) = bitmap_problem(&bitmap, &mft_runs, &bitmap_attr.runs) {
-        bail!("NTFS: $Bitmap cannot be trusted: {problem}");
-    }
-
-    let (free_clusters, extents) = bitmap_free_extents(
-        &bitmap,
-        geom.total_clusters,
-        ntfs.cluster_size,
-        ctx.offset,
-        geom.volume_len,
-    )?;
 
     // Optional nicety: volume label from $Volume (MFT record 3), attribute 0x60.
     let label = ntfs
@@ -324,7 +334,7 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         partition_index: ctx.partition_index,
         partition_type: ctx.partition_type.clone(),
         label,
-        details: ntfs_details(&geom, mft_data_size, mft_records, bitmap.len()),
+        details,
         fat_cache: None,
         boot_at: None,
     })

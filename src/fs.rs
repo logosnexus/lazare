@@ -545,7 +545,33 @@ pub struct FsInfo {
     pub(crate) boot_at: Option<u64>,
 }
 
+/// D-600: the `details` key and value that mark a volume whose allocation map
+/// could not be used: no cluster is counted as free, and the scan says so.
+pub const ALLOCATION_DETAIL: (&str, &str) = ("allocation", "unknown");
+
+/// D-600: record in `details` that the volume's allocation map cannot be
+/// used, appending the reason to any earlier warning.
+pub(crate) fn mark_allocation_unknown(details: &mut BTreeMap<String, String>, why: &str) {
+    details.insert(ALLOCATION_DETAIL.0.into(), ALLOCATION_DETAIL.1.into());
+    let note = format!("{why}; allocation is unknown and no cluster is counted as free");
+    details
+        .entry("warning".into())
+        .and_modify(|w| {
+            w.push_str("; ");
+            w.push_str(&note);
+        })
+        .or_insert(note);
+}
+
 impl FsInfo {
+    /// D-600: true when the volume's allocation map could not be used, so
+    /// `free_extents` is empty because nothing is known to be free, not
+    /// because the volume is full.
+    #[must_use]
+    pub fn allocation_unknown(&self) -> bool {
+        self.details.get(ALLOCATION_DETAIL.0).map(String::as_str) == Some(ALLOCATION_DETAIL.1)
+    }
+
     /// Returns total free bytes (`free_clusters * cluster_size`).
     pub fn free_bytes(&self) -> u64 {
         self.free_clusters.saturating_mul(self.cluster_size)
@@ -670,7 +696,8 @@ pub struct Region {
     /// Source partition index, when applicable.
     pub partition_index: Option<usize>,
     /// True when raw bytes here mix allocated and unallocated content because
-    /// a filesystem parser failed (H-26).
+    /// a filesystem parser failed (H-26) or the volume's allocation map could
+    /// not be used (D-600).
     pub may_contain_allocated: bool,
     /// Index of the scanner extent that reads this region (H-27). `None` means
     /// the region was not read by this run, or that a summarised row spans
@@ -723,6 +750,9 @@ pub struct RegionPlanSpec<'a> {
     pub scans_allocated: bool,
     /// Whether unpartitioned gaps and unsupported partitions are read.
     pub include_gaps: bool,
+    /// D-600: whether a selected volume whose allocation is unknown is read
+    /// whole (`--mode auto`).
+    pub scans_unknown: bool,
     /// Extents from `scan::plan_extents`, used to populate `extent_id`.
     pub plan: &'a [Extent],
     /// Maximum detailed rows before adjacent scanned rows are summarised.
@@ -788,6 +818,7 @@ impl VolumeSet {
             scans_free,
             scans_allocated,
             include_gaps,
+            scans_unknown: false,
             plan: &[],
             max_regions: 0,
         })
@@ -806,6 +837,7 @@ impl VolumeSet {
             scans_free,
             scans_allocated,
             include_gaps,
+            scans_unknown,
             plan,
             max_regions,
         } = spec;
@@ -841,13 +873,18 @@ impl VolumeSet {
                     may_contain_allocated: false,
                 });
             }
+            // D-600: with no usable allocation map nothing is free, so the
+            // whole volume is one allocated row that may also hold free space;
+            // `--mode auto` reads it whole.
+            let unknown = v.allocation_unknown();
             for extent in complement_extents(v.offset, end - v.offset, &free) {
                 tagged.push(TaggedRegion {
                     extent,
                     kind: RegionKind::Allocated,
-                    scanned: whole_image_scanned || (chosen && scans_allocated),
+                    scanned: whole_image_scanned
+                        || (chosen && (scans_allocated || (unknown && scans_unknown))),
                     partition_index: v.partition_index,
-                    may_contain_allocated: false,
+                    may_contain_allocated: unknown,
                 });
             }
         }

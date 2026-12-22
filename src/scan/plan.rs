@@ -221,7 +221,17 @@ pub fn plan_extents(
             } else {
                 let mut all = Vec::new();
                 for fs in volumes {
-                    all.extend(fs.free_extents.iter().copied());
+                    if fs.allocation_unknown() {
+                        // D-600: nothing in it is known to be free or in
+                        // use, so auto reads it whole, as it reads a volume
+                        // that could not be parsed.
+                        all.push(Extent {
+                            offset: fs.offset,
+                            len: fs.length,
+                        });
+                    } else {
+                        all.extend(fs.free_extents.iter().copied());
+                    }
                 }
                 all.extend_from_slice(extra);
                 (ScanMode::Unallocated, all)
@@ -260,8 +270,11 @@ pub fn plan_extents(
     // D-172: where malformed partition metadata makes volumes overlap, one
     // volume's free space must not cover bytes another volume allocates.
     if resolved == ScanMode::Unallocated && volumes.len() > 1 {
+        // D-600: a volume that auto reads whole claims no allocated bytes.
+        let read_whole = |fs: &FsInfo| mode == ScanMode::Auto && fs.allocation_unknown();
         let allocated: Vec<Extent> = volumes
             .iter()
+            .filter(|fs| !read_whole(fs))
             .flat_map(|fs| complement_extents(fs.offset, fs.length, &fs.free_extents))
             .collect();
         extents = subtract_extents(extents, allocated);

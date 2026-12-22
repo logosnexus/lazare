@@ -372,6 +372,8 @@ impl Warning {
                 | "GAP_NOT_SCANNED"
                 | "VOLUME_UNSUPPORTED"
                 | "VOLUME_PARSE_FAILED"
+                // D-600: a volume's allocation map could not be used.
+                | "VOLUME_ALLOCATION_UNKNOWN"
                 | "FS_DETECTION_FAILED"
                 | "IMAGE_MODIFIED"
                 | "SPLIT_SEGMENT_GAP"
