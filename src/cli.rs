@@ -81,6 +81,14 @@ pub fn run() -> Result<i32> {
     }
 }
 
+/// D-657: fuzz entry for the `verify_lists` target (see
+/// `tools_cmd::verify_lists_fuzz`).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn verify_lists_fuzz(data: &[u8]) -> bool {
+    tools_cmd::verify_lists_fuzz(data)
+}
+
 /// Fuzz entry: check `text` as a config file for `scan` (the `config_file`
 /// target). Returns whether it was accepted.
 #[cfg(feature = "fuzzing")]

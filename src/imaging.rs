@@ -18,6 +18,9 @@ pub use resume::{
     resume_paths, FileStamp, Resume, ResumeCheck, ResumePaths, ResumeSpec, ResumeState,
     CHECKPOINT_INTERVAL, DEFAULT_CHECKPOINT,
 };
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use resume::{resume_state_fuzz, resume_state_fuzz_seed};
 
 use crate::ewf_write::{self, EwfCompression, EwfMetadata, EwfSpec, EwfSummary, EwfWriter};
 use crate::image::{RegionLog, UnreadableRegion};

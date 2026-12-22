@@ -223,7 +223,14 @@ impl ResumeState {
             crate::util::human_size(size),
             crate::util::human_size(limit)
         );
-        let state: Self = serde_json::from_reader(BufReader::new(file.take(limit)))
+        Self::parse(BufReader::new(file.take(limit)), path)
+    }
+
+    /// Parse a state from `reader` (at most what the caller lets it read);
+    /// `path` names it in messages. D-657: also the `resume_state` fuzz
+    /// target's entry.
+    pub fn parse(reader: impl Read, path: &Path) -> Result<Self> {
+        let state: Self = serde_json::from_reader(reader)
             .with_context(|| format!("the resume state '{}' is damaged", path.display()))?;
         ensure!(
             state.format == STATE_FORMAT && state.version == STATE_VERSION,
@@ -828,6 +835,79 @@ pub(crate) fn sample_windows(done: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// D-657: the partial E01 file the `resume_state` fuzz target reads back,
+/// three whole chunks with a checkpoint, and the media it holds.
+#[cfg(feature = "fuzzing")]
+fn fuzz_partial() -> Option<&'static (Vec<u8>, EwfCheckpoint, Vec<u8>)> {
+    use crate::ewf_write::{EwfCompression, EwfMetadata, EwfSpec, EwfWriter, CHUNK_SIZE};
+    type Partial = (Vec<u8>, EwfCheckpoint, Vec<u8>);
+    static PARTIAL: std::sync::OnceLock<Option<Partial>> = std::sync::OnceLock::new();
+    PARTIAL
+        .get_or_init(|| {
+            let media: Vec<u8> = (0..CHUNK_SIZE * 3).map(|i| (i % 251) as u8).collect();
+            let spec = EwfSpec {
+                len: (CHUNK_SIZE * 4) as u64,
+                compression: EwfCompression::Fast,
+                metadata: EwfMetadata::default(),
+                acquired: 1_797_244_931,
+                set_id: [7; 16],
+            };
+            let mut writer = EwfWriter::new(std::io::Cursor::new(Vec::new()), spec).ok()?;
+            writer.write(&media).ok()?;
+            let point = writer.checkpoint().ok()?;
+            Some((writer.out_mut().get_ref().clone(), point, media))
+        })
+        .as_ref()
+}
+
+/// D-657: fuzz entry for the `resume_state` target: parse `data` as a
+/// resume state and, when it names an E01 checkpoint, read the fixed partial
+/// file back against it as a resumed run does. Returns whether it replayed.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn resume_state_fuzz(data: &[u8]) -> bool {
+    let Ok(state) = ResumeState::parse(data.take(MAX_STATE_BYTES), Path::new("fuzz.json")) else {
+        return false;
+    };
+    let Some(point) = &state.e01 else {
+        return false;
+    };
+    let Some((file, _, _)) = fuzz_partial() else {
+        return false;
+    };
+    let mut reader = std::io::Cursor::new(file.as_slice());
+    ewf_write::replay(&mut reader, point, &mut |_: &[u8]| Ok(()))
+        .is_ok_and(|replayed| replayed.bytes == state.done)
+}
+
+/// D-657: the seed of the `resume_state` corpus: the state a run would save
+/// for the partial file of [`resume_state_fuzz`].
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn resume_state_fuzz_seed() -> Vec<u8> {
+    let Some((_, point, media)) = fuzz_partial() else {
+        return Vec::new();
+    };
+    let state = ResumeState {
+        format: STATE_FORMAT.to_string(),
+        version: STATE_VERSION,
+        tool: "lazare".to_string(),
+        source: "disk.img".to_string(),
+        source_format: "raw".to_string(),
+        size: media.len() as u64,
+        source_files: Vec::new(),
+        output_format: "e01".to_string(),
+        sparse: false,
+        done: media.len() as u64,
+        sha256: crate::util::sha256_hex(media),
+        unreadable: Vec::new(),
+        elapsed_secs: 0.0,
+        resumes: 0,
+        e01: Some(point.clone()),
+    };
+    serde_json::to_vec(&state).unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -843,6 +923,31 @@ mod tests {
         assert_eq!(windows[0], (0, WINDOW));
         assert_eq!(windows.last().unwrap().1, done);
         assert!(windows.windows(2).all(|w| w[0].1 <= w[1].0));
+    }
+
+    /// D-657: the `resume_state` fuzz seed reads the partial file back, and
+    /// cut or altered states are refused without a panic.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn d657_the_resume_state_fuzz_seed_replays() {
+        let seed = resume_state_fuzz_seed();
+        assert!(resume_state_fuzz(&seed), "the seed must reach the replay");
+        for cut in [0, 1, seed.len() / 2, seed.len() - 1] {
+            assert!(!resume_state_fuzz(&seed[..cut]));
+        }
+        let text = String::from_utf8(seed).unwrap();
+        let altered = text.replacen("\"chunks\":3", "\"chunks\":4", 1);
+        assert_ne!(altered, text);
+        assert!(!resume_state_fuzz(altered.as_bytes()));
+        // The second corpus seed: a closed group whose table lies before its
+        // descriptor (the arithmetic D-641 checks).
+        let closed = text.replacen(
+            "\"closed\":[]",
+            "\"closed\":[{\"descriptor\":1625,\"base\":1701,\"table\":5,\"chunks\":2}]",
+            1,
+        );
+        assert_ne!(closed, text);
+        assert!(!resume_state_fuzz(closed.as_bytes()));
     }
 
     /// D-643: a state larger than `--max-memory` is refused before it is

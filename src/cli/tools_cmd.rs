@@ -331,6 +331,25 @@ impl Lists {
     }
 }
 
+/// D-657: fuzz entry for the `verify_lists` target: the first byte picks
+/// the reader (even: `SHA256SUMS`, odd: a JSON report), the rest is the
+/// list. Returns whether it was read.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn verify_lists_fuzz(data: &[u8]) -> bool {
+    let Some((&pick, list)) = data.split_first() else {
+        return false;
+    };
+    let mut lists = Lists::default();
+    let read = if pick % 2 == 0 {
+        read_manifest_from(list, Path::new("SHA256SUMS"), &mut lists)
+    } else {
+        read_report_from(list, Path::new("report.json"), &mut lists)
+    };
+    // What a run does next with the lists, without opening any file.
+    let _ = (lists.entries.len(), lists.problems.len(), lists.recorded);
+    read.is_ok()
+}
+
 pub(super) fn verify(args: &VerifyArgs) -> Result<i32> {
     // F5: the directory the user names may be a link to one; the paths
     // listed inside it may not (see `open_listed`).
@@ -441,7 +460,11 @@ fn open_list(path: &Path, follow_link: bool) -> Result<File> {
 
 fn read_manifest(path: &Path, lists: &mut Lists) -> Result<()> {
     let file = open_list(path, false)?;
-    let mut reader = BufReader::new(file);
+    read_manifest_from(BufReader::new(file), path, lists)
+}
+
+/// The manifest lines of `reader`; `path` names it in messages.
+fn read_manifest_from(mut reader: impl BufRead, path: &Path, lists: &mut Lists) -> Result<()> {
     let mut raw = Vec::new();
     let mut number = 0usize;
     loop {
@@ -531,6 +554,12 @@ fn unescape_name(name: &[u8]) -> Option<Vec<u8>> {
 
 fn read_report(path: &Path, lists: &mut Lists) -> Result<()> {
     let file = open_list(path, true)?;
+    read_report_from(file, path, lists)
+}
+
+/// The `files[]` entries of the report `reader` holds; `path` names it in
+/// messages.
+fn read_report_from(file: impl Read, path: &Path, lists: &mut Lists) -> Result<()> {
     let mut reader = serde_json::Deserializer::from_reader(BufReader::new(StringCap::new(
         file,
         MAX_REPORT_STRING_BYTES,
@@ -1098,6 +1127,19 @@ fn shown_path(path: &[u8]) -> String {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-657: the `verify_lists` fuzz entry reads both kinds of list.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn d657_the_verify_lists_fuzz_entry_reads_both_lists() {
+        let digest = "0".repeat(64);
+        let manifest = format!("\0{digest}  a.jpg\n# comment\nbad line\n");
+        assert!(verify_lists_fuzz(manifest.as_bytes()));
+        let report = format!("\u{1}{{\"files\":[{{\"path\":\"a.jpg\",\"sha256\":\"{digest}\"}}]}}");
+        assert!(verify_lists_fuzz(report.as_bytes()));
+        assert!(!verify_lists_fuzz(b"\x01{\"files\":"));
+        assert!(!verify_lists_fuzz(b""));
+    }
 
     /// D-645: a string longer than the cap fails the read; escaped quotes
     /// stay inside the string, and strings within the cap pass whole.

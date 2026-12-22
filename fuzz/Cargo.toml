@@ -223,3 +223,17 @@ path = "fuzz_targets/xfs_metadata.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "verify_lists"
+path = "fuzz_targets/verify_lists.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume_state"
+path = "fuzz_targets/resume_state.rs"
+test = false
+doc = false
+bench = false
