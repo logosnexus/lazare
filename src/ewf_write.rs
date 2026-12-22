@@ -182,6 +182,13 @@ pub struct EwfSummary {
 /// D-531: chunks compressed per thread before they are written.
 const CHUNKS_PER_THREAD: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    /// D-656: the most compressed chunks one batch held on this thread, so a
+    /// test can check the D-531 bound.
+    static PEAK_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The source rounded up to whole sectors: the media length an E01 holds.
 pub fn media_len(len: u64) -> u64 {
     len.div_ceil(BYTES_PER_SECTOR)
@@ -590,6 +597,8 @@ impl<W: Write + Seek> EwfWriter<W> {
                 .par_iter()
                 .map(|chunk| encode_chunk(chunk, level, zero))
                 .collect();
+            #[cfg(test)]
+            PEAK_BATCH.with(|peak| peak.set(peak.get().max(stored.len())));
             for item in stored {
                 let (bytes, compressed) = item?;
                 self.put_chunk(&bytes, compressed)?;
@@ -1420,6 +1429,45 @@ mod tests {
         let result =
             std::panic::catch_unwind(|| after_tables(&mut Cursor::new(linked), group.descriptor));
         assert!(result.expect("no panic").is_err());
+    }
+
+    /// D-656 (for D-531): one large write holds the compressed copies of at
+    /// most a few chunks per thread before writing them, not of every chunk
+    /// of the write, and the image is the same as one written chunk by chunk.
+    #[test]
+    fn d656_one_large_write_compresses_in_bounded_batches() {
+        const CHUNKS: usize = 64;
+        let data: Vec<u8> = (0..CHUNK_SIZE * CHUNKS).map(|i| (i % 251) as u8).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (whole, peak) = pool.install(|| {
+            PEAK_BATCH.with(|peak| peak.set(0));
+            let mut writer = EwfWriter::new(
+                Cursor::new(Vec::new()),
+                spec(data.len() as u64, EwfCompression::Fast),
+            )
+            .unwrap();
+            writer.write(&data).unwrap();
+            let (out, _) = writer.finish(&[]).unwrap();
+            (out.into_inner(), PEAK_BATCH.with(std::cell::Cell::get))
+        });
+        assert!(peak > 0, "nothing was compressed");
+        assert!(
+            peak <= 2 * CHUNKS_PER_THREAD,
+            "{peak} compressed chunks held at once for {CHUNKS}"
+        );
+        let mut writer = EwfWriter::new(
+            Cursor::new(Vec::new()),
+            spec(data.len() as u64, EwfCompression::Fast),
+        )
+        .unwrap();
+        for chunk in data.chunks(CHUNK_SIZE) {
+            writer.write(chunk).unwrap();
+        }
+        let (out, _) = writer.finish(&[]).unwrap();
+        assert_eq!(whole, out.into_inner());
     }
 
     #[test]
