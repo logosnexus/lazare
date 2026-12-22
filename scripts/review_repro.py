@@ -754,26 +754,44 @@ def case_x08(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
 X08_MAX_RSS_MIB = 128
 
 
+# The child is started by a fresh helper interpreter, not by this process:
+# on Linux a child's ru_maxrss keeps the resident size of the process it was
+# forked from, and by X08 this runner has grown past the X08 limit itself, so
+# a direct wait4 measured the runner, not Lazare.
+_PEAK_RSS_HELPER = """
+import os, subprocess, sys, time
+timeout = float(sys.argv[1])
+proc = subprocess.Popen(sys.argv[2:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.monotonic() + timeout
+while True:
+    pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+    if pid == proc.pid:
+        break
+    if time.monotonic() > deadline:
+        proc.kill()
+        os.wait4(proc.pid, 0)
+        print("timeout")
+        sys.exit(0)
+    time.sleep(0.01)
+print(os.waitstatus_to_exitcode(status), usage.ru_maxrss)
+"""
+
+
 def run_peak_rss(cmd: list[str], timeout: int = 60) -> tuple[int, float]:
     """Run `cmd` with its output discarded; return (exit code, peak RSS MiB).
 
     A negative exit code is the signal that ended the child. The peak comes
-    from wait4's ru_maxrss (KiB on Linux, bytes on macOS).
+    from wait4's ru_maxrss (KiB on Linux, bytes on macOS), read by a small
+    helper process so this runner's own size is not part of it.
     """
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + timeout
-    while True:
-        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-        if pid == proc.pid:
-            break
-        if time.monotonic() > deadline:
-            proc.kill()
-            os.wait4(proc.pid, 0)
-            raise subprocess.TimeoutExpired(cmd, timeout)
-        time.sleep(0.01)
-    proc.returncode = os.waitstatus_to_exitcode(status)
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", _PEAK_RSS_HELPER, str(timeout), *cmd],
+        capture_output=True, text=True, timeout=timeout + 30, check=True,
+    ).stdout.split()
+    if out == ["timeout"]:
+        raise subprocess.TimeoutExpired(cmd, timeout)
     scale = 1024 * 1024 if sys.platform == "darwin" else 1024
-    return proc.returncode, usage.ru_maxrss / scale
+    return int(out[0]), int(out[1]) / scale
 
 
 def case_x10(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:

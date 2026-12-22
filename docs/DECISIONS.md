@@ -8389,6 +8389,11 @@ turned off XFAIL/XPASS accounting, and X08 always returned SKIP. The missing
 list is an error; X08 runs `info` on its oversized fixture and fails above
 128 MiB peak RSS (measured 21 MiB).
 
+The peak is measured from a small helper interpreter that starts `lazare`, not
+from the runner itself. On Linux `ru_maxrss` starts at the forking process's
+own resident size, so a runner holding a few hundred MiB would make every
+child look that large; the helper is small, so the number is the child's.
+
 ## D-569. The A/B harnesses neither hang nor count crashes (2026-12-21)
 
 Review (2026-12-21), N-T2, N-T3: `ab_bench.py` and `bench_o.py` polled a child

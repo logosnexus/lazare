@@ -133,6 +133,16 @@ class ReviewReproRunnerTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertGreater(peak, 0)
 
+    def test_d578_x08_peak_rss_leaves_out_the_runner(self) -> None:
+        if not hasattr(os, "wait4") or sys.platform != "linux":
+            self.skipTest("Linux wait4 only")
+        ballast = bytearray(256 * 1024 * 1024)
+        ballast[::4096] = b"x" * len(ballast[::4096])
+        code, peak = review_repro.run_peak_rss(["sh", "-c", "exit 0"], 30)
+        self.assertEqual(code, 0)
+        self.assertLess(peak, 128, "the runner's own memory was counted")
+        del ballast
+
 
 if __name__ == "__main__":
     unittest.main()
