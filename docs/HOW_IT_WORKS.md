@@ -182,7 +182,8 @@ for the common two-fragment case inside a FAT, exFAT or NTFS volume:
 - With `--validate decode`, a PNG split inside a chunk can also be joined when
   the chunk CRC-32 matches a candidate tail. `--fragment-max-pieces N` (2 to 8)
   chains up to eight PNG pieces this way. An ambiguous join is written once as
-  `suspect` with its alternatives.
+  `suspect` with its alternatives; stitches that give the same bytes are one
+  join, not an ambiguity.
 
 `--fragment-max-candidates` is a deterministic work budget and
 `--fragment-time-limit` a wall-clock safety net; either writes a partial report

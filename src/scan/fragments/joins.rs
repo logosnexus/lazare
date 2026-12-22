@@ -91,6 +91,15 @@ pub(in crate::scan) struct CandidateJoinsCtx<'a> {
     pub(in crate::scan) declared: Option<u64>,
 }
 
+impl CandidateJoinsCtx<'_> {
+    /// D-622 (review R16): whether a stop or the fragment stage's deadline
+    /// ends the enumeration. Every loop that enumerates joins asks it once per
+    /// step: `Stop::check` already reads the clock as often.
+    fn out_of_time(&self) -> bool {
+        self.stop.check() || Instant::now() >= self.frag_deadline
+    }
+}
+
 /// Compute a CRC-32 over `ctype` and a byte range split across two sources.
 /// `prefix` is the head slice, `tail` the first bytes at the candidate tail
 /// offset. Each hasher carries an explicit byte count so `Hasher::combine`
@@ -199,8 +208,8 @@ fn png_broken_joins(
     };
     let chunk_data_end = spec.data_start.saturating_add(spec.chunk_len);
     // The split may fall inside the chunk data *or* inside its four trailing
-    // CRC bytes. In the latter case the prefix already holds the whole payload,
-    // so any cut after `data_start` is still valid.
+    // CRC bytes. In the latter case the head holds the whole payload and the
+    // first bytes of the stored CRC, and the tail the rest of the CRC.
     let chunk_end = chunk_data_end.saturating_add(4);
     let first_rel = spec.data_start.div_ceil(cluster).saturating_mul(cluster);
     let last_rel = chunk_end.min(spec.head.len()) / cluster * cluster;
@@ -231,12 +240,17 @@ fn png_broken_joins(
     while cut_rel <= last_rel && cuts < PNG_ORACLE_CUT_CAP {
         cuts += 1;
         if cut_rel >= spec.data_start && cut_rel < chunk_end {
-            let prefix = spec.head.get(spec.data_start..cut_rel).unwrap_or(&[]);
+            // D-623 (review R17): the payload ends at the CRC, so a cut
+            // inside the CRC bytes leaves those first CRC bytes in the head,
+            // not in the payload.
+            let data_cut = cut_rel.min(chunk_data_end);
+            let prefix = spec.head.get(spec.data_start..data_cut).unwrap_or(&[]);
+            let head_crc = spec.head.get(data_cut..cut_rel).unwrap_or(&[]);
             let suffix_len = chunk_data_end.saturating_sub(cut_rel);
             let crc_rel = chunk_end.saturating_sub(cut_rel);
             for gap in 1..=ctx.opts.max_gap {
                 // D-504: the fragment stage's deadline also ends this loop.
-                if ctx.stop.check() || out.len() >= limit || Instant::now() >= ctx.frag_deadline {
+                if out.len() >= limit || ctx.out_of_time() {
                     return Ok(());
                 }
                 let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
@@ -276,9 +290,15 @@ fn png_broken_joins(
                 }
                 let tail: &[u8] = tail;
                 let Some(stored) = spec.stored_crc.or_else(|| {
-                    tail.get(suffix_len..crc_rel)
-                        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                        .map(u32::from_be_bytes)
+                    let mut crc = [0u8; 4];
+                    let tail_crc = tail.get(suffix_len..crc_rel)?;
+                    let (from_head, from_tail) = crc.split_at_mut(head_crc.len().min(4));
+                    from_head.copy_from_slice(head_crc.get(..from_head.len())?);
+                    if from_tail.len() != tail_crc.len() {
+                        return None;
+                    }
+                    from_tail.copy_from_slice(tail_crc);
+                    Some(u32::from_be_bytes(crc))
                 }) else {
                     continue;
                 };
@@ -318,7 +338,8 @@ fn png_boundary_joins(
     let mut cut_rel = last_chunk_end / cluster * cluster;
     for _ in 0..2usize {
         for gap in 1..=ctx.opts.max_gap {
-            if ctx.stop.check() || out.len() >= limit {
+            // D-622 (review R16): the fragment deadline ends this loop too.
+            if out.len() >= limit || ctx.out_of_time() {
                 return;
             }
             let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
@@ -370,11 +391,15 @@ fn png_boundary_joins(
     }
 }
 
-fn png_crc_joins(ctx: &CandidateJoinsCtx<'_>, footers: &[u64]) -> Result<Vec<FragmentJoin>> {
+pub(super) fn png_crc_joins(
+    ctx: &CandidateJoinsCtx<'_>,
+    footers: &[u64],
+) -> Result<Vec<FragmentJoin>> {
     let mut out = Vec::new();
     if ctx.cand.kind != FileType::Png
         || footers.is_empty()
         || ctx.opts.validate != ValidationMode::Decode
+        || ctx.out_of_time()
     {
         return Ok(out);
     }
@@ -442,13 +467,16 @@ struct GapJoinCtx<'a, 'b> {
 /// matches` is monotone non-decreasing as the cut moves backwards (each extra
 /// cluster adds one to `gap` and at most one to `matches`). Once it exceeds the
 /// worst rank still retained, no later gap can enter the final top-K.
+///
+/// D-622 (review R16): returns `false` once a stop or the fragment deadline
+/// ended it, so the caller ends its own loops too.
 fn tail_gap_joins(
     g: &GapJoinCtx<'_, '_>,
     footer_end: u64,
     tail_start: u64,
     pool: &mut BinaryHeap<RankedJoin>,
     limit: usize,
-) {
+) -> bool {
     let ctx = g.ctx;
     let worst_unexplained = if pool.len() >= limit {
         pool.peek().map(|worst| worst.rank.1)
@@ -456,8 +484,8 @@ fn tail_gap_joins(
         None
     };
     for gap in 1..=ctx.opts.max_gap {
-        if ctx.stop.check() {
-            break;
+        if ctx.out_of_time() {
+            return false;
         }
         let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
             break;
@@ -465,7 +493,12 @@ fn tail_gap_joins(
         let Some(cut) = tail_start.checked_sub(gap_bytes) else {
             break;
         };
-        if cut <= ctx.cand.offset || cut.saturating_sub(ctx.cand.offset) > g.head_span {
+        // D-622: the cut only moves back as the gap grows, so once it reaches
+        // the head no longer gap has a head fragment left.
+        if cut <= ctx.cand.offset {
+            break;
+        }
+        if cut.saturating_sub(ctx.cand.offset) > g.head_span {
             continue;
         }
         if !range_covered(ctx.extents, ctx.cand.offset, cut) {
@@ -503,6 +536,7 @@ fn tail_gap_joins(
             },
         );
     }
+    true
 }
 
 /// D-152: the joins of one cut for a head that declares the length of its file.
@@ -516,7 +550,7 @@ fn declared_cut_joins(
     max_gap: u64,
     pool: &mut BinaryHeap<RankedJoin>,
     limit: usize,
-) {
+) -> bool {
     let ctx = g.ctx;
     let cluster = ctx.fs.cluster_size;
     // The same two rules as for footer joins: file data on both sides of the
@@ -525,9 +559,14 @@ fn declared_cut_joins(
     let previous = cut.saturating_sub(cluster);
     let head_has_room = previous >= ctx.cand.offset.saturating_add(cluster);
     if head_has_room && g.flags.filler(previous) {
-        return;
+        return true;
     }
     for gap in 1..=max_gap {
+        // D-622 (review R16): a long run of filler makes this loop as long
+        // as `--max-gap`, so it ends at a stop or the fragment deadline too.
+        if ctx.out_of_time() {
+            return false;
+        }
         let Some(gap_bytes) = gap.checked_mul(cluster) else {
             break;
         };
@@ -564,6 +603,7 @@ fn declared_cut_joins(
             },
         );
     }
+    true
 }
 
 /// D-152: every cut of a head that declares `length` bytes for its file, with
@@ -586,14 +626,12 @@ fn declared_gap_joins(
     let room = ctx.cand.extent_end.saturating_sub(file_end) / cluster;
     let max_gap = ctx.opts.max_gap.min(room);
     let mut cut = head.saturating_add(cluster);
-    let mut checked = 0u64;
+    // D-622 (review R16): the deadline is asked before every cut, not every
+    // 4096th, and inside each cut's gap loop.
     while max_gap > 0 && cut < file_end {
-        checked = checked.wrapping_add(1);
-        if checked.is_multiple_of(4096) && (ctx.stop.check() || Instant::now() >= ctx.frag_deadline)
-        {
+        if ctx.out_of_time() || !declared_cut_joins(g, cut, file_end, max_gap, pool, limit) {
             break;
         }
-        declared_cut_joins(g, cut, file_end, max_gap, pool, limit);
         cut = cut.saturating_add(cluster);
     }
 }
@@ -622,8 +660,12 @@ fn filler_candidate_joins(
     let (flags, _flags_permit) = ctx.gap_flags.borrow_mut().flags(ctx, base, head_span)?;
 
     let mut checked = 0u64;
-    for &footer_end in footers {
-        if ctx.stop.check() {
+    // D-622 (review R16): a stop or the deadline ends every loop below, the
+    // footer loop and the declared joins included, not only the inner loop.
+    let mut in_time = !ctx.out_of_time();
+    'footers: for &footer_end in footers {
+        if !in_time || ctx.out_of_time() {
+            in_time = false;
             break;
         }
         if footer_end <= ctx.cand.offset.saturating_add(ctx.fs.cluster_size) {
@@ -638,10 +680,9 @@ fn filler_candidate_joins(
             .unwrap_or(base);
         for _tail_clusters in 1..=max_tail_clusters {
             checked = checked.wrapping_add(1);
-            if checked.is_multiple_of(4096)
-                && (ctx.stop.check() || Instant::now() >= ctx.frag_deadline)
-            {
-                break;
+            if checked.is_multiple_of(4096) && ctx.out_of_time() {
+                in_time = false;
+                break 'footers;
             }
             if tail_start <= ctx.cand.offset.saturating_add(ctx.fs.cluster_size)
                 || tail_start.saturating_sub(ctx.cand.offset) > head_span
@@ -670,7 +711,10 @@ fn filler_candidate_joins(
                     head_span,
                     flags: &flags,
                 };
-                tail_gap_joins(&gap_ctx, footer_end, tail_start, &mut pool, join_pool_limit);
+                if !tail_gap_joins(&gap_ctx, footer_end, tail_start, &mut pool, join_pool_limit) {
+                    in_time = false;
+                    break 'footers;
+                }
             }
             let Some(previous) = tail_start.checked_sub(ctx.fs.cluster_size) else {
                 break;
@@ -678,7 +722,7 @@ fn filler_candidate_joins(
             tail_start = previous;
         }
     }
-    if let Some(length) = ctx.declared {
+    if let (true, Some(length)) = (in_time, ctx.declared) {
         let gap_ctx = GapJoinCtx {
             ctx,
             head_span,

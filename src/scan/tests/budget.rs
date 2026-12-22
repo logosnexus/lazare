@@ -420,3 +420,110 @@ fn d314_png_oracle_head_fits_the_pool() {
     assert_eq!(png_oracle_cap(&MemoryBudget::new(1024 * MIB)), 8 * MIB);
     assert_eq!(png_oracle_cap(&MemoryBudget::new(12 * MIB)), 3 * MIB);
 }
+
+/// A kept custom-signature record of `len` bytes at `offset`.
+fn custom_record(offset: u64, len: u64) -> CarvedData {
+    CarvedData {
+        candidate: Candidate {
+            offset,
+            extent_end: offset + len,
+            extent_id: 0,
+            kind: FileType::Custom,
+        },
+        payload: PayloadSpec::Range { offset, len },
+        output_len: len,
+        analysis: Analysis {
+            end: usize::try_from(len).unwrap(),
+            complete: true,
+            score: 50,
+            width: None,
+            height: None,
+            notes: Vec::new(),
+            repair_suffix: &[],
+            integrity_checks: Vec::new(),
+            validated_prefix: 0,
+        },
+        sha256: "00".repeat(32),
+        sha256_original: None,
+        repaired: false,
+        repair_suffix: Vec::new(),
+        crop_repair: false,
+        recovered_rows: None,
+        total_rows: None,
+        validation: Validation::Unverified,
+        validity: Validity::Structural,
+        tail_trimmed_bytes: 0,
+        validation_notes: Vec::new(),
+        validated_bytes: 0,
+        validation_checks: Vec::new(),
+        fragments: Vec::new(),
+        checks: None,
+        confidence: None,
+        alternatives: None,
+        join: None,
+        join_alternatives: None,
+        custom: Some(custom::CustomCarve {
+            name: "n".repeat(1000),
+            extension: "e".repeat(500),
+            reason: "custom_no_footer",
+        }),
+    }
+}
+
+/// D-625 (review R19): the check and note the unreadable-region pass adds to
+/// a kept record are charged to `--max-memory`, as every earlier stage's
+/// changes to the records are.
+#[test]
+fn d625_unreadable_region_notes_are_charged() {
+    let budget = Arc::new(MemoryBudget::new(1 << 20));
+    let mut records = HeldCharge::new(&budget);
+    let mut kept = vec![custom_record(0, 4096), custom_record(8192, 4096)];
+    let before = kept_record_bytes(&kept, kept.capacity());
+    assert!(records.try_grow(before, "test").unwrap());
+    let mut stats = ScanStats::default();
+    let mut warnings = Vec::new();
+    flag_unreadable_outputs(
+        (&mut kept, &mut records),
+        &[region(100, 10)],
+        false,
+        &mut stats,
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(kept[0].validation, Validation::Partial);
+    let after = kept_record_bytes(&kept, kept.capacity());
+    assert!(after > before, "the pass added a check and a note");
+    assert_eq!(records.held(), after);
+    assert_eq!(*budget.used.lock().unwrap(), after);
+
+    // `--skip-unreadable` drops the record, and its charge goes back.
+    flag_unreadable_outputs(
+        (&mut kept, &mut records),
+        &[region(8192, 1)],
+        true,
+        &mut stats,
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(records.held(), kept_record_bytes(&kept, kept.capacity()));
+    drop(records);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-626 (review R20): a custom carve's name and extension are part of its
+/// record, and the list is charged by what it has allocated, not by how many
+/// records it holds.
+#[test]
+fn d626_record_charge_counts_custom_names_and_list_capacity() {
+    let record = custom_record(0, 4096);
+    assert!(carve::record_heap_bytes(&record) >= 1500);
+    let mut kept = Vec::with_capacity(64);
+    kept.push(record);
+    let size = std::mem::size_of::<CarvedData>() as u64;
+    assert!(kept_record_bytes(&kept, kept.capacity()) >= 64 * size + 1500);
+    assert!(
+        kept_record_bytes(&kept, 0) >= size,
+        "never below the length"
+    );
+}

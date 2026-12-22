@@ -245,16 +245,44 @@ fn tail_plan(
     let skip = |start: u64| start >= head && start < head_end && start - head < media_end.min(room);
     let hit = |window: &[u8]| moov_len(window).is_some();
     let places = space.sweep(media_end % cs, &skip, &hit, deadline, MAX_SWEEP_HITS)?;
+    best_tail(
+        space,
+        (head, room),
+        (media_start, media_end),
+        &places,
+        (deadline, caps),
+    )
+}
+
+/// The best of the `moov` boxes the sweep found at `places` (cluster
+/// starts) for the head at image byte `head`.
+///
+/// D-628 (review S8): every place reads and parses a whole `moov` box and
+/// up to 64 samples, so the deadline is asked before each place and inside
+/// [`head_score`]; the file's length is added with a check.
+fn best_tail(
+    space: &Space<'_>,
+    (head, room): (u64, u64),
+    (media_start, media_end): (u64, u64),
+    places: &[u64],
+    (deadline, caps): (Instant, IndexCaps),
+) -> Option<Mp4Plan> {
+    let cs = space.cs;
     // D-282: only the best candidate is kept; a tie with different bytes
     // only marks the index ambiguous.
     let mut best: Option<(usize, u64, Vec<u8>, Vec<SampleAt>)> = None;
     let mut ambiguous_index = false;
-    for cluster in places {
-        let at = cluster + media_end % cs;
+    for &cluster in places {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let at = cluster.checked_add(media_end % cs)?;
         let Some(len) = space.read(at, 16).and_then(|w| moov_len(&w)) else {
             continue;
         };
-        let fits = space.extent_of(at).is_some_and(|e| at + len <= e.end());
+        let fits = space
+            .extent_of(at)
+            .is_some_and(|e| at.checked_add(len).is_some_and(|end| end <= e.end()));
         if len > caps.moov || !fits {
             continue;
         }
@@ -271,7 +299,7 @@ fn tail_plan(
         {
             continue;
         }
-        let score = head_score(space, head, room, &samples);
+        let score = head_score(space, (head, room), &samples, deadline);
         if score == 0 {
             continue;
         }
@@ -286,7 +314,7 @@ fn tail_plan(
     }
     let (_, at, bytes, samples) = best?;
     Some(Mp4Plan {
-        len: media_end + bytes.len() as u64,
+        len: media_end.checked_add(bytes.len() as u64)?,
         head_proven: media_start,
         samples: samples
             .into_iter()
@@ -298,10 +326,18 @@ fn tail_plan(
 }
 
 /// How many video samples from the first one the head's own bytes hold
-/// exactly as the index says.
-fn head_score(space: &Space<'_>, head: u64, room: u64, samples: &[SampleAt]) -> usize {
+/// exactly as the index says. D-628: the count ends at the deadline.
+fn head_score(
+    space: &Space<'_>,
+    (head, room): (u64, u64),
+    samples: &[SampleAt],
+    deadline: Instant,
+) -> usize {
     let mut score = 0;
     for s in samples.iter().filter(|s| s.nal_len.is_some()).take(64) {
+        if Instant::now() >= deadline {
+            break;
+        }
         let Some(len_size) = s.nal_len else { break };
         if s.offset.checked_add(s.size).is_none_or(|end| end > room) {
             break;
@@ -336,4 +372,80 @@ fn last_unit_header(sample: &[u8], len_size: u8) -> u64 {
         pos = pos.saturating_add(len_size).saturating_add(length);
     }
     last.min(sample.len() as u64)
+}
+
+/// D-628 (review S8): the tail plan's loop over `moov` places and its head
+/// score end at the deadline.
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CountingSource {
+        data: Vec<u8>,
+        reads: AtomicU64,
+    }
+
+    impl ImageSource for CountingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn d628_mp4_tail_plan_ends_at_the_deadline() {
+        let source = CountingSource {
+            data: vec![0u8; 64 * 512],
+            reads: AtomicU64::new(0),
+        };
+        let space = Space {
+            source: &source,
+            cs: 512,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: 64 * 512,
+            }],
+        };
+        let caps = IndexCaps {
+            moov: MAX_MOOV,
+            samples: MAX_SAMPLES,
+        };
+        let places: Vec<u64> = (8..64).map(|c| c * 512).collect();
+        let reads = || source.reads.load(Ordering::SeqCst);
+        let later = Instant::now() + Duration::from_secs(600);
+        let expired = Instant::now();
+
+        assert!(best_tail(&space, (0, 4096), (64, 4096), &places, (later, caps)).is_none());
+        let before = reads();
+        assert!(before >= places.len() as u64, "every place is read");
+        assert!(best_tail(&space, (0, 4096), (64, 4096), &places, (expired, caps)).is_none());
+        assert_eq!(reads(), before, "nothing is read past the deadline");
+
+        let samples: Vec<SampleAt> = (0..64)
+            .map(|n| SampleAt {
+                offset: 64 + n * 16,
+                size: 16,
+                nal_len: Some(4),
+                hevc: false,
+            })
+            .collect();
+        head_score(&space, (0, 4096), &samples, later);
+        let before = reads();
+        assert!(before > places.len() as u64);
+        assert_eq!(head_score(&space, (0, 4096), &samples, expired), 0);
+        assert_eq!(reads(), before, "nothing is read past the deadline");
+    }
 }

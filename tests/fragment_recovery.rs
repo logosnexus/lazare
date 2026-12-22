@@ -506,18 +506,65 @@ fn h30_controls_leave_intact_and_missing_pngs_unchanged() {
     assert!(data.len() > 9 * CLUSTER);
 }
 
+/// D-631 (review S22): an allocated island between a PNG's head and its
+/// tail is never read, and the PNG is not joined across it, in unallocated
+/// mode. The old predicate tested `allocated`, which unallocated mode sets to
+/// `false` for every row, so it could not fail; the test now checks the
+/// bytes each row was cut from and the original's hash, against two
+/// controls that show the PNG is joined when the island is free or when a
+/// raw scan selects it.
 #[test]
 fn h30_live_island_is_not_read_in_unallocated_mode() {
     let data = corpus_png("png_03_grayscale_512x512.png");
-    let gap = 5;
-    let image = fat32_png_bifragment(&data, 9, gap, &vec![0x5Au8; gap * CLUSTER], true);
-    let (_dir, report) = run_bgc(image, &h30_opts());
-    assert!(
-        report
-            .files
+    let want = lazare::util::sha256_hex(&data);
+    let (split, gap) = (9usize, 5usize);
+    let first = fat32_first_free_offset_spc(8192, 8) as u64;
+    let island = first + (split * CLUSTER) as u64..first + ((split + gap) * CLUSTER) as u64;
+    let reads_island = |file: &lazare::scan::CarvedFile| {
+        let ranges: Vec<(u64, u64)> = if file.fragments.is_empty() {
+            vec![(file.offset, file.offset + file.carved_size)]
+        } else {
+            file.fragments
+                .iter()
+                .map(|f| (f.offset, f.offset + f.len))
+                .collect()
+        };
+        ranges
             .iter()
-            .all(|f| f.source != lazare::scan::file_source::JOINED || f.allocated != Some(true)),
-        "unallocated mode must not join an allocated island"
+            .any(|&(start, end)| start < island.end && end > island.start)
+    };
+    let filler = vec![0x5Au8; gap * CLUSTER];
+
+    // Controls: the PNG is joined across a free island, and across the
+    // allocated one when a raw scan selects it.
+    let free = fat32_png_bifragment(&data, split, gap, &filler, false);
+    let (_dir, report) = run_bgc(free, &h30_opts());
+    assert!(
+        report.files.iter().any(|f| f.sha256 == want),
+        "control: joined across a free island: {:#?}",
+        report.files
+    );
+    let live = fat32_png_bifragment(&data, split, gap, &filler, true);
+    let mut raw = h30_opts();
+    raw.mode = ScanMode::Raw;
+    let (_dir, report) = run_bgc(live.clone(), &raw);
+    assert!(
+        report.files.iter().any(|f| f.sha256 == want),
+        "control: a raw scan joins it: {:#?}",
+        report.files
+    );
+
+    let (_dir, report) = run_bgc(live, &h30_opts());
+    for file in &report.files {
+        assert!(
+            !reads_island(file),
+            "unallocated mode read the allocated island: {file:#?}"
+        );
+    }
+    assert!(
+        report.files.iter().all(|f| f.sha256 != want),
+        "unallocated mode joined across an allocated island: {:#?}",
+        report.files
     );
 }
 
@@ -555,10 +602,15 @@ fn d258_png_crc_join_tail_must_be_free_up_to_its_footer() {
     );
 }
 
+/// D-624 (review R18): a chunk whose missing bytes appear twice yields two
+/// CRC-valid geometries, but both give the original's bytes, so they are one
+/// solution: one `verified` row with a unique join, not a `suspect` one with
+/// two identical alternatives (as H-30 reported it before). Stitches with
+/// other bytes still make the row `suspect` with every alternative listed;
+/// the library test `d624_png_oracle_stitches_with_the_same_bytes_are_one_solution`
+/// checks both, since no PNG gives two decodable stitches with other bytes.
 #[test]
-fn h30_ambiguous_png_crc_joins_are_suspect() {
-    // A chunk whose missing bytes appear more than once in the tail yields two
-    // CRC-valid geometries. H-30 must emit one suspect row, not pick a winner.
+fn d624_png_crc_joins_with_the_same_bytes_are_one_verified_row() {
     let data = corpus_png("png_05_1bit_400x300.png");
     let split = 1;
     let gap = 1;
@@ -571,18 +623,11 @@ fn h30_ambiguous_png_crc_joins_are_suspect() {
         .files
         .iter()
         .find(|f| f.source == lazare::scan::file_source::JOINED)
-        .expect("a splice must still be reported");
-    // D-576: the alternatives and the demotion are separate promises; a
-    // regression that kept one and dropped the other passed the old `||`.
-    assert!(
-        joined.join_alternatives.is_some(),
-        "an ambiguous join must expose its alternatives: {joined:#?}"
-    );
-    assert_eq!(
-        joined.validity,
-        Validity::Suspect,
-        "an ambiguous join must be suspect"
-    );
+        .expect("the splice is reported");
+    assert_eq!(joined.sha256, lazare::util::sha256_hex(&data));
+    assert_eq!(joined.validity, Validity::Verified, "{joined:#?}");
+    assert!(joined.join.as_ref().expect("join evidence").unique);
+    assert!(joined.join_alternatives.is_none(), "{joined:#?}");
 }
 
 /// D-576: the shared PNG fixture refuses a cluster it cannot fill instead of
