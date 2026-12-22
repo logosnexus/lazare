@@ -214,6 +214,8 @@ struct FragmentHeadClassification {
     contiguous_hashes: HashMap<(u64, FileType), String>,
     /// H-30: PNG heads whose already-read bytes contain a chunk-CRC oracle gap.
     png_crc_heads: HashSet<(u64, FileType)>,
+    /// D-621: the PNG chunk-CRC probes stopped at their allowance.
+    png_crc_limit: bool,
 }
 
 /// D-204/D-314: the PNG heads whose first bytes hold a chunk-CRC oracle gap.
@@ -225,17 +227,31 @@ struct FragmentHeadClassification {
 /// ends the probing (the head pass then reports the time limit), and it stops
 /// once `--max-frag-candidates` heads are found: each costs the head pass a
 /// work unit, so it could not try more.
+///
+/// D-621 (review R15): a probe is a work unit too. Only the PNG candidates
+/// the head pass would otherwise skip are probed (a PNG head that needs a
+/// probe anyway is forced, so the oracle changes nothing for it), and at most
+/// `--max-frag-candidates` probes are made: their own allowance, so that clean
+/// PNGs cannot use up the units of the heads and joins. The second value says
+/// that the allowance ran out (the stage then reports its candidate limit).
 pub(in crate::scan) fn png_crc_join_heads(
     source: &dyn ImageSource,
-    (candidates, volumes): (&[Candidate], &[FsInfo]),
+    (candidates, volumes, required): (&[Candidate], &[FsInfo], &HashMap<(u64, FileType), bool>),
     (opts, stop, deadline): (&ScanOptions, &Stop, Instant),
     budget: &MemoryBudget,
     warnings: &mut Vec<Warning>,
-) -> HashSet<(u64, FileType)> {
-    if opts.validate != ValidationMode::Decode
-        || !candidates.iter().any(|cand| cand.kind == FileType::Png)
-    {
-        return HashSet::new();
+) -> (HashSet<(u64, FileType)>, bool) {
+    let probed = |cand: &&Candidate| {
+        cand.kind == FileType::Png
+            && !required
+                .get(&(cand.offset, cand.kind))
+                .copied()
+                .unwrap_or(true)
+            && volume_at(volumes, cand.offset)
+                .is_some_and(|fs| is_cluster_boundary(cand.offset, fs))
+    };
+    if opts.validate != ValidationMode::Decode || !candidates.iter().any(|cand| probed(&cand)) {
+        return (HashSet::new(), false);
     }
     let cap = png_oracle_cap(budget);
     let mut head = Vec::new();
@@ -255,22 +271,24 @@ pub(in crate::scan) fn png_crc_join_heads(
             "--max-memory cannot hold a PNG head now, so PNG heads were not checked for a \
              chunk-CRC join (raise --max-memory to check them)",
         ));
-        return HashSet::new();
+        return (HashSet::new(), false);
     }
     let _guard = BudgetGuard::assume(budget, cap);
     let mut found = HashSet::new();
-    for cand in candidates {
-        if found.len() >= opts.max_frag_candidates || stop.check() || Instant::now() >= deadline {
+    let mut probes = 0usize;
+    for cand in candidates.iter().filter(probed) {
+        if stop.check() || Instant::now() >= deadline {
             break;
         }
-        let visited = cand.kind == FileType::Png
-            && volume_at(volumes, cand.offset)
-                .is_some_and(|fs| is_cluster_boundary(cand.offset, fs));
-        if visited && png_head_needs_crc_join(source, cand, opts, (&mut head, cap)) {
+        if probes >= opts.max_frag_candidates {
+            return (found, true);
+        }
+        probes += 1;
+        if png_head_needs_crc_join(source, cand, opts, (&mut head, cap)) {
             found.insert((cand.offset, cand.kind));
         }
     }
-    found
+    (found, false)
 }
 
 fn classify_fragment_heads(
@@ -355,22 +373,23 @@ fn classify_fragment_heads(
             )
         })
         .collect();
-    let png_crc_heads = if opts.fragment_recovery {
+    let (png_crc_heads, png_crc_limit) = if opts.fragment_recovery {
         png_crc_join_heads(
             source,
-            (candidates, volumes),
+            (candidates, volumes, &required),
             (opts, stop, deadline),
             budget,
             warnings,
         )
     } else {
-        HashSet::new()
+        (HashSet::new(), false)
     };
     FragmentHeadClassification {
         required,
         force,
         contiguous_hashes,
         png_crc_heads,
+        png_crc_limit,
     }
 }
 
@@ -1232,6 +1251,7 @@ pub(super) fn recover_fragments(
         (budget, warnings),
     );
     let mut state = FragmentScanState::new(started, &kept, opts, internal_errors);
+    state.candidate_limit |= classification.png_crc_limit;
     let probe_ctx = FragmentProbeCtx {
         source,
         candidates,
