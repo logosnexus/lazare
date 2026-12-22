@@ -300,3 +300,77 @@ fn d307_reader_buffers_and_chunk_table_are_reported() {
     assert!(per_reader <= 512 * 1024, "{per_reader}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// D-640: table entries that share one stored offset each got the whole
+/// distance to the next distinct start as their stored length, and a stream
+/// of empty stored blocks kept the inflater consuming input with no output,
+/// so every duplicate re-read the whole extent (entries x extent bytes). Each
+/// chunk now consumes at most what a real encoder needs for its output.
+#[test]
+fn d640_duplicate_table_entries_do_not_reread_a_crafted_extent() {
+    const ENTRIES: usize = 32;
+    const EXTENT: usize = 1 << 20;
+    let dir = tmp_dir("d640_duplicates");
+    let path = dir.join("dup.E01");
+    let mut out = Vec::new();
+    out.extend_from_slice(b"EVF\x09\x0d\x0a\xff\x00\x01\x00\x00\x00\x00");
+
+    let volume_desc = descriptor(&mut out, "volume");
+    let mut volume = vec![0u8; 1052];
+    le32(&mut volume, 8, (CHUNK / 512) as u32);
+    le32(&mut volume, 12, 512);
+    le64(&mut volume, 16, (ENTRIES * CHUNK / 512) as u64);
+    out.extend_from_slice(&volume);
+    let sectors_desc_at = out.len() as u64;
+    patch(&mut out, volume_desc, sectors_desc_at, volume.len() as u64);
+
+    let sectors_desc = descriptor(&mut out, "sectors");
+    let sectors_data = out.len();
+    // A zlib header, then non-final empty stored blocks (BFINAL=0, BTYPE=00,
+    // LEN=0, NLEN=0xffff): valid deflate that never produces a byte.
+    out.extend_from_slice(&[0x78, 0x01]);
+    while out.len() - sectors_data < EXTENT {
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+    }
+    let sectors_end = out.len();
+    patch(
+        &mut out,
+        sectors_desc,
+        sectors_end as u64,
+        (sectors_end - sectors_data) as u64,
+    );
+
+    let table_desc = descriptor(&mut out, "table");
+    let table_data = out.len();
+    out.extend_from_slice(&(ENTRIES as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    for _ in 0..ENTRIES {
+        out.extend_from_slice(&(0x8000_0000 | sectors_data as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&[0u8; 4]);
+    let table_end = out.len();
+    patch(
+        &mut out,
+        table_desc,
+        table_end as u64,
+        (table_end - table_data) as u64,
+    );
+    let done_desc = descriptor(&mut out, "done");
+    patch(&mut out, done_desc, done_desc as u64, 0);
+    fs::write(&path, &out).unwrap();
+
+    let image = E01Image::open(&path).expect("open E01 fixture");
+    let mut buf = vec![0xAAu8; ENTRIES * CHUNK];
+    let n = image.read_at(0, &mut buf).expect("zero-filled read");
+    assert_eq!(n, buf.len());
+    assert!(buf.iter().all(|b| *b == 0), "short chunks are zero-filled");
+    let read = image.container_read_bytes();
+    // Each chunk may read at most twice its output plus 4 KiB (rounded up to
+    // the 64 KiB read window); before the cap each read the whole extent.
+    let bound = (ENTRIES * 64 * 1024) as u64;
+    assert!(
+        read <= bound,
+        "read {read} bytes for {ENTRIES} duplicate entries (bound {bound}, extent {EXTENT})"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

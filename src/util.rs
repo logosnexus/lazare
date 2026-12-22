@@ -121,6 +121,62 @@ pub fn open_regular_file(path: &Path, follow_link: bool) -> io::Result<File> {
     }
 }
 
+/// D-648: open a disk image, which may also be a block or character device,
+/// for reading. A FIFO would block the open (and the run, Ctrl-C included)
+/// until something wrote to it, and a socket is no image, so on Unix the
+/// file is opened without blocking, both are refused through the opened
+/// handle, and blocking reads are restored for what is kept. Links are
+/// followed (`/dev/disk/by-id/...` names are links).
+pub fn open_image_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Through `OpenOptions` (`openat`, `O_CLOEXEC`) as before, with only
+        // `O_NONBLOCK` added.
+        let nonblock = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nonblock)
+            .open(path)?;
+        refuse_stream(&file)?;
+        clear_nonblock(&file)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
+/// D-648: what a FIFO or socket is refused as, where a file or a device is
+/// expected.
+pub const NOT_A_FILE_OR_DEVICE: &str = "a FIFO or socket, not a file or a device";
+
+/// D-648: refuse an opened FIFO or socket.
+#[cfg(unix)]
+pub fn refuse_stream(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = file.metadata()?.file_type();
+    if kind.is_fifo() || kind.is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            NOT_A_FILE_OR_DEVICE,
+        ));
+    }
+    Ok(())
+}
+
+/// D-648: make reads and writes on a file opened with `O_NONBLOCK` block
+/// again (a terminal or another character device would otherwise answer
+/// `EAGAIN`).
+#[cfg(unix)]
+pub fn clear_nonblock(file: &File) -> io::Result<()> {
+    use rustix::fs::OFlags;
+    let flags = rustix::fs::fcntl_getfl(file)?;
+    rustix::fs::fcntl_setfl(file, flags.difference(OFlags::NONBLOCK))?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn open_for_check(path: &Path, follow_link: bool) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags};

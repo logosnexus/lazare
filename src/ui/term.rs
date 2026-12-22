@@ -253,11 +253,31 @@ pub(crate) fn terminal_width() -> usize {
         .unwrap_or(DEFAULT_WIDTH)
 }
 
+/// D-655: the invisible characters that change how the text around them
+/// is ordered or broken: the bidirectional marks, embeddings, overrides and
+/// isolates (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) and the
+/// line and paragraph separators (U+2028, U+2029). A name holding U+202E
+/// can show `gpj.exe` as `exe.jpg`. The terminal, the log and the HTML page
+/// all neutralise them.
+pub(crate) fn is_reordering(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 /// Replace control characters (ESC, C1, NUL, ...) so text that came from an
 /// image, a file name or an argument can never drive the terminal. A tab
-/// becomes one space; every other control character becomes `\xNN`.
+/// becomes one space; every other control character becomes `\xNN`, and a
+/// character that reorders text (D-655, [`is_reordering`]) `\u{NNNN}`.
 pub(crate) fn sanitize(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(|c| c.is_control() || is_reordering(c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
@@ -266,6 +286,9 @@ pub(crate) fn sanitize(text: &str) -> Cow<'_, str> {
             '\t' => out.push(' '),
             c if c.is_control() => {
                 let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c if is_reordering(c) => {
+                let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
             }
             c => out.push(c),
         }
@@ -467,6 +490,20 @@ mod tests {
         assert_eq!(sanitize("c1\u{9b}x"), "c1\\x9bx");
         assert_eq!(sanitize("bell\u{7}"), "bell\\x07");
         assert!(matches!(sanitize("fine"), Cow::Borrowed(_)));
+    }
+
+    /// D-655: bidirectional and separator characters cannot reorder a name
+    /// on the terminal or in the log; other text is kept.
+    #[test]
+    fn d655_sanitize_neutralises_reordering_characters() {
+        assert_eq!(sanitize("a\u{202E}gpj.exe"), "a\\u{202e}gpj.exe");
+        for c in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{2066}', '\u{2069}', '\u{2028}',
+        ] {
+            let text = format!("x{c}y");
+            assert!(!sanitize(&text).contains(c), "{c:?}");
+        }
+        assert_eq!(sanitize("caf\u{e9} \u{4e2d}"), "caf\u{e9} \u{4e2d}");
     }
 
     #[test]

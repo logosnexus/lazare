@@ -35,7 +35,7 @@ mod lines;
 mod render;
 mod status;
 mod table;
-mod term;
+pub(crate) mod term;
 
 pub use status::Unit;
 pub use table::TypeRow;
@@ -323,6 +323,8 @@ struct Shared {
     /// D-342: phases whose end event was dropped, so the renderer still
     /// clears their status line.
     ended: Mutex<Vec<u64>>,
+    /// D-649: a write to `--log-file` failed, so the log stops short.
+    log_failed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -453,8 +455,10 @@ fn open_log(path: &std::path::Path, create: bool) -> Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(crate::util::OUTPUT_FILE_MODE);
-        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits();
-        options.custom_flags(i32::try_from(nofollow).unwrap_or(0));
+        // D-648: without blocking, so a FIFO named as the log is refused
+        // below instead of blocking the open until something reads it.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::try_from(flags.bits()).unwrap_or(0));
     }
     #[cfg(not(unix))]
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -463,9 +467,17 @@ fn open_log(path: &std::path::Path, create: bool) -> Result<std::fs::File> {
             path.display()
         );
     }
-    options.open(path).map_err(|error| {
-        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        if link {
+    let file = options.open(path).map_err(|error| {
+        let meta = std::fs::symlink_metadata(path);
+        let link = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
+        if is_stream(meta.as_ref().ok()) {
+            // A FIFO with no reader answers `ENXIO` to a non-blocking open.
+            anyhow::anyhow!(
+                "cannot open log file '{}': it is {}",
+                path.display(),
+                crate::util::NOT_A_FILE_OR_DEVICE
+            )
+        } else if link {
             anyhow::anyhow!(
                 "cannot open log file '{}': it is a symbolic link, which is not followed",
                 path.display()
@@ -473,7 +485,26 @@ fn open_log(path: &std::path::Path, create: bool) -> Result<std::fs::File> {
         } else {
             anyhow::Error::from(error).context(format!("cannot open log file '{}'", path.display()))
         }
-    })
+    })?;
+    #[cfg(unix)]
+    crate::util::refuse_stream(&file)
+        .and_then(|()| crate::util::clear_nonblock(&file))
+        .with_context(|| format!("cannot open log file '{}'", path.display()))?;
+    Ok(file)
+}
+
+/// D-648: whether `meta` is a FIFO or a socket.
+fn is_stream(meta: Option<&std::fs::Metadata>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        meta.is_some_and(|m| m.file_type().is_fifo() || m.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// D-253: write the held log from now on. Call once the log path has been
@@ -556,6 +587,13 @@ pub fn init(config: Config) -> Result<()> {
         install_panic_hook(config.debug);
     }
     Ok(())
+}
+
+/// D-649: whether a write to `--log-file` failed during the run (the log
+/// stops short). Read it after [`shutdown`], which writes the last lines.
+pub fn log_failed() -> bool {
+    SINK.get()
+        .is_some_and(|sink| sink.shared.log_failed.load(Ordering::SeqCst))
 }
 
 /// Drain the queue and stop the renderer. Call once before the process exits;

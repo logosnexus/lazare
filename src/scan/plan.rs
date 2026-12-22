@@ -167,8 +167,17 @@ impl Iterator for TaskIter<'_> {
 }
 
 pub(super) fn worker_pool(threads: usize) -> Result<(usize, rayon::ThreadPool)> {
+    // D-652: an explicit count above the bound is refused (the CLI already
+    // refuses it); one per CPU is held to the bound.
+    anyhow::ensure!(
+        threads <= super::MAX_THREADS,
+        "{threads} worker threads is more than the {} one scan may start",
+        super::MAX_THREADS
+    );
     let thread_count = if threads == 0 {
-        std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
+        std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .min(super::MAX_THREADS)
     } else {
         threads
     };
@@ -286,4 +295,17 @@ pub fn plan_extents(
     }
     extents.retain(|e| e.len > 0);
     Ok((resolved, merge_extents(extents)))
+}
+
+#[cfg(test)]
+mod d652_tests {
+    use super::*;
+
+    /// D-652: a library caller's thread count is bounded like the CLI's.
+    #[test]
+    fn d652_the_worker_pool_refuses_too_many_threads() {
+        assert!(worker_pool(super::super::MAX_THREADS + 1).is_err());
+        let (count, _pool) = worker_pool(0).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!((1..=super::super::MAX_THREADS).contains(&count));
+    }
 }

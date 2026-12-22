@@ -87,6 +87,9 @@ pub struct ResumeSpec<'a> {
     /// Save checkpoints and keep an interrupted copy; false for a source
     /// that cannot be read again, such as stdin.
     pub keep: bool,
+    /// D-643: the most memory a resume state may take (`--max-memory`); 0 or
+    /// more than [`MAX_STATE_BYTES`] means [`MAX_STATE_BYTES`].
+    pub max_state_bytes: u64,
 }
 
 impl ResumeSpec<'static> {
@@ -99,6 +102,7 @@ impl ResumeSpec<'static> {
             source_format: "raw",
             source_files: &[],
             keep: true,
+            max_state_bytes: MAX_STATE_BYTES,
         }
     }
 }
@@ -197,8 +201,10 @@ pub struct ResumeState {
 impl ResumeState {
     /// Read a state file. D-526: it sits beside the output, maybe in a
     /// shared directory, so only a regular file that is not a link is read,
-    /// and no more than `MAX_STATE_BYTES` of it.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// and no more than `MAX_STATE_BYTES` of it. D-643: nor more than
+    /// `max_bytes` (`--max-memory`; 0 for no limit but `MAX_STATE_BYTES`),
+    /// since the parsed state is held for the whole copy.
+    pub fn load(path: &Path, max_bytes: u64) -> Result<Self> {
         let cannot = || format!("cannot read the resume state '{}'", path.display());
         let file = crate::util::open_regular_file(path, false).with_context(cannot)?;
         let size = file.metadata().with_context(cannot)?.len();
@@ -208,7 +214,23 @@ impl ResumeState {
              be; start again with --force",
             path.display()
         );
-        let state: Self = serde_json::from_reader(BufReader::new(file.take(MAX_STATE_BYTES)))
+        let limit = state_limit(max_bytes);
+        ensure!(
+            size <= limit,
+            "the resume state '{}' is {}, more than --max-memory {} allows; raise --max-memory \
+             or start again with --force",
+            path.display(),
+            crate::util::human_size(size),
+            crate::util::human_size(limit)
+        );
+        Self::parse(BufReader::new(file.take(limit)), path)
+    }
+
+    /// Parse a state from `reader` (at most what the caller lets it read);
+    /// `path` names it in messages. D-657: also the `resume_state` fuzz
+    /// target's entry.
+    pub fn parse(reader: impl Read, path: &Path) -> Result<Self> {
+        let state: Self = serde_json::from_reader(reader)
             .with_context(|| format!("the resume state '{}' is damaged", path.display()))?;
         ensure!(
             state.format == STATE_FORMAT && state.version == STATE_VERSION,
@@ -405,21 +427,30 @@ pub(super) fn start(
     match spec.resume.mode {
         Resume::Fresh => start_fresh(spec, paths),
         Resume::Continue(check) => {
-            let state = load_for(paths)?;
+            let state = load_for(paths, spec.resume.max_state_bytes)?;
             check_matches(spec, format, &state)?;
             continue_partial(spec, paths, &state, check)
         }
     }
 }
 
-fn load_for(paths: &ResumePaths) -> Result<ResumeState> {
+/// D-643: the largest resume state `--max-memory` lets a run read.
+pub fn state_limit(max_memory: u64) -> u64 {
+    if max_memory == 0 {
+        MAX_STATE_BYTES
+    } else {
+        max_memory.min(MAX_STATE_BYTES)
+    }
+}
+
+fn load_for(paths: &ResumePaths, max_state_bytes: u64) -> Result<ResumeState> {
     if std::fs::symlink_metadata(&paths.state).is_err() {
         bail!(
             "there is no interrupted copy to continue ('{}' does not exist); run without --resume",
             paths.state.display()
         );
     }
-    ResumeState::load(&paths.state)
+    ResumeState::load(&paths.state, max_state_bytes)
 }
 
 fn start_fresh(spec: &ImageSpec<'_>, paths: &ResumePaths) -> Result<Start> {
@@ -804,6 +835,79 @@ pub(crate) fn sample_windows(done: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// D-657: the partial E01 file the `resume_state` fuzz target reads back,
+/// three whole chunks with a checkpoint, and the media it holds.
+#[cfg(feature = "fuzzing")]
+fn fuzz_partial() -> Option<&'static (Vec<u8>, EwfCheckpoint, Vec<u8>)> {
+    use crate::ewf_write::{EwfCompression, EwfMetadata, EwfSpec, EwfWriter, CHUNK_SIZE};
+    type Partial = (Vec<u8>, EwfCheckpoint, Vec<u8>);
+    static PARTIAL: std::sync::OnceLock<Option<Partial>> = std::sync::OnceLock::new();
+    PARTIAL
+        .get_or_init(|| {
+            let media: Vec<u8> = (0..CHUNK_SIZE * 3).map(|i| (i % 251) as u8).collect();
+            let spec = EwfSpec {
+                len: (CHUNK_SIZE * 4) as u64,
+                compression: EwfCompression::Fast,
+                metadata: EwfMetadata::default(),
+                acquired: 1_797_244_931,
+                set_id: [7; 16],
+            };
+            let mut writer = EwfWriter::new(std::io::Cursor::new(Vec::new()), spec).ok()?;
+            writer.write(&media).ok()?;
+            let point = writer.checkpoint().ok()?;
+            Some((writer.out_mut().get_ref().clone(), point, media))
+        })
+        .as_ref()
+}
+
+/// D-657: fuzz entry for the `resume_state` target: parse `data` as a
+/// resume state and, when it names an E01 checkpoint, read the fixed partial
+/// file back against it as a resumed run does. Returns whether it replayed.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn resume_state_fuzz(data: &[u8]) -> bool {
+    let Ok(state) = ResumeState::parse(data.take(MAX_STATE_BYTES), Path::new("fuzz.json")) else {
+        return false;
+    };
+    let Some(point) = &state.e01 else {
+        return false;
+    };
+    let Some((file, _, _)) = fuzz_partial() else {
+        return false;
+    };
+    let mut reader = std::io::Cursor::new(file.as_slice());
+    ewf_write::replay(&mut reader, point, &mut |_: &[u8]| Ok(()))
+        .is_ok_and(|replayed| replayed.bytes == state.done)
+}
+
+/// D-657: the seed of the `resume_state` corpus: the state a run would save
+/// for the partial file of [`resume_state_fuzz`].
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn resume_state_fuzz_seed() -> Vec<u8> {
+    let Some((_, point, media)) = fuzz_partial() else {
+        return Vec::new();
+    };
+    let state = ResumeState {
+        format: STATE_FORMAT.to_string(),
+        version: STATE_VERSION,
+        tool: "lazare".to_string(),
+        source: "disk.img".to_string(),
+        source_format: "raw".to_string(),
+        size: media.len() as u64,
+        source_files: Vec::new(),
+        output_format: "e01".to_string(),
+        sparse: false,
+        done: media.len() as u64,
+        sha256: crate::util::sha256_hex(media),
+        unreadable: Vec::new(),
+        elapsed_secs: 0.0,
+        resumes: 0,
+        e01: Some(point.clone()),
+    };
+    serde_json::to_vec(&state).unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -819,6 +923,48 @@ mod tests {
         assert_eq!(windows[0], (0, WINDOW));
         assert_eq!(windows.last().unwrap().1, done);
         assert!(windows.windows(2).all(|w| w[0].1 <= w[1].0));
+    }
+
+    /// D-657: the `resume_state` fuzz seed reads the partial file back, and
+    /// cut or altered states are refused without a panic.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn d657_the_resume_state_fuzz_seed_replays() {
+        let seed = resume_state_fuzz_seed();
+        assert!(resume_state_fuzz(&seed), "the seed must reach the replay");
+        for cut in [0, 1, seed.len() / 2, seed.len() - 1] {
+            assert!(!resume_state_fuzz(&seed[..cut]));
+        }
+        let text = String::from_utf8(seed).unwrap();
+        let altered = text.replacen("\"chunks\":3", "\"chunks\":4", 1);
+        assert_ne!(altered, text);
+        assert!(!resume_state_fuzz(altered.as_bytes()));
+        // The second corpus seed: a closed group whose table lies before its
+        // descriptor (the arithmetic D-641 checks).
+        let closed = text.replacen(
+            "\"closed\":[]",
+            "\"closed\":[{\"descriptor\":1625,\"base\":1701,\"table\":5,\"chunks\":2}]",
+            1,
+        );
+        assert_ne!(closed, text);
+        assert!(!resume_state_fuzz(closed.as_bytes()));
+    }
+
+    /// D-643: a state larger than `--max-memory` is refused before it is
+    /// parsed; the fixed ceiling still holds with no limit.
+    #[test]
+    fn d643_a_state_larger_than_max_memory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.lazare-resume.json");
+        std::fs::write(&path, format!("{{}}{}", " ".repeat(4096))).unwrap();
+        let error = format!("{:#}", ResumeState::load(&path, 1024).err().unwrap());
+        assert!(error.contains("--max-memory"), "{error}");
+        // Within the limit it is read (and refused only as damaged JSON).
+        let error = format!("{:#}", ResumeState::load(&path, 1 << 20).err().unwrap());
+        assert!(!error.contains("--max-memory"), "{error}");
+        assert_eq!(state_limit(0), MAX_STATE_BYTES);
+        assert_eq!(state_limit(u64::MAX), MAX_STATE_BYTES);
+        assert_eq!(state_limit(1 << 20), 1 << 20);
     }
 
     #[test]

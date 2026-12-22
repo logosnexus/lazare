@@ -155,7 +155,10 @@ image escaped. Photos are grouped by EXIF camera and capture day. JPEG and PNG
 files get previews; CMYK JPEGs, interlaced PNGs and every other type (PDF,
 Office, ZIP, SQLite, MP4, RAR) get a placeholder.
 The page is a viewer for triage, not a selection tool, and it is not a
-substitute for the JSON report.
+substitute for the JSON report. Building it reads at most 64 MiB of one file
+for its preview, 256 MiB of carved files for previews in all and 256 MiB for
+camera details in all, each no more than `--max-memory`; a file past a bound
+gets a placeholder or no camera line, and the page says how many.
 
 ## Repaired files
 

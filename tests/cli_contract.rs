@@ -1051,6 +1051,37 @@ fn d293_report_named_as_the_next_segment_is_refused() {
     assert!(!report.exists());
 }
 
+/// D-644: when a report is refused as the next segment before the log is
+/// examined, the log named as a segment too is still not created.
+#[test]
+fn d644_a_log_named_as_a_segment_is_not_created_when_a_report_is_refused_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = mixed_raw_image();
+    let half = image.len() / 2;
+    fs::write(dir.path().join("t.001"), &image[..half]).unwrap();
+    fs::write(dir.path().join("t.002"), &image[half..]).unwrap();
+    let first = dir.path().join("t.001");
+    let report = dir.path().join("t.003");
+    let log = dir.path().join("t.000");
+    let out = run(&[
+        "scan",
+        first.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--json-report",
+        report.to_str().unwrap(),
+        "--log-file",
+        log.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--json-report"), "{}", stderr(&out));
+    assert!(!report.exists());
+    assert!(!log.exists(), "the log became a segment of the image");
+}
+
 /// D-527: `image`'s image, map and log and `info`'s log are held to the same
 /// rule: none may become the next segment of the source set.
 #[test]
@@ -1145,4 +1176,212 @@ fn d298_no_fs_with_unallocated_is_a_usage_error() {
     ]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("--no-fs"), "{}", stderr(&out));
+}
+
+/// D-648: a FIFO named as the image or as `--log-file` is refused at once
+/// instead of blocking the open until something writes to (or reads) it;
+/// a character device such as `/dev/null` is still a valid log.
+#[cfg(unix)]
+#[test]
+fn d648_a_fifo_image_or_log_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let limit = std::time::Duration::from_secs(60);
+    let fifo_arg = fifo.to_str().unwrap();
+    let (code, _, err) = common::lazare_within(dir.path(), &["info", fifo_arg], limit);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &["scan", fifo_arg, "-o", "o1", "--no-fs", "--mode", "raw"],
+        limit,
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let image_arg = image.to_str().unwrap();
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &[
+            "scan",
+            image_arg,
+            "-o",
+            "o2",
+            "--no-fs",
+            "--mode",
+            "raw",
+            "--log-file",
+            fifo_arg,
+        ],
+        limit,
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("FIFO"), "{err}");
+    let (code, _, err) = common::lazare_within(
+        dir.path(),
+        &[
+            "scan",
+            image_arg,
+            "-o",
+            "o3",
+            "--no-fs",
+            "--mode",
+            "raw",
+            "--log-file",
+            "/dev/null",
+        ],
+        limit,
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+/// D-649: a `--log-file` that can no longer be written is said once on the
+/// terminal and the run exits with an error instead of 0 with an empty log.
+#[cfg(target_os = "linux")]
+#[test]
+fn d649_a_log_that_cannot_be_written_is_reported_and_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--no-fs",
+        "--mode",
+        "raw",
+        "--log-file",
+        "/dev/full",
+    ]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(
+        err.matches("the log file can no longer be written").count(),
+        1,
+        "{err}"
+    );
+}
+
+/// D-650: a report named like a carved file in the output directory (or as
+/// its manifest) is refused before the scan, instead of replacing the
+/// carved file after it; another name inside the output directory is fine.
+#[test]
+fn d650_a_report_cannot_replace_a_carved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("col");
+    let scan = |extra: &[&str]| {
+        let mut list = vec![
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--no-fs",
+            "--mode",
+            "raw",
+        ];
+        list.extend_from_slice(extra);
+        run(&list)
+    };
+    let first = scan(&["--json-report", dir.path().join("r.json").to_str().unwrap()]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("r.json")).unwrap()).unwrap();
+    let carved = report["files"][0]["path"].as_str().unwrap().to_string();
+    let carved_path = out_dir.join(&carved);
+    let before = fs::read(&carved_path).unwrap();
+    fs::remove_dir_all(&out_dir).unwrap();
+    for flag in [
+        "--json-report",
+        "--csv-report",
+        "--html-report",
+        "--log-file",
+    ] {
+        let out = scan(&[flag, carved_path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {}", stderr(&out));
+        assert!(stderr(&out).contains("carved file"), "{}", stderr(&out));
+        assert!(!carved_path.exists(), "{flag}: the scan ran");
+    }
+    let manifest = out_dir.join("SHA256SUMS");
+    let out = scan(&["--manifest", "--json-report", manifest.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("manifest"), "{}", stderr(&out));
+    let inside = out_dir.join("report.json");
+    let out = scan(&["--json-report", inside.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(fs::read(&carved_path).unwrap(), before);
+}
+
+/// D-651: `--no-fs` with `--offset` or `--partition` is a usage error
+/// instead of scanning the whole image and ignoring the volume choice.
+#[test]
+fn d651_no_fs_conflicts_with_a_volume_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("out");
+    for extra in [["--offset", "4"], ["--partition", "1"]] {
+        let mut list = vec![
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--no-fs",
+        ];
+        list.extend_from_slice(&extra);
+        let out = run(&list);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(extra[0]), "{}", stderr(&out));
+        assert!(!out_dir.exists());
+    }
+}
+
+/// D-652: `--threads` above 1024 is a usage error instead of an attempt to
+/// start that many threads.
+#[test]
+fn d652_threads_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("out");
+    for n in ["1025", "1000000"] {
+        let out = run(&[
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--threads",
+            n,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{n}: {}", stderr(&out));
+        assert!(stderr(&out).contains("1024"), "{}", stderr(&out));
+    }
+    let out = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--threads",
+        "2",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+/// D-653: `--mode auto`'s help says what it scans when a volume is found
+/// (its free space), not "all regions".
+#[test]
+fn d653_mode_auto_help_matches_what_it_scans() {
+    let out = run(&["scan", "--help"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("free space of the detected volumes, or the whole image if none is found"),
+        "{text}"
+    );
+    assert!(!text.contains("scan all regions"), "{text}");
 }

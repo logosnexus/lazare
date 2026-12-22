@@ -167,7 +167,8 @@ names.
 | `allocated` | The complement of the free extents | Auditing files that still exist |
 
 `--no-fs` skips filesystem detection entirely, so the whole image is scanned
-raw; it cannot be combined with `--mode unallocated` or `--mode allocated`.
+raw; it cannot be combined with `--mode unallocated`, `--mode allocated`,
+`--offset` or `--partition`.
 `--offset BYTES` forces the boot-sector offset of a volume that detection
 misses.
 
@@ -313,6 +314,11 @@ repaired file records, is explained in [Reports and evidence](REPORTS.md).
 | `--max-output` | Cap on bytes written by one scan (default 4 GiB). |
 | `--sync each\|batch\|none` | How often outputs are flushed to disk (default `batch`). |
 
+A report, log or session may sit inside `OUT`, but not under the name of a
+carved file (`NNNNN_<type>_<offset>.<ext>`, also in `OUT/partN/`) or, with
+`--manifest`, as `OUT/SHA256SUMS`: one would replace the other, so the run is
+refused before it starts.
+
 ### Resource limits
 
 Every limit is enforced deterministically where possible; hitting one writes
@@ -320,7 +326,7 @@ a partial report, emits a coded warning and exits 3.
 
 | Option | Default | Bounds |
 |---|---|---|
-| `--threads` | number of CPUs | Worker threads. |
+| `--threads` | number of CPUs | Worker threads (at most 1024). |
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
 | `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
@@ -519,7 +525,8 @@ EWF-E01 segment.
   time is refused. The finished image, its hashes and an E01's sections are
   the same as those of an uninterrupted copy. A run without `--resume` refuses
   to start over an interrupted copy unless `--force` is given, which discards
-  it. A lock file keeps two runs from writing the same output.
+  it. A lock file keeps two runs from writing the same output. The saved
+  state is read only if it fits `--max-memory` (and 256 MiB at most).
 - **Stored hashes.** When the source is an E01 that stores an MD5 or SHA-1,
   the data read from it is checked against them; the summary and the map
   (`source_stored_hashes`) say whether each matches. `--hash-only` reads any
@@ -588,7 +595,8 @@ that match too, and `--json` writes one JSON object per file and a summary
 object. A listed path must stay inside `DIR`: an absolute path, `..` or a
 symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
 so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
-`OK`, and 1 when there is nothing to compare with or a list cannot be read.
+`OK`, and 1 when there is nothing to compare with or a list cannot be read
+(a report that holds one string longer than 1 MiB is refused as unreadable).
 
 ## Shell completions and manual pages
 
@@ -697,7 +705,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files already written. | Partial, `interrupted: true` |
