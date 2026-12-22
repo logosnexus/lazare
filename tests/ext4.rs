@@ -769,3 +769,98 @@ fn d578_journal_revoke_records_stay_inside_the_replay_memory() {
     let full = journal(0);
     assert!(!full["journal"].contains("replay stopped"), "{full:?}");
 }
+
+/// An image source that counts its reads.
+struct CountingSource {
+    inner: MemSource,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl CountingSource {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: MemSource::new(bytes),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self) -> u64 {
+        self.reads.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl ImageSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+fn counting_ctx(src: &CountingSource) -> fs::VolumeCtx<'_> {
+    fs::VolumeCtx {
+        source: src,
+        offset: 0,
+        max_len: src.len(),
+        partition_index: None,
+        partition_type: None,
+        reads: fs::MetadataReads::default(),
+        fat: None,
+    }
+}
+
+/// `ext2_nofiletype` with its root directory (block 76, 1 KiB) rewritten to
+/// `.`, `..` and 83 more names, the inode of each from `inode(i)`.
+fn ext2_root_naming(inode: impl Fn(u32) -> u32) -> Vec<u8> {
+    let mut bytes = image("ext2_nofiletype");
+    let root = &mut bytes[76 * 1024..77 * 1024];
+    assert_eq!(&root[..4], &2u32.to_le_bytes());
+    root.fill(0);
+    let mut at = 0usize;
+    let mut put = |root: &mut [u8], ino: u32, name: &[u8], len: usize| {
+        root[at..at + 4].copy_from_slice(&ino.to_le_bytes());
+        root[at + 4..at + 6].copy_from_slice(&(len as u16).to_le_bytes());
+        root[at + 6..at + 8].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        root[at + 8..at + 8 + name.len()].copy_from_slice(name);
+        at += len;
+    };
+    put(root, 2, b".", 12);
+    put(root, 2, b"..", 12);
+    for i in 0..83u32 {
+        let len = if i == 82 { 1024 - 24 - 82 * 12 } else { 12 };
+        put(root, inode(i), format!("f{i:03}").as_bytes(), len);
+    }
+    bytes
+}
+
+#[test]
+fn d579_the_directory_walk_reads_no_child_inode_past_the_work_budget() {
+    // No file types, so each live name's inode is read to see whether it
+    // is a directory. The inode-table scan is turned off, so the walk is all
+    // that reads.
+    let limits = |work: u64| fs::MetadataLimits {
+        max_work_bytes: work,
+        max_mft_scan_bytes: 0,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    // 83 names of 83 different inodes: with three blocks of budget (the
+    // root inode, its block and one child) the walk stops there.
+    let src = CountingSource::new(ext2_root_naming(|i| 20 + i));
+    let ctx = counting_ctx(&src);
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
+    let unbounded = src.take();
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(3 * 1024)).unwrap();
+    let bounded = src.take();
+    assert!(unbounded >= 83, "{unbounded}");
+    assert!(bounded + 75 < unbounded, "{bounded} vs {unbounded}");
+    // 83 names of one file: its inode is read once.
+    let src = CountingSource::new(ext2_root_naming(|_| 12));
+    let ctx = counting_ctx(&src);
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
+    let once = src.take();
+    assert!(once + 75 < unbounded, "{once} vs {unbounded}");
+}
