@@ -779,7 +779,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--allow-external-extents` | `off` | Allow VMDK extents outside the descriptor directory (unsafe) |
 | `--vhd-sector-bitmap <MODE>` | `ignore` | Dynamic VHD sector bitmap |
 | `--max-stdin-bytes <SIZE>` | `0` | Maximum bytes spooled from stdin (0 = unlimited) |
-| `--spool-dir <DIR>` | `off` | Directory for the stdin spool file (default: the system temp directory) |
+| `--spool-dir <DIR>` | `the system temp directory` | Directory for the stdin spool file (default: the system temp directory) |
 | `--on-read-error <POLICY>` | `zero-fill` | What to do when a byte range cannot be read |
 | `--hash-image` | `off` | Hash the complete source image (streaming, can be slow) |
 | `--mode <SPACE>` | `auto` | Space to scan |
@@ -827,10 +827,10 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--time-budget <DURATION>` | `0` | Stop after this long and write a partial report (0 = no limit) |
 | `--max-memory <SIZE>` | `1G` | Memory the scan may hold: the image index and read buffers, volume maps and scan plan first, the rest for carve, join, reassembly and write buffers. Carved files are streamed, not held in RAM; decode checks are bounded by --max-validator-memory instead |
 | `--max-candidates <N>` | `1000000` | Most header candidates evaluated |
-| `--max-work-per-candidate <SIZE>` | `off` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
+| `--max-work-per-candidate <SIZE>` | `8 x --max-size, at least 256 MiB` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
 | `--max-validator-memory <SIZE>` | `268435456` | Working memory of one decode validator |
 | `--max-container-sections <N>` | `1048576` | Maximum sections in one container segment (0 = unlimited) |
-| `--threads <N>` | `0` | Worker threads (0 = one per CPU) |
+| `--threads <N>` | `0` | Worker threads (0 = one per CPU; at most 1024) |
 | `--chunk-size <SIZE>` | `4M` | Bytes read per chunk for parallel scanning |
 | `--color <WHEN>` | `auto` | When to use colour (`NO_COLOR` is honoured) |
 | `--quiet` | `off` | Print only findings, warnings and errors |

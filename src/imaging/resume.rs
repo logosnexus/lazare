@@ -88,7 +88,7 @@ pub struct ResumeSpec<'a> {
     /// that cannot be read again, such as stdin.
     pub keep: bool,
     /// D-643: the most memory a resume state may take (`--max-memory`); 0 or
-    /// more than [`MAX_STATE_BYTES`] means [`MAX_STATE_BYTES`].
+    /// more than `MAX_STATE_BYTES` means `MAX_STATE_BYTES`.
     pub max_state_bytes: u64,
 }
 

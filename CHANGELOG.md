@@ -49,7 +49,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `scripts/fuzz.sh` fuzzes every target in `fuzz/Cargo.toml` (`--list` prints
   them).
-- The tests that need `mkntfs` or an exFAT fixture run in a nightly workflow.
+- The `#[ignore]`d tests (the slow PDF and PNG sweeps and the exFAT fixture
+  export, checked with `fsck.exfat`) run in a nightly workflow; the tests that
+  need `mkntfs` run in every Linux CI test job.
+- The `ntfs_mft` fuzz target places its input where the boot sector puts `$MFT`, so it now exercises the `$MFT` record and attribute parser.
+- The custom-signature footer search reads each stretch of the image about once: a run of headers whose footer never comes no longer costs one read per header.
+- The release gate in CI builds the FAT32 and NTFS benchmark images and runs
+  the golden check and every review scenario that uses them, and installs
+  `qemu-img` for the VMDK scenario; only the scenarios that need the
+  non-public DeletedImage may still be skipped.
+- `bench/make_images.py` writes the FAT32 images without mounting them
+  (mtools), so they need no root; the NTFS images still need root for a loop
+  device and an ntfs-3g mount.
 
 ### Fixed
 
@@ -180,8 +191,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - NTFS `$LogFile` history stays within its work budget: log pages are fixed
   up in place and the list of log records already seen is bounded.
 - NTFS and exFAT: an allocation map that marks the volume's own metadata as
-  free (for example a zeroed `$Bitmap`) is refused with a warning, and
-  allocation is treated as unknown instead of the whole volume being free.
+  free (for example a zeroed `$Bitmap`) is no longer trusted: the volume is
+  kept with no cluster counted as free and a `VOLUME_ALLOCATION_UNKNOWN`
+  warning, and `--recover metadata` reports each deleted file's allocation
+  state as unknown.
 - FAT32: a boot sector whose root directory cluster is outside the data area
   is refused instead of giving an empty metadata pass.
 - NTFS: an attribute too short for its non-resident header is refused
@@ -250,6 +263,57 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   count a crash as a match.
 - The Windows smoke steps fail when `lazare` exits non-zero; the MSRV and
   release checks print their message instead of stopping silently.
+- an ext3/ext4 journal crafted with very many revoke records no longer makes the journal replay hold them all in memory; the replay keeps what it holds within a fixed budget and within `--max-memory`, and a replay that would pass it is reported as partial.
+- the ext2/ext3/ext4 deleted-file pass stops reading directory entries' inodes at its work budget, `--time-budget` and Ctrl-C, reads an inode named many times in one directory only once, and charges the check of whether a journal candidate is still a live file to the same budget.
+- the ext2/ext3/ext4 inode-table scan reads each table block once for all the inodes it holds, so its byte budget bounds what it reads (it used to read a whole block per inode).
+- the XFS deleted-file pass stops walking a group's inode tree once it has listed as many free inodes as the candidate limit allows or has spent its work budget, instead of reading the rest of the group's tree.
+- when the XFS inode scan stops early, the count of inodes left unscanned comes from the free-inode counts of the allocation groups and the superblock, instead of counting every remaining block as inode space.
+- on ext4 volumes with `flex_bg`, a block bitmap is no longer trusted when it leaves unmarked the part of another group's bitmap or inode table that runs into its group, so those blocks are not reported as free space.
+- NTFS and exFAT: a volume whose allocation map cannot be used (too short, or marking the volume's own metadata as free, as a zeroed `$Bitmap` does) is no longer dropped from detection. It is kept with no cluster counted as free; `info` and `scan` warn with `VOLUME_ALLOCATION_UNKNOWN` and exit 3; `--mode auto` scans the whole volume, live files included, `--mode unallocated` scans none of it, `--mode allocated` all of it, and `--recover metadata` still recovers its deleted files with their allocation state unknown.
+- NTFS `$LogFile` history: a log page that repeats records already read no longer ends the walk early once the list of records seen is full.
+- FAT: the long-name slots of a deleted file whose short entry is gone are no longer joined onto the next deleted file's name.
+- FAT32: on a truncated image whose root directory lies past the end of the image, the volume is reported as such instead of as a FAT whose root cluster is marked free.
+- NTFS shadow copies: the snapshot scan no longer reads each snapshot's `$Bitmap`, and with `--on-read-error abort` an unreadable one no longer drops the snapshot.
+- `--recover metadata` checks whether a deleted file's clusters were reused much faster on NTFS and exFAT volumes with small clusters.
+- NTFS `--recover metadata`: heavily fragmented deleted files can no longer make the pass hold far more memory than `--max-memory`; once the pieces kept reach the pass's work budget, the file that reaches it is kept in part and marked truncated, and the records after it are reported as unscanned.
+- NTFS `--recover metadata`: `--time-budget` and Ctrl-C now stop a long read of `$Bitmap`, `$LogFile` or the USN journal within a few megabytes, and a shadow-copy scan after any record; a history source cut short this way is reported as limited, not as unreadable.
+- `--fragment-time-limit`, Ctrl-C and `--time-budget` now end fragment-join enumeration and index-guided reassembly (the foreign-cluster count, the MP4 index search and the SQLite page placement) promptly instead of at the end of a long inner loop.
+- A PNG split inside a chunk's four CRC bytes can now be joined by the chunk-CRC oracle.
+- Two PNG chunk-CRC joins that give the same bytes are reported as one `verified` file instead of a `suspect` file with two identical alternatives.
+- The PNG chunk-CRC check of heads that look complete no longer reads every PNG candidate: it skips heads that are joined anyway and stops at `--fragment-max-candidates` checks, reporting `FRAGMENT_CANDIDATE_LIMIT` when it does.
+- `--max-memory` now also counts the checks and notes added to files that overlap unreadable regions, a custom-signature carve's name and extension, and the full allocation of the kept-file list.
+- A sweep of the SQLite reassembly cut short by its time limit is reported as out of time, not as too many matches.
+- An E01 segment whose chunk table lists many entries at one stored offset no longer makes reading it take time that grows with the square of the segment size: one compressed chunk reads at most what a real encoder needs for it.
+- `lazare image --resume` refuses a damaged or crafted resume state cleanly instead of stopping with an internal error, and reads a state only if it fits `--max-memory` (and 256 MiB at most).
+- Publishing a finished image on a file system that does not support exclusive renames (`EOPNOTSUPP`) no longer fails; the checked fallback is used.
+- A `--log-file` named as the next segment of a split or E01 image is never created, even when another output path is refused first.
+- `lazare verify --report` refuses a report holding a string longer than 1 MiB while reading it, instead of holding it whole first.
+- The HTML review page's preview and camera-detail reads are held to `--max-memory`.
+- A FIFO named as the image or as `--log-file` is refused at once instead of blocking the run (and Ctrl-C) forever; disk devices and `/dev/null` still work.
+- A `--log-file` that can no longer be written during a run (for example on a full disk) is reported once on the terminal and the run exits with status 1, instead of exiting 0 with a log that stops short.
+- A report, log or session path inside the output directory that has the name of a carved file (or `OUT/SHA256SUMS` with `--manifest`) is refused before the scan, instead of replacing that file after it.
+- `--no-fs` with `--offset` or `--partition` is a usage error (exit 2) instead of silently scanning the whole image.
+- `--threads` accepts at most 1024; a larger value is a usage error instead of an attempt to start that many threads.
+- The `--signatures` file is opened first and checked through the opened file, like the other input files.
+- Bidirectional and line-separator characters in names (U+202E and the like) are shown as `\u{NNNN}` on the terminal and in `--log-file`, as the HTML page already replaced them, so a name cannot be shown reordered.
+- The performance gates refuse a thresholds file with a missing or mistyped
+  limit (exit 2) instead of skipping that check or stopping with a traceback,
+  and the Part O self-check fails when a read count it should have taken is
+  missing; a measured peak of 0 MiB is no longer reported as unmeasured.
+- The gate helpers that time a scan kill it at a deadline, so a hanging scan
+  fails the gate instead of hanging it.
+- The review scenario for crafted VMDK grain tables now reaches the grain
+  tables (its fixture was refused before they were read), and the timing scenario for
+  long header runs checks the median of its timed pairs.
+- `bench/make_corpus.py` stops when `exiftool` or ImageMagick's `convert` is
+  missing or fails, instead of writing samples named for a property they lack;
+  `--allow-missing-tools` writes them with descriptions that say so, and the
+  corpus manifest records the tools found and each edge case's checked
+  property.
+- The document check no longer fails on an untracked Markdown file at the
+  root of a git checkout.
+- The generated option table in `docs/USAGE.md` shows the computed defaults of
+  `--max-work-per-candidate` and `--spool-dir` instead of `off`.
 
 ### Security
 
@@ -274,6 +338,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The free-stream scratch directory is owner-only whatever the umask.
 - A partition of a stacked device (for example LVM or dm-crypt) is matched to
   the disk below it by the same-device check.
+- New fuzz targets cover the `lazare verify` manifest and report reader and the `lazare image` resume state.
 
 ### Documentation
 
@@ -283,6 +348,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   which are not verified.
 - UI, report, benchmark, architecture, dependency and install documents
   match the code again; the report schema lists `options.metadata_history`.
+- `docs/LIMITATIONS.md` says which steps of `--recover metadata` finish before `--time-budget` or Ctrl-C is seen.
+- `scan --help` says that `--mode auto` scans the free space of the detected volumes, or the whole image when none is found.
+- SECURITY.md: the fuzzing line counts the two new targets.
+- `docs/HOW_IT_WORKS.md` describes the ext2/3/4 and XFS free-space sources and
+  metadata recovery, and fragment recovery on any detected volume.
+- `docs/LIMITATIONS.md`: index-guided reassembly works on any detected volume;
+  files added by the recovery stages count toward `--max-memory`; new entries
+  on scale limits and on the metadata notes that keep exit code 0.
+- `docs/USAGE.md`: `fragments` and `images` need a detected filesystem;
+  `--time-budget` takes whole seconds only; `--color always` gives colour and
+  the banner in a pipe.
+- `docs/REPORTS.md` lists every join method the report schema allows.
 
 ## [0.1.0] — 2026-12-18
 

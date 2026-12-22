@@ -5321,3 +5321,63 @@ METADATA_UNSUPPORTED and METADATA_VERIFIED_ONLY at exit 0, the blocking UI
 send for output data, a rootless bench-image builder, csum-v2 journal,
 meta_bg and bigalloc fixtures, XFS log record CRCs, and the feature gaps.
 ```
+
+### Review of 2026-12-22: fixes — D-578 to D-586, D-600 to D-608, D-620 to D-632, D-640 to D-657, D-670 to D-683 (2026-12-22, branch `fix/review-2026-12-22`)
+
+```text
+Source: the review.md of 0d0485e (remaining issues of the previous review,
+two new findings, the second independent pass, the fix-first list). Each
+finding was checked on 0d0485e; the table is kept outside the repository.
+ext4/XFS: D-578 revoke records within a replay memory budget, D-579
+directory walk and liveness checks stop at the work budget, D-580 inode
+table read block by block, D-581 XFS inobt walk ends at cap and budget and
+the unscanned count comes from free-inode counts, D-582 metadata ranges
+crossing a group, D-583 meta_bg-with-backup, 1 KiB bigalloc, csum-v2
+journal and external-journal fixtures, D-584 stronger ext4/XFS assertions,
+D-585 bitmap-cache charge test (D-475), D-586 xfs_nrext64 fixture with
+attribute forks. rec_len 0/0xFFFF is unchanged (matches the kernel).
+NTFS/FAT/exFAT: D-600 an unusable allocation map keeps the volume with
+allocation unknown (VOLUME_ALLOCATION_UNKNOWN, exit 3), D-601 stop polls
+inside long metadata reads, D-602 $LogFile seen-set at a new LSN only,
+D-603 orphaned FAT long-name sets, D-604 FAT32 root past the readable
+image, D-605 NTFS piece budget and hashed duplicate keys, D-606 no VSS
+$Bitmap read, D-607 byte-wise reused-cluster counts, D-608 ntfs_mft fuzz
+geometry.
+Scan core: D-620 footer search per window, D-621 PNG CRC probes counted,
+D-622 join enumeration at the fragment deadline, D-623 PNG cut inside CRC
+bytes, D-624 oracle stitches deduplicated by bytes, D-625/D-626 record
+charge after unreadable regions and for custom names and list capacity,
+D-627 to D-629 index walk, MP4 tail plan and SQLite placer stop at the
+deadline, D-630 streaming write-failure diagnostics, D-631 live-island test
+can fail, D-632 regressions for D-502 and D-504.
+Imaging, E01 and CLI: D-640 E01 inflate input capped per chunk, D-641
+checked resume arithmetic, D-642 EOPNOTSUPP fallback, D-643 resume state
+within --max-memory, D-644 held log never a segment, D-645 verify string
+cap while reading, D-646 HTML reads within --max-memory, D-647 bounded
+session test, D-648 FIFO image or log refused without blocking, D-649 log
+write failure reported and exit 1, D-650 report path cannot replace a
+carved file, D-651 --no-fs conflicts with --offset/--partition, D-652
+--threads at most 1024, D-653 --mode auto help, D-654 signatures through
+open_regular_file, D-655 bidi controls shown escaped, D-656 test for D-531,
+D-657 verify_lists and resume_state fuzz targets.
+Tooling and docs: D-670 release gate builds the bench images and requires
+them, D-671 to D-673 Part O self-check and threshold validation, D-674 X15
+median, D-675 child waits with a deadline, D-676 X08 reaches the grain
+tables, D-677 corpus tools recorded, D-678 document list from git, D-679
+computed defaults in the option table, D-680 mkntfs tests in push jobs,
+D-681 schema-description test with case options, D-682 docs match the code,
+D-683 scale and architecture limits recorded.
+Tests: d578_* to d586_* (ext4, xfs, unit), d600_* to d608_* (metadata,
+metadata_history, fat32, exfat, ntfs, fuzz entry), d620_* to d632_*
+(library, fragment_recovery, write_durability), d640_* to d657_* (e01,
+imaging_resume, cli_contract, session, ui_output, verify_and_docs,
+html_report, custom_signatures, fuzz entries), d576_*, d678_* and
+scripts/test_tooling.py test_d670_* to test_d682_*.
+No dedicated test: D-628's checked length addition (needs a 2^64-byte
+mdat), D-654's swap race (cannot be staged), D-683 (documentation only).
+Not changed: lazy split segments, parallel carved writes, an indexed
+volume_at, a streamed JSON report, the rest of the architecture items,
+METADATA_UNSUPPORTED and METADATA_VERIFIED_ONLY at exit 0, XFS v4 deleted
+files and sparse-inode fixtures (this kernel refuses V4; sparse chunks
+could not be forced), XFS log record CRCs, and the feature gaps.
+```
