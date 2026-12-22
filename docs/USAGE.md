@@ -756,11 +756,11 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--on-read-error <POLICY>` | `zero-fill` | What to do when a byte range cannot be read |
 | `--hash-image` | `off` | Hash the complete source image (streaming, can be slow) |
 | `--mode <SPACE>` | `auto` | Space to scan |
-| `--partition <WHICH>` | `all` |  |
+| `--partition <WHICH>` | `all` | Volumes to scan: all, largest or a 1-based partition number |
 | `--offset <SIZE>` | `off` | Scan one volume at this byte offset (suffix K/M/G allowed) |
 | `--no-fs` | `off` | Do not detect filesystems; scan the image as raw bytes |
 | `--no-gaps` | `off` | Do not scan gaps between volumes or partitions without a supported filesystem |
-| `--types <TYPES>` | `all` |  |
+| `--types <TYPES>` | `all` | File types to look for, comma-separated |
 | `--align <ALIGN>` | `none` | Where a header may start |
 | `--max-size <SIZE>` | `64M` | Bytes to inspect after a header before giving up |
 | `--pdf-eof <RULE>` | `smart` | Which %%EOF ends a PDF |

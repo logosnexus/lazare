@@ -62,8 +62,10 @@ def collect_outputs(out_dir: Path) -> list[dict]:
     return outputs
 
 
-def load_cases(images_dir: Path) -> list[dict]:
+def load_cases(images_dir: Path) -> tuple[list[dict], list[str]]:
+    """Return the runnable cases and the manifests whose image is missing."""
     cases = []
+    missing = []
     for meta_path in sorted(images_dir.glob("*.json")):
         meta = json.loads(meta_path.read_text())
         if "deleted" not in meta or "image" not in meta:
@@ -74,9 +76,24 @@ def load_cases(images_dir: Path) -> list[dict]:
             if not image.is_absolute():
                 image = images_dir / image
         if not image.exists():
+            missing.append(meta_path.name)
             continue
         cases.append({"meta_path": meta_path, "meta": meta, "image": image})
-    return cases
+    return cases, missing
+
+
+MODES = ("unallocated", "raw")
+
+
+def parse_modes(text: str) -> list[str]:
+    """The comma-separated modes; empty or unknown entries are an error."""
+    modes = [m.strip() for m in text.split(",") if m.strip()]
+    if not modes:
+        raise SystemExit("ERROR golden: --modes names no mode")
+    unknown = [m for m in modes if m not in MODES]
+    if unknown:
+        raise SystemExit(f"ERROR golden: unknown mode(s) {', '.join(unknown)}; use {', '.join(MODES)}")
+    return modes
 
 
 def run_case(lazare: Path, case: dict, mode: str, workdir: Path) -> tuple[bool, str]:
@@ -132,19 +149,35 @@ def main() -> int:
     ap.add_argument("--images-dir", type=Path, default=Path("bench/images"))
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--modes", default="unallocated,raw")
+    ap.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="compare the images that exist and exit 0 even when none does",
+    )
     args = ap.parse_args()
+    modes = parse_modes(args.modes)
 
+    # D-561: the golden check fails closed. A missing binary is always an
+    # error; a manifest without its image is an error unless --allow-missing,
+    # so the check cannot print green having compared nothing.
     lazare = args.lazare.resolve()
     if not lazare.is_file():
-        print(f"SKIPPED golden (lazare binary missing: {lazare})")
-        return 0
+        print(f"GOLDEN FAIL (lazare binary missing: {lazare})")
+        return 1
     images_dir = args.images_dir.resolve()
-    cases = load_cases(images_dir)
+    cases, missing = load_cases(images_dir)
+    for name in missing:
+        print(f"{'SKIP' if args.allow_missing else 'FAIL'} golden {name}: image missing")
+    if missing and not args.allow_missing:
+        print(f"GOLDEN FAIL ({len(missing)} manifest(s) without an image; build them with bench/make_images.py)")
+        return 1
     if not cases:
-        print(f"SKIPPED golden (no image manifests in {images_dir})")
-        return 0
+        if args.allow_missing:
+            print(f"SKIPPED golden (no image in {images_dir}; --allow-missing)")
+            return 0
+        print(f"GOLDEN FAIL (no image manifests in {images_dir})")
+        return 1
 
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     temp = None
     if args.workdir:
         workdir = args.workdir.resolve()

@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Regression tests for the gate's own tooling (D-560..D-572, D-300).
+
+Each check below once passed while doing nothing, or hung, or crashed with a
+traceback. The tests run without root, images, strace or a built binary; a
+stub shell script stands in for lazare where one is needed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+for sub in ("scripts", "bench", "bench/perf"):
+    sys.path.insert(0, str(ROOT / sub))
+
+import ab_bench  # noqa: E402
+import bench_o  # noqa: E402
+import check_status  # noqa: E402
+import golden  # noqa: E402
+import make_images  # noqa: E402
+import perf_gate  # noqa: E402
+import perf_gate_o  # noqa: E402
+import render_docs  # noqa: E402
+import repro_x26  # noqa: E402
+import sbom  # noqa: E402
+
+BASH = shutil.which("bash") or "/bin/bash"
+
+
+def run_main(module, argv: list[str]) -> tuple[int, str]:
+    """Call `module.main()` with `argv`; return (exit code, stdout)."""
+    output = io.StringIO()
+    old_argv = sys.argv
+    sys.argv = [module.__name__, *argv]
+    try:
+        with contextlib.redirect_stdout(output):
+            try:
+                code = module.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+                output.write(str(exc.code))
+    finally:
+        sys.argv = old_argv
+    return code, output.getvalue()
+
+
+def write_stub(path: Path, body: str) -> Path:
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@contextlib.contextmanager
+def time_limit(seconds: int):
+    """Fail the test instead of hanging forever (needs SIGALRM)."""
+    if not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def expired(_signum, _frame):
+        raise TimeoutError(f"no result within {seconds} s")
+
+    old = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+class TempDirTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory(prefix="lazare-tooling-test-")
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+
+class GoldenTest(TempDirTest):
+    """D-561: the golden check fails closed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.images = self.root / "images"
+        self.images.mkdir()
+        self.lazare = write_stub(self.root / "lazare", "exit 0")
+
+    def manifest(self, name: str) -> None:
+        meta = {"image": f"{name}.img", "image_path": f"{name}.img", "deleted": []}
+        (self.images / f"{name}.json").write_text(json.dumps(meta))
+
+    def test_d561_missing_binary_fails(self) -> None:
+        code, out = run_main(golden, ["--lazare", str(self.root / "nope"), "--images-dir", str(self.images)])
+        self.assertEqual(code, 1)
+        self.assertIn("GOLDEN FAIL", out)
+
+    def test_d561_empty_or_unknown_modes_are_errors(self) -> None:
+        for modes in ("", " , ", "raw,bogus"):
+            with self.subTest(modes=modes), self.assertRaises(SystemExit):
+                golden.parse_modes(modes)
+        self.assertEqual(golden.parse_modes("raw, unallocated"), ["raw", "unallocated"])
+
+    def test_d561_manifest_without_image_fails(self) -> None:
+        self.manifest("mixed_fat32")
+        code, out = run_main(golden, ["--lazare", str(self.lazare), "--images-dir", str(self.images)])
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL golden mixed_fat32.json: image missing", out)
+
+    def test_d561_allow_missing_skips_visibly(self) -> None:
+        self.manifest("mixed_fat32")
+        code, out = run_main(
+            golden, ["--lazare", str(self.lazare), "--images-dir", str(self.images), "--allow-missing"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("SKIPPED golden", out)
+        self.assertNotIn("GOLDEN GREEN", out)
+
+    def test_d561_no_manifest_fails(self) -> None:
+        code, out = run_main(golden, ["--lazare", str(self.lazare), "--images-dir", str(self.images)])
+        self.assertEqual(code, 1)
+        self.assertIn("no image manifests", out)
+
+
+class CheckStatusTest(TempDirTest):
+    """D-564: statuses are whole words from a fixed vocabulary."""
+
+    def test_d564_in_progress_is_not_in_review(self) -> None:
+        for raw in ("IN PROGRESS", "IN REVIEW", "", "  ", "Closedish"):
+            with self.subTest(raw=raw), self.assertRaises(check_status.StatusError):
+                check_status.status_word(raw)
+        self.assertEqual(check_status.status_word("**Closed** (D-12)"), "CLOSED")
+
+    def test_d564_done_belongs_to_progress_only(self) -> None:
+        self.assertEqual(check_status.canonical_status("DONE", "progress"), "FIXED")
+        self.assertEqual(check_status.canonical_status("Mitigated", "review"), "PARTIAL")
+        with self.assertRaises(check_status.StatusError):
+            check_status.canonical_status("DONE", "review")
+
+    def test_d564_missing_document_is_a_status_fail(self) -> None:
+        code, out = run_main(check_status, ["--progress", str(self.root / "nope.md")])
+        self.assertEqual(code, 1)
+        self.assertIn("STATUS FAIL: cannot read", out)
+
+
+class HarnessRunTest(TempDirTest):
+    """D-569: the A/B harnesses neither hang on stderr nor count a crash."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # More stderr than any pipe buffer; an undrained pipe blocks the child.
+        self.noisy = write_stub(self.root / "lazare", "head -c 2097152 /dev/zero >&2\nexit 0")
+        self.image = self.root / "image.img"
+        self.image.write_bytes(b"\0" * 512)
+
+    def test_d569_ab_bench_run_survives_a_large_stderr(self) -> None:
+        with time_limit(60):
+            result = ab_bench.run(str(self.noisy), str(self.image), [], str(self.root), "a")
+        self.assertEqual(result["rc"], 0)
+
+    def test_d569_bench_o_one_survives_a_large_stderr(self) -> None:
+        work = self.root / "work"
+        work.mkdir()
+        with time_limit(60):
+            _wall, _peak, rc, err, _out, _rep = bench_o.one(
+                str(self.noisy), str(self.image), [], str(work), False
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(err), 2097152)
+
+    def test_d569_only_completed_scans_count(self) -> None:
+        runs = {"a0": {"rc": 0}, "a1": {"rc": 3}, "b0": {"rc": 1}, "b1": {"rc": -11}, "b2": {"rc": 2}}
+        self.assertEqual(
+            ab_bench.rc_failures(runs, set()), ["b0 exited 1", "b1 exited -11", "b2 exited 2"]
+        )
+        self.assertEqual(ab_bench.rc_failures(runs, {1, 2, -11}), [])
+
+
+class PerfGateTest(TempDirTest):
+    """D-567 and D-300: perf_gate.py checks every threshold it holds."""
+
+    def test_d567_unknown_scenario_or_key_is_an_error(self) -> None:
+        cfg = {
+            "scenarios": {
+                "s9_4m": {"max_seconds": 3.0, "max_rss_mib": 256, "baseline_seconds": 1.0},
+                "s10": {"max_seconds": 1.0},
+            },
+            "extra": {},
+        }
+        errors = perf_gate.threshold_errors(cfg)
+        self.assertIn("unknown top-level key 'extra'", errors)
+        self.assertIn("scenarios.s9_4m.baseline_seconds is not evaluated", errors)
+        self.assertIn("scenario 's10' has no implementation in perf_gate.py", errors)
+
+    @unittest.skipIf(perf_gate.tomllib is None, "tomllib needs Python 3.11")
+    def test_d567_committed_thresholds_are_all_evaluated(self) -> None:
+        text = (ROOT / "bench/perf/thresholds.toml").read_text()
+        self.assertEqual(perf_gate.threshold_errors(perf_gate.tomllib.loads(text)), [])
+
+    def test_d300_missing_binary_stops_the_gate(self) -> None:
+        code, out = run_main(perf_gate, ["--lazare", str(self.root / "nope")])
+        self.assertEqual(code, 2)
+        self.assertIn("lazare binary not found", out)
+        self.assertNotIn("PERF GREEN", out)
+
+    def test_d300_missing_thresholds_stops_the_gate(self) -> None:
+        lazare = write_stub(self.root / "lazare", "exit 0")
+        code, out = run_main(
+            perf_gate, ["--lazare", str(lazare), "--thresholds", str(self.root / "nope.toml")]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("thresholds file not found", out)
+
+    def test_d567_run_reports_peak_rss(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("no os.wait4")
+        _t, rc, _err, peak = perf_gate.run(["sh", "-c", "exit 4"])
+        self.assertEqual(rc, 4)
+        self.assertIsNotNone(peak)
+        self.assertGreater(peak, 0)
+
+
+class PerfGateOTest(unittest.TestCase):
+    """D-562: Part O compares only what it measured."""
+
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d562_committed_thresholds_are_all_read(self) -> None:
+        self.assertEqual(perf_gate_o.threshold_errors(perf_gate_o.load_thresholds()), [])
+
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d562_unread_key_and_wrong_pin_are_errors(self) -> None:
+        th = perf_gate_o.load_thresholds()
+        th["meta"]["run_fixture_sha256"] = "0" * 64
+        th["raw"]["image_sha256"] = "1" * 64
+        th["extra"] = {"x": 1}
+        errors = perf_gate_o.threshold_errors(th)
+        self.assertIn("[meta] run_fixture_sha256 is not read by the gate", errors)
+        self.assertIn("unknown table [extra]", errors)
+        self.assertTrue(any(e.startswith("[raw] image_sha256") for e in errors), errors)
+
+    def test_d562_unmeasured_reads_are_not_equal(self) -> None:
+        self.assertIsNone(perf_gate_o.same_read_bytes({}, {}))
+        self.assertIsNone(perf_gate_o.same_read_bytes({"read_bytes": 5}, {"read_bytes": None}))
+        self.assertTrue(perf_gate_o.same_read_bytes({"read_bytes": 5}, {"read_bytes": 5}))
+        self.assertFalse(perf_gate_o.same_read_bytes({"read_bytes": 5}, {"read_bytes": 6}))
+
+    def test_d562_unmeasured_peak_is_not_a_pass(self) -> None:
+        failures: list[str] = []
+        notes: list[str] = []
+        perf_gate_o.check_vmhwm("O-SYNTH", {"rss_peak_mib": None}, 64, failures, notes)
+        if os.path.isdir("/proc/self"):
+            self.assertEqual(failures, ["O-SYNTH: peak VmHWM was not measured"])
+        else:
+            self.assertEqual(len(notes), 1)
+        failures.clear()
+        perf_gate_o.check_vmhwm("O-SYNTH", {"rss_peak_mib": 65}, 64, failures, notes)
+        self.assertEqual(failures, ["O-SYNTH: VmHWM 65 MiB > 64 MiB"])
+
+    def test_d562_counter_skip_fails_when_required(self) -> None:
+        failures: list[str] = []
+        notes: list[str] = []
+        perf_gate_o.counter_unavailable("O-SYNTH", {"reason": "no strace"}, True, failures, notes)
+        perf_gate_o.counter_unavailable("O-SYNTH", {"reason": "no strace"}, False, failures, notes)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(len(notes), 1)
+
+
+class ReproX26Test(unittest.TestCase):
+    """D-563: exit 1 passes only with the refusal it is meant to show."""
+
+    def test_d563_outcomes(self) -> None:
+        refusal = repro_x26.REFUSALS["vhd"]
+        self.assertTrue(repro_x26.outcome_ok(0, True, "", refusal))
+        self.assertTrue(repro_x26.outcome_ok(3, True, "", refusal))
+        self.assertFalse(repro_x26.outcome_ok(0, False, "", refusal))
+        self.assertTrue(repro_x26.outcome_ok(1, False, f"error: {refusal} 9", refusal))
+        self.assertFalse(repro_x26.outcome_ok(1, False, "error: cannot open", refusal))
+        self.assertFalse(repro_x26.outcome_ok(1, False, f"{refusal} ... panicked at", refusal))
+        self.assertFalse(repro_x26.outcome_ok(2, True, refusal, refusal))
+        self.assertFalse(repro_x26.outcome_ok(-9, True, refusal, refusal))
+
+
+class RenderDocsTest(TempDirTest):
+    """D-571: one-line help keeps its text; a stale binary is refused."""
+
+    def test_d571_one_line_help_keeps_its_description(self) -> None:
+        text = (
+            "Options:\n"
+            "      --partition <PARTITION>\n"
+            "          Volumes to scan: all, largest or a 1-based partition number [default: all]\n"
+            "\n"
+            "  -t, --types <TYPES>\n"
+            "          File types to look for, comma-separated [alias: --type]\n"
+        )
+        records = {r["long"]: r for r in render_docs.parse_scan_help(text)}
+        self.assertEqual(
+            records["--partition"]["description"],
+            "Volumes to scan: all, largest or a 1-based partition number",
+        )
+        self.assertEqual(records["--partition"]["default"], "all")
+        self.assertEqual(records["--types"]["description"], "File types to look for, comma-separated")
+        self.assertEqual(records["--types"]["alias"], "--type")
+
+    def test_d571_binary_older_than_sources_is_stale(self) -> None:
+        binary = write_stub(self.root / "lazare", "exit 0")
+        os.utime(binary, (0, 0))
+        self.assertIsNotNone(render_docs.stale_against_sources(binary))
+        with self.assertRaises(SystemExit):
+            render_docs.generated_block(binary)
+        os.utime(binary, None)
+        self.assertIsNone(render_docs.stale_against_sources(binary))
+
+    def test_d571_default_binary_follows_cargo_target_dir(self) -> None:
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.root)}):
+            self.assertEqual(render_docs.default_binary(), self.root / "release" / "lazare")
+
+
+class SbomTest(unittest.TestCase):
+    """D-570: the SBOM always lists the package it describes."""
+
+    PACKAGES = [
+        {"id": "lazare 0.1.0 (path+file:///w)", "name": "lazare", "version": "0.1.0", "source": None,
+         "license": "MIT", "dependencies": []},
+        {"id": "winio 0.1.0 (path+file:///w/crates/winio)", "name": "winio", "version": "0.1.0",
+         "source": None, "license": "MIT", "dependencies": []},
+    ]
+
+    def test_d570_root_without_resolve_root(self) -> None:
+        metadata = {
+            "packages": self.PACKAGES,
+            "workspace_members": [p["id"] for p in self.PACKAGES],
+            "resolve": {"root": None, "nodes": []},
+        }
+        self.assertEqual(sbom.root_package_id(metadata), self.PACKAGES[0]["id"])
+        doc = sbom.build_document(metadata)
+        self.assertIn(sbom.ROOT_ID, [p["SPDXID"] for p in doc["packages"]])
+
+    def test_d570_unknown_root_is_an_error(self) -> None:
+        metadata = {"packages": self.PACKAGES[1:], "workspace_members": [], "resolve": None}
+        with self.assertRaises(ValueError):
+            sbom.root_package_id(metadata)
+
+
+class ImportableTest(unittest.TestCase):
+    def test_d570_ntfs_history_eval_imports_without_running(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", "import ntfs_history_eval"],
+            cwd=ROOT / "scripts",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+
+class MakeImagesTest(TempDirTest):
+    """D-560: a tracked manifest without its image is rebuilt."""
+
+    def test_d560_manifest_alone_is_not_a_built_image(self) -> None:
+        (self.root / "mixed_fat32.json").write_text("{}")
+
+        class Built(Exception):
+            pass
+
+        with mock.patch.object(make_images, "make_image", side_effect=Built), mock.patch.object(
+            make_images.subprocess, "run"
+        ):
+            with self.assertRaises(Built):
+                make_images.build_one(
+                    "mixed", "fat32", str(self.root), {"files": []}, str(self.root), 64, "", False
+                )
+
+    def test_d560_manifest_and_image_are_kept(self) -> None:
+        (self.root / "mixed_fat32.json").write_text("{}")
+        (self.root / "mixed_fat32.img").write_bytes(b"\0")
+        with mock.patch.object(make_images, "make_image", side_effect=AssertionError):
+            with contextlib.redirect_stdout(io.StringIO()):
+                meta = make_images.build_one(
+                    "mixed", "fat32", str(self.root), {"files": []}, str(self.root), 64, "", False
+                )
+        self.assertEqual(meta, str(self.root / "mixed_fat32.json"))
+
+
+class GateSkipsTest(TempDirTest):
+    """D-560: a gate skip passes only when it is allowed, and is named."""
+
+    def gate(self, script: str, **env: str) -> subprocess.CompletedProcess:
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("LAZARE_GATE", "LAZARE_REQUIRE", "GITHUB_"))}
+        clean.update(env)
+        return subprocess.run(
+            [BASH, "-c", f"set -euo pipefail; source scripts/gate_skips.sh; {script}"],
+            cwd=ROOT,
+            env=clean,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_d560_default_allows_and_names_every_skip(self) -> None:
+        result = self.gate("skip golden 'no images'; skip fuzz-smoke 'no nightly'; gate_summary")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SKIPPED golden (no images)", result.stdout)
+        self.assertIn("GATE GREEN WITH 2 ALLOWED SKIP(S): golden fuzz-smoke", result.stdout)
+
+    def test_d560_nothing_skipped_is_plain_green(self) -> None:
+        result = self.gate("gate_summary")
+        self.assertEqual(result.stdout.strip(), "GATE GREEN")
+
+    def test_d560_a_skip_outside_the_list_fails(self) -> None:
+        result = self.gate(
+            "skip golden 'no images'; skip part-o-synth 'no Pillow'; gate_summary",
+            LAZARE_GATE_ALLOW_SKIPS="bench-images,golden",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL: part-o-synth skipped", result.stdout)
+        self.assertNotIn("GATE GREEN", result.stdout)
+
+    def test_d560_require_images_and_strict(self) -> None:
+        result = self.gate("skip bench-images 'not root'", LAZARE_REQUIRE_IMAGES="1")
+        self.assertEqual(result.returncode, 1)
+        result = self.gate("skip_allowed fuzz-smoke", LAZARE_REQUIRE_IMAGES="1")
+        self.assertEqual(result.returncode, 0)
+        result = self.gate("skip fuzz-smoke 'no nightly'", LAZARE_GATE_STRICT="1")
+        self.assertEqual(result.returncode, 1)
+
+    def test_d560_repro_ids_and_skip_log(self) -> None:
+        log = self.root / "skips.txt"
+        log.write_text("R7 no NTFS image\nX17 no qemu-img\n")
+        result = self.gate(
+            f"allowed_repro_ids; skip_allowed 'repro:*' && echo ALL; record_repro_skips '{log}'; gate_summary",
+            LAZARE_GATE_ALLOW_SKIPS="golden repro:R7 repro:X17",
+            GITHUB_ACTIONS="true",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:2], ["R7", "X17"])
+        self.assertNotIn("ALL", lines)
+        self.assertIn("::warning title=review scenario skipped::R7: no NTFS image", lines)
+        self.assertEqual(lines[-1], "GATE GREEN WITH 2 ALLOWED SKIP(S): repro:R7 repro:X17")
+
+    def test_d560_ci_allow_list_names_only_known_keys(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        match = re.search(r'LAZARE_GATE_ALLOW_SKIPS:\s*"([^"]*)"', ci)
+        self.assertIsNotNone(match, "ci.yml sets LAZARE_GATE_ALLOW_SKIPS for the release gate")
+        gate = (ROOT / "scripts/gate.sh").read_text()
+        for key in match.group(1).split():
+            with self.subTest(key=key):
+                if key.startswith("repro:"):
+                    self.assertIn(f'"{key[6:]}"', (ROOT / "scripts/review_repro.py").read_text())
+                else:
+                    self.assertRegex(gate, rf"skip {re.escape(key)}\b")
+
+    def test_d560_gate_script_parses(self) -> None:
+        for script in ("scripts/gate.sh", "scripts/gate_skips.sh", "scripts/fuzz.sh", "scripts/check-msrv.sh"):
+            with self.subTest(script=script):
+                result = subprocess.run([BASH, "-n", script], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class FuzzTargetsTest(unittest.TestCase):
+    """D-572: the local fuzz run and CI cover every fuzz target."""
+
+    def test_d572_fuzz_list_matches_cargo_toml_and_ci(self) -> None:
+        manifest = (ROOT / "fuzz/Cargo.toml").read_text()
+        bins = re.findall(r'\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"', manifest)
+        self.assertTrue(bins)
+        listed = subprocess.run(
+            [BASH, "scripts/fuzz.sh", "--list"], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout.split()
+        self.assertEqual(listed, bins)
+        workflow = (ROOT / ".github/workflows/fuzz.yml").read_text()
+        matrix = re.search(r"target:\s*\n\s*\[([^\]]*)\]", workflow)
+        self.assertIsNotNone(matrix)
+        self.assertEqual(sorted(t.strip() for t in matrix.group(1).split(",")), sorted(bins))
+
+
+class ShellDiagnosticsTest(TempDirTest):
+    """D-565 and D-300: shell checks say why they stop."""
+
+    def msrv_tree(self, cargo_toml: str) -> Path:
+        (self.root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/check-msrv.sh", self.root / "scripts/check-msrv.sh")
+        (self.root / "Cargo.toml").write_text(cargo_toml)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        write_stub(bin_dir / "rustup", "exit 0")  # lists no toolchain
+        return bin_dir
+
+    def run_msrv(self, bin_dir: Path, **env: str) -> subprocess.CompletedProcess:
+        merged = {k: v for k, v in os.environ.items() if k != "LAZARE_SKIP_MSRV"}
+        merged["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        merged.update(env)
+        return subprocess.run(
+            [BASH, str(self.root / "scripts/check-msrv.sh")], env=merged, capture_output=True, text=True
+        )
+
+    def test_d565_missing_rust_version_is_named(self) -> None:
+        bin_dir = self.msrv_tree('[package]\nname = "x"\n')
+        result = self.run_msrv(bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("rust-version not found in Cargo.toml", result.stderr)
+
+    def test_d300_missing_msrv_toolchain_fails(self) -> None:
+        bin_dir = self.msrv_tree('[package]\nname = "x"\nrust-version = "1.0.0"\n')
+        result = self.run_msrv(bin_dir)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("toolchain is not installed", result.stderr)
+        result = self.run_msrv(bin_dir, LAZARE_SKIP_MSRV="1")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SKIPPED MSRV 1.0.0", result.stdout)
+
+    def test_d300_fetch_cfreds_needs_a_sha1_tool(self) -> None:
+        empty = self.root / "empty-path"
+        empty.mkdir()
+        result = subprocess.run(
+            [BASH, str(ROOT / "scripts/fetch_cfreds.sh"), str(self.root / "dest")],
+            env={"PATH": str(empty), "HOME": str(self.root)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sha1sum or shasum is required", result.stderr)
+        self.assertFalse((self.root / "dest").exists(), "nothing is downloaded")
+
+
+if __name__ == "__main__":
+    unittest.main()

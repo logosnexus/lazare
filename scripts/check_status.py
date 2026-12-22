@@ -96,14 +96,37 @@ def parse_id_table(lines: list[str], id_pattern: str) -> dict[str, list[str]]:
     return rows
 
 
+# D-564: the status vocabularies. A label outside them is an error instead of
+# being reduced to its first word, which made `IN PROGRESS` equal `IN REVIEW`.
+GUIDE_STATUSES = {"DONE", "FIXED", "PARTIAL", "MITIGATED", "OPEN"}
+HARNESS_STATUSES = {"CLOSED", "PARTIAL", "OPEN"}
+
+
+class StatusError(ValueError):
+    """A status cell that is empty or outside the vocabulary."""
+
+
+def status_word(raw: str, vocabulary: set[str] = HARNESS_STATUSES) -> str:
+    """The status keyword of a cell: its first word, which must be known."""
+    words = re.sub(r"\*", "", raw).strip().split()
+    if not words:
+        raise StatusError(f"empty status cell {raw!r}")
+    word = words[0].upper().rstrip(",;")
+    if word not in vocabulary:
+        raise StatusError(
+            f"unknown status {raw.strip()!r} (expected one of {', '.join(sorted(vocabulary))})"
+        )
+    return word
+
+
 def canonical_status(raw: str, origin: str) -> str:
-    word = re.sub(r"\*", "", raw).strip().split()[0].upper().rstrip(",;")
-    if origin == "progress" and word == "DONE":
+    word = status_word(raw, GUIDE_STATUSES)
+    if word == "DONE":
+        if origin != "progress":
+            raise StatusError(f"DONE is a PROGRESS status; REVIEW_RESPONSE says FIXED ({raw!r})")
         return "FIXED"
     if word == "MITIGATED":
         return "PARTIAL"
-    if word in {"FIXED", "PARTIAL", "OPEN"}:
-        return word
     return word
 
 
@@ -120,10 +143,6 @@ def first_path(fragment: str, root: Path) -> Path | None:
     return None
 
 
-def status_word(raw: str) -> str:
-    return re.sub(r"\*", "", raw).strip().split()[0].upper().rstrip(",;")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--progress", type=Path, default=ROOT / "docs/PROGRESS.md")
@@ -131,8 +150,14 @@ def main() -> int:
     args = parser.parse_args()
 
     errors: list[str] = []
-    progress_lines = args.progress.read_text().splitlines()
-    review_lines = args.review.read_text().splitlines()
+    # D-564: a missing or unreadable document is a STATUS FAIL, not a traceback.
+    try:
+        progress_text = args.progress.read_text()
+        review_lines = args.review.read_text().splitlines()
+    except OSError as exc:
+        print(f"STATUS FAIL: cannot read {exc.filename}: {exc.strerror}")
+        return 1
+    progress_lines = progress_text.splitlines()
 
     try:
         p_rows = parse_id_table(
@@ -174,11 +199,19 @@ def main() -> int:
         if extra:
             errors.append(f"{doc_name}: unexpected rows: {', '.join(extra)}")
 
+    def status_of(row: list[str], column: int, what: str, parse) -> str | None:
+        cell = row[column] if len(row) > column else ""
+        try:
+            return parse(cell)
+        except StatusError as exc:
+            errors.append(f"{row[0]}: {what}: {exc}")
+            return None
+
     for item in GUIDE_IDS:
         if item in p_rows and item in r_rows:
-            p_status = canonical_status(p_rows[item][1], "progress")
-            r_status = canonical_status(r_rows[item][1], "review")
-            if p_status != r_status:
+            p_status = status_of(p_rows[item], 1, "PROGRESS", lambda c: canonical_status(c, "progress"))
+            r_status = status_of(r_rows[item], 1, "REVIEW_RESPONSE", lambda c: canonical_status(c, "review"))
+            if None not in (p_status, r_status) and p_status != r_status:
                 errors.append(
                     f"{item}: PROGRESS says {p_rows[item][1]}, "
                     f"REVIEW_RESPONSE says {r_rows[item][1]}"
@@ -186,9 +219,9 @@ def main() -> int:
 
     for item in HARNESS_IDS:
         if item in h_rows and item in r_h_rows:
-            p_status = status_word(h_rows[item][3])
-            r_status = status_word(r_h_rows[item][3])
-            if p_status != r_status:
+            p_status = status_of(h_rows[item], 3, "PROGRESS harness", status_word)
+            r_status = status_of(r_h_rows[item], 3, "REVIEW_RESPONSE harness", status_word)
+            if None not in (p_status, r_status) and p_status != r_status:
                 errors.append(
                     f"{item}: PROGRESS harness says {h_rows[item][3]}, "
                     f"REVIEW_RESPONSE says {r_h_rows[item][3]}"
@@ -196,14 +229,21 @@ def main() -> int:
 
     for item, links in H_LINKS.items():
         raw = p_rows.get(item, ["", "OPEN"])[1]
-        if canonical_status(raw, "progress") != "FIXED":
-            continue
+        try:
+            if canonical_status(raw, "progress") != "FIXED":
+                continue
+        except StatusError:
+            continue  # already reported above
         for hid in links:
             row = h_rows.get(hid)
             if row is None:
                 errors.append(f"{item}: linked {hid} has no harness row")
                 continue
-            status = row[3].split()[0].upper()
+            try:
+                status = status_word(row[3])
+            except StatusError as exc:
+                errors.append(f"{item}: linked {hid}: {exc}")
+                continue
             commit = row[4] if len(row) > 4 else ""
             tests = row[5] if len(row) > 5 else ""
             if status != "CLOSED":
@@ -257,7 +297,6 @@ def main() -> int:
             errors.append(f"CI run {rid} is described as both failed and green in current-state docs")
 
     # R2-06: test-count claims in PROGRESS should be consistent for current state.
-    progress_text = (ROOT / "docs/PROGRESS.md").read_text()
     test_counts = set()
     for m in re.finditer(r"\b(\d+)\s+tests?\b", progress_text, re.I):
         n = int(m.group(1))

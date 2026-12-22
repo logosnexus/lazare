@@ -130,14 +130,18 @@ def one(lazare, image, args, workdir, cold):
     cmd = [lazare, "scan", image, "-o", out, "--quiet", "--json-report", rep]
     cmd += args
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    peak = 0
-    while proc.poll() is None:
+    # D-569: stderr goes to a file, not a pipe nobody drains while polling;
+    # a child that wrote more than the pipe buffer blocked forever.
+    with tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err_file)
+        peak = 0
+        while proc.poll() is None:
+            peak = max(peak, peak_rss_kib(proc.pid))
+            time.sleep(0.01)
+        wall = time.monotonic() - t0
         peak = max(peak, peak_rss_kib(proc.pid))
-        time.sleep(0.01)
-    wall = time.monotonic() - t0
-    peak = max(peak, peak_rss_kib(proc.pid))
-    err = proc.stderr.read().decode(errors="replace")
+        err_file.seek(0)
+        err = err_file.read().decode(errors="replace")
     return wall, peak, proc.returncode, err, out, rep
 
 

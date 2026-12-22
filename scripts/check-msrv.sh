@@ -2,7 +2,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-MSRV=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
+# D-565: `|| true` so a missing field reaches the message below instead of
+# ending the script at grep under `set -e`/`pipefail`.
+MSRV=$({ grep -m1 '^rust-version' Cargo.toml || true; } | cut -d'"' -f2)
 if [ -z "$MSRV" ]; then
   echo "rust-version not found in Cargo.toml" >&2
   exit 1

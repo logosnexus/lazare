@@ -3,7 +3,9 @@
 # Rows are the H-59 option set on the raw twin of DeletedImage, threads 2 and
 # --sync none.  A difference is accepted only with a decision recorded in
 # docs/DECISIONS.md (D-112).  Default rows need no entry: an unrecorded
-# difference makes the matrix exit 1.
+# difference makes the matrix exit 1.  A run must also finish (exit 0, or 3
+# with warnings); an entry may accept another code with `allowed_rc = [N]`
+# (D-569), so two binaries failing the same way are never "identical".
 
 [[exception]]
 row = "max-work-per-candidate-1m"
