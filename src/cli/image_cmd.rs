@@ -539,7 +539,7 @@ fn announce_resume(args: &ImageArgs, len: u64) -> Result<()> {
     if !paths.state.exists() {
         return Ok(());
     }
-    let state = imaging::ResumeState::load(&paths.state)?;
+    let state = imaging::ResumeState::load(&paths.state, args.max_memory)?;
     let percent = state.done.saturating_mul(100) / len.max(1);
     ui::info(format_args!(
         "Continuing the interrupted copy at {} ({percent}%) after checking it against the \
@@ -662,6 +662,7 @@ fn copy_with_status(
                 source_format: source.format.as_str(),
                 source_files: &files,
                 keep: args.source != Path::new("-"),
+                max_state_bytes: args.max_memory,
             },
             md5_sha1: source.stored_hashes.any(),
         },

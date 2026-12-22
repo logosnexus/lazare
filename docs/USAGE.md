@@ -509,7 +509,8 @@ EWF-E01 segment.
   time is refused. The finished image, its hashes and an E01's sections are
   the same as those of an uninterrupted copy. A run without `--resume` refuses
   to start over an interrupted copy unless `--force` is given, which discards
-  it. A lock file keeps two runs from writing the same output.
+  it. A lock file keeps two runs from writing the same output. The saved
+  state is read only if it fits `--max-memory` (and 256 MiB at most).
 - **Stored hashes.** When the source is an E01 that stores an MD5 or SHA-1,
   the data read from it is checked against them; the summary and the map
   (`source_stored_hashes`) say whether each matches. `--hash-only` reads any

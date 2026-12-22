@@ -883,7 +883,7 @@ fn rename_no_replace(temp: &Path, output: &Path) -> Result<()> {
         match renameat_with(CWD, temp, CWD, output, RenameFlags::NOREPLACE) {
             Ok(()) => return sync_parent(output),
             Err(rustix::io::Errno::EXIST) => return Err(appeared()),
-            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {}
+            Err(error) if no_replace_unsupported(error) => {}
             Err(error) => {
                 return Err(std::io::Error::from(error))
                     .with_context(|| format!("cannot move the image to '{}'", output.display()))
@@ -896,6 +896,21 @@ fn rename_no_replace(temp: &Path, output: &Path) -> Result<()> {
     std::fs::rename(temp, output)
         .with_context(|| format!("cannot move the image to '{}'", output.display()))?;
     sync_parent(output)
+}
+
+/// D-642: the answers that mean the system or the file system has no
+/// exclusive rename (rather than that this rename failed): an unknown flag
+/// (`EINVAL`), no such call (`ENOSYS`), or a file system that refuses the flag
+/// (`EOPNOTSUPP`/`ENOTSUP`, the same number on Linux, two on macOS).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn no_replace_unsupported(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&error)
 }
 
 #[cfg(unix)]
@@ -962,6 +977,25 @@ pub fn check_map_path(path: &Path, force: bool) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// D-642: a file system that refuses `RENAME_NOREPLACE` with
+    /// `EOPNOTSUPP` takes the checked fallback instead of failing the publish.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[test]
+    fn d642_a_refused_exclusive_rename_falls_back() {
+        use rustix::io::Errno;
+        for errno in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP] {
+            assert!(no_replace_unsupported(errno), "{errno:?}");
+        }
+        for errno in [Errno::EXIST, Errno::ACCESS, Errno::IO, Errno::XDEV] {
+            assert!(!no_replace_unsupported(errno), "{errno:?}");
+        }
+    }
 
     #[test]
     fn d533_the_fallback_rename_never_replaces_an_output() {

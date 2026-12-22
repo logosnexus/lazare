@@ -87,6 +87,9 @@ pub struct ResumeSpec<'a> {
     /// Save checkpoints and keep an interrupted copy; false for a source
     /// that cannot be read again, such as stdin.
     pub keep: bool,
+    /// D-643: the most memory a resume state may take (`--max-memory`); 0 or
+    /// more than [`MAX_STATE_BYTES`] means [`MAX_STATE_BYTES`].
+    pub max_state_bytes: u64,
 }
 
 impl ResumeSpec<'static> {
@@ -99,6 +102,7 @@ impl ResumeSpec<'static> {
             source_format: "raw",
             source_files: &[],
             keep: true,
+            max_state_bytes: MAX_STATE_BYTES,
         }
     }
 }
@@ -197,8 +201,10 @@ pub struct ResumeState {
 impl ResumeState {
     /// Read a state file. D-526: it sits beside the output, maybe in a
     /// shared directory, so only a regular file that is not a link is read,
-    /// and no more than `MAX_STATE_BYTES` of it.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// and no more than `MAX_STATE_BYTES` of it. D-643: nor more than
+    /// `max_bytes` (`--max-memory`; 0 for no limit but `MAX_STATE_BYTES`),
+    /// since the parsed state is held for the whole copy.
+    pub fn load(path: &Path, max_bytes: u64) -> Result<Self> {
         let cannot = || format!("cannot read the resume state '{}'", path.display());
         let file = crate::util::open_regular_file(path, false).with_context(cannot)?;
         let size = file.metadata().with_context(cannot)?.len();
@@ -208,7 +214,16 @@ impl ResumeState {
              be; start again with --force",
             path.display()
         );
-        let state: Self = serde_json::from_reader(BufReader::new(file.take(MAX_STATE_BYTES)))
+        let limit = state_limit(max_bytes);
+        ensure!(
+            size <= limit,
+            "the resume state '{}' is {}, more than --max-memory {} allows; raise --max-memory \
+             or start again with --force",
+            path.display(),
+            crate::util::human_size(size),
+            crate::util::human_size(limit)
+        );
+        let state: Self = serde_json::from_reader(BufReader::new(file.take(limit)))
             .with_context(|| format!("the resume state '{}' is damaged", path.display()))?;
         ensure!(
             state.format == STATE_FORMAT && state.version == STATE_VERSION,
@@ -405,21 +420,30 @@ pub(super) fn start(
     match spec.resume.mode {
         Resume::Fresh => start_fresh(spec, paths),
         Resume::Continue(check) => {
-            let state = load_for(paths)?;
+            let state = load_for(paths, spec.resume.max_state_bytes)?;
             check_matches(spec, format, &state)?;
             continue_partial(spec, paths, &state, check)
         }
     }
 }
 
-fn load_for(paths: &ResumePaths) -> Result<ResumeState> {
+/// D-643: the largest resume state `--max-memory` lets a run read.
+pub fn state_limit(max_memory: u64) -> u64 {
+    if max_memory == 0 {
+        MAX_STATE_BYTES
+    } else {
+        max_memory.min(MAX_STATE_BYTES)
+    }
+}
+
+fn load_for(paths: &ResumePaths, max_state_bytes: u64) -> Result<ResumeState> {
     if std::fs::symlink_metadata(&paths.state).is_err() {
         bail!(
             "there is no interrupted copy to continue ('{}' does not exist); run without --resume",
             paths.state.display()
         );
     }
-    ResumeState::load(&paths.state)
+    ResumeState::load(&paths.state, max_state_bytes)
 }
 
 fn start_fresh(spec: &ImageSpec<'_>, paths: &ResumePaths) -> Result<Start> {
@@ -819,6 +843,23 @@ mod tests {
         assert_eq!(windows[0], (0, WINDOW));
         assert_eq!(windows.last().unwrap().1, done);
         assert!(windows.windows(2).all(|w| w[0].1 <= w[1].0));
+    }
+
+    /// D-643: a state larger than `--max-memory` is refused before it is
+    /// parsed; the fixed ceiling still holds with no limit.
+    #[test]
+    fn d643_a_state_larger_than_max_memory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.lazare-resume.json");
+        std::fs::write(&path, format!("{{}}{}", " ".repeat(4096))).unwrap();
+        let error = format!("{:#}", ResumeState::load(&path, 1024).err().unwrap());
+        assert!(error.contains("--max-memory"), "{error}");
+        // Within the limit it is read (and refused only as damaged JSON).
+        let error = format!("{:#}", ResumeState::load(&path, 1 << 20).err().unwrap());
+        assert!(!error.contains("--max-memory"), "{error}");
+        assert_eq!(state_limit(0), MAX_STATE_BYTES);
+        assert_eq!(state_limit(u64::MAX), MAX_STATE_BYTES);
+        assert_eq!(state_limit(1 << 20), 1 << 20);
     }
 
     #[test]
