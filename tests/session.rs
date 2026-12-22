@@ -572,23 +572,23 @@ fn d525_a_fifo_session_or_config_is_refused_without_blocking() {
             .unwrap()
             .success());
     }
-    let started = std::time::Instant::now();
-    let (code, _, err) = lazare(
+    // D-647: each run is killed and the test fails at the bound, instead of
+    // the elapsed time being checked only after a blocked run returned.
+    let limit = Duration::from_secs(30);
+    let (code, _, err) = common::lazare_within(
         dir.path(),
         &[
             "scan", "card.img", "-o", "o1", "--no-fs", "--resume", "s.fifo",
         ],
+        limit,
     );
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("not a regular file"), "{err}");
-    let (code, _, err) = lazare(
+    let (code, _, err) = common::lazare_within(
         dir.path(),
         &["scan", "card.img", "-o", "o2", "--config", "c.fifo"],
+        limit,
     );
     assert_ne!(code, 0, "{err}");
     assert!(err.contains("not a regular file"), "{err}");
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "a FIFO blocked"
-    );
 }
