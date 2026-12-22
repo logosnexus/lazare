@@ -35,7 +35,7 @@ mod lines;
 mod render;
 mod status;
 mod table;
-mod term;
+pub(crate) mod term;
 
 pub use status::Unit;
 pub use table::TypeRow;
