@@ -382,7 +382,14 @@ fn follow_head(
     }
     let mut window_guard = BudgetGuard::assume(ctx.budget, window);
     let Some(plan) = plan_for(ctx, state, cands, (deadline, caps)) else {
-        tally.miss("with no usable index");
+        // D-628: a plan cut short by the head's deadline is out of time,
+        // as a walk that the deadline ends is.
+        if Instant::now() >= deadline {
+            tally.timed_out = true;
+            tally.miss(Miss::Deadline.reason());
+        } else {
+            tally.miss("with no usable index");
+        }
         return Ok(None);
     };
     let len = plan.len();
