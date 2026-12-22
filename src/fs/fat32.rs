@@ -788,7 +788,8 @@ fn original_short_name(stored: &[u8], lfn_sum: u8) -> Option<Vec<u8>> {
     found
 }
 
-/// Decode LFN slots in physical order.
+/// Decode LFN slots in physical order; they are one set (D-603), so all
+/// carry the same checksum.
 ///
 /// FAT stores long-name slots in descending sequence (`0x40` marks the first,
 /// highest slot), so reversing the physical order yields the original UTF-16
@@ -870,17 +871,38 @@ fn fat32_next_cluster(fat: &[u8], current: u64, total_clusters: u64, deleted_cha
 }
 
 struct Fat32LfnSlot {
-    seq: u8,
+    /// The slot's first byte: its sequence number, or `0xE5` once deleted.
+    first: u8,
     chars: Vec<u16>,
     checksum: u8,
 }
 
-fn parse_fat32_lfn_slot(entry: &[u8], held: usize) -> Option<Fat32LfnSlot> {
+/// D-603: whether `slot` begins a new long-name set rather than continuing
+/// the slots held so far. Every slot of a set carries the short name's
+/// checksum, the physically first one has the `0x40` bit, and live sequence
+/// numbers count down by one; a deleted slot keeps only its checksum.
+fn starts_new_lfn_set(held: &[(u8, Vec<u16>, u8)], slot: &Fat32LfnSlot) -> bool {
+    let Some(&(prev_first, _, prev_checksum)) = held.last() else {
+        return false;
+    };
+    if prev_checksum != slot.checksum {
+        return true;
+    }
+    if slot.first == 0xE5 {
+        return false;
+    }
+    if slot.first & 0x40 != 0 {
+        return true;
+    }
+    prev_first != 0xE5 && prev_first & 0x1F != (slot.first & 0x1F).saturating_add(1)
+}
+
+fn parse_fat32_lfn_slot(entry: &[u8]) -> Option<Fat32LfnSlot> {
     let first = entry.first().copied().unwrap_or(0);
     let seq = first & 0x1F;
     // A deleted LFN slot has no sequence byte left; its physical position in
     // `lfn_parts` still carries the ordering.
-    if (first != 0xE5 && seq == 0) || held >= 32 {
+    if first != 0xE5 && seq == 0 {
         return None;
     }
     let mut chars = Vec::new();
@@ -891,7 +913,7 @@ fn parse_fat32_lfn_slot(entry: &[u8], held: usize) -> Option<Fat32LfnSlot> {
     }
     let checksum = entry.get(13).copied().unwrap_or(0);
     Some(Fat32LfnSlot {
-        seq,
+        first,
         chars,
         checksum,
     })
@@ -1020,7 +1042,7 @@ struct DirState {
     /// D-495: long-name slots read so far in the current directory. A
     /// directory is walked one cluster at a time and a long-name set may
     /// start in one cluster and end in the next, so the slots are kept
-    /// across blocks (at most 32, see [`parse_fat32_lfn_slot`]) and cleared
+    /// across blocks (at most 32) and cleared
     /// when a new directory starts.
     lfn_parts: Vec<(u8, Vec<u16>, u8)>,
 }
@@ -1053,8 +1075,17 @@ fn scan_dir_block(
         let first = entry.first().copied().unwrap_or(0);
         let attr = entry.get(11).copied().unwrap_or(0);
         if attr == 0x0F {
-            match parse_fat32_lfn_slot(entry, lfn_parts.len()) {
-                Some(slot) => lfn_parts.push((slot.seq, slot.chars, slot.checksum)),
+            match parse_fat32_lfn_slot(entry) {
+                Some(slot) => {
+                    if starts_new_lfn_set(&lfn_parts, &slot) {
+                        lfn_parts.clear();
+                    }
+                    if lfn_parts.len() >= 32 {
+                        lfn_parts.clear();
+                    } else {
+                        lfn_parts.push((slot.first, slot.chars, slot.checksum));
+                    }
+                }
                 None => lfn_parts.clear(),
             }
             continue;

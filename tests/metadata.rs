@@ -2861,3 +2861,31 @@ fn d577_ntfs_runs_from_vcn_zero_keep_their_piece() {
         .iter()
         .any(|note| note == "runlist_not_contiguous_from_start"));
 }
+
+/// D-603 (review 2026-12-22, R10): long-name slots left by a set whose short
+/// entry is gone must not be glued onto the next set's name. A new set starts
+/// at a live slot with the 0x40 bit, at a slot whose checksum differs from
+/// the one before (the only sign left on deleted slots), or where a live
+/// sequence does not count down.
+#[test]
+fn d603_fat_long_name_slots_of_an_orphaned_set_are_not_merged() {
+    let payload = png_1x1();
+    let name = "real name.png";
+    for deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = fat_image_ex(&payload, Some(name), true, false, deleted);
+        let mut orphan_chars: Vec<u16> = "orphan.txt".encode_utf16().collect();
+        orphan_chars.push(0);
+        orphan_chars.resize(13, 0xFFFF);
+        let orphan = lfn_entry(0x41, 0x5A, &orphan_chars, deleted);
+        let set: Vec<u8> = image[DATA_START..DATA_START + 64].to_vec();
+        image[DATA_START..DATA_START + 32].copy_from_slice(&orphan);
+        image[DATA_START + 32..DATA_START + 96].copy_from_slice(&set);
+        let scan = scan(&image, dir.path(), true);
+        let row = row_by_hash(&scan.report, &sha256(&payload));
+        assert_eq!(
+            row["original_name"], name,
+            "deleted slots: {deleted}; {row}"
+        );
+    }
+}
