@@ -557,6 +557,21 @@ fn d470_a_truncated_volume_counts_only_the_free_space_it_holds() {
         info.details
     );
     assert_within_oracle(&info, "ext4_uninit", 4096);
+    // D-584: and no less: groups 0 and 1 are read whole, so their free runs
+    // are all there; group 2 has none below the cut.
+    let cut = 5000 * 4096;
+    let readable: Vec<(u64, u64)> = oracle_free("ext4_uninit", 4096, info.cluster_size)
+        .into_iter()
+        .filter(|&(a, _)| a < cut)
+        .map(|(a, b)| (a, b.min(cut)))
+        .collect();
+    assert!(!readable.is_empty());
+    let ours: Vec<(u64, u64)> = info
+        .free_extents
+        .iter()
+        .map(|e| (e.offset, e.offset + e.len))
+        .collect();
+    assert_eq!(ours, readable);
 }
 
 #[test]

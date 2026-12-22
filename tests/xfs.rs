@@ -587,7 +587,14 @@ fn d484_an_unmount_record_that_does_not_end_at_the_head_is_not_clean() {
         log_record(&mut bytes, block, 2, 0);
     }
     log_record(&mut bytes, 8, 2, 0x20);
-    assert!(!log_state(bytes).contains("internal, clean"));
+    // D-584: the control, with the head right after the unmount record
+    // (cycle 2 ends at block 10), is clean; one block more is not, and it
+    // reads as a log that needs recovery, not as an unknown state.
+    let mut control = bytes.clone();
+    stamp_log(&mut control, 10, 11, 1);
+    assert_eq!(log_state(control), "internal, clean");
+    let state = log_state(bytes);
+    assert!(state.contains("needs recovery"), "{state}");
 }
 
 #[test]
@@ -625,6 +632,10 @@ fn d481_a_truncated_volume_counts_only_the_free_space_it_holds() {
     let bytes = full[..group / 2].to_vec();
     let src = MemSource::new(bytes);
     let info = fs::detect(&src, src.len(), None, None).unwrap();
+    // D-584: every free run lies inside what the image holds.
+    for e in &info.free_extents {
+        assert!(e.offset + e.len <= src.len(), "{e:?} past the cut");
+    }
     let free_bytes: u64 = info.free_extents.iter().map(|e| e.len).sum();
     assert!(free_bytes > 0);
     assert_eq!(free_bytes, info.free_clusters * info.cluster_size);
@@ -766,6 +777,13 @@ fn d480_an_inode_record_whose_chunk_lies_outside_its_group_is_skipped() {
 #[test]
 fn d485_files_of_a_volume_with_a_realtime_section_are_unsupported() {
     let mut bytes = image("xfs_v5");
+    // D-584: the control, without a realtime section, marks none.
+    let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    assert!(!clean.entries.is_empty());
+    for entry in &clean.entries {
+        assert!(!entry.unsupported, "{:?}", entry.name);
+        assert!(!entry.notes.iter().any(|n| n == "xfs_realtime_volume"));
+    }
     bytes[16..24].copy_from_slice(&4096u64.to_be_bytes()); // sb_rblocks
     reseal_superblock(&mut bytes);
     let found = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
