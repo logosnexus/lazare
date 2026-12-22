@@ -383,17 +383,29 @@ fn d521_sha256sum_escaped_and_raw_byte_names() {
     fs::create_dir(&out).unwrap();
     fs::write(out.join("back\\slash.txt"), b"one").unwrap();
     fs::write(out.join("line\nbreak.txt"), b"two").unwrap();
+    // macOS file systems refuse a name that is not UTF-8 (EILSEQ, 92); there
+    // only the escaped names are checked. Any other error fails the test.
     let raw = std::ffi::OsStr::from_bytes(b"raw\xffname.bin");
-    fs::write(out.join(raw), b"three").unwrap();
+    let raw_ok = match fs::write(out.join(raw), b"three") {
+        Ok(()) => true,
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => false,
+        Err(e) => panic!("create a non-UTF-8 name: {e}"),
+    };
     let mut manifest = format!("\\{}  back\\\\slash.txt\n", sha256(b"one"));
     manifest.push_str(&format!("\\{}  line\\nbreak.txt\n", sha256(b"two")));
     let mut bytes = manifest.into_bytes();
-    bytes.extend_from_slice(format!("{}  raw", sha256(b"three")).as_bytes());
-    bytes.extend_from_slice(b"\xffname.bin\n");
+    if raw_ok {
+        bytes.extend_from_slice(format!("{}  raw", sha256(b"three")).as_bytes());
+        bytes.extend_from_slice(b"\xffname.bin\n");
+    }
     fs::write(out.join("SHA256SUMS"), bytes).unwrap();
     let result = run(&["verify", out.to_str().unwrap(), "--strict", "-v"]);
     assert_eq!(result.status.code(), Some(0), "{}", stdout(&result));
     let text = stdout(&result);
-    assert!(text.contains("every file matches: 3 ok"), "{text}");
+    let expected = if raw_ok { 3 } else { 2 };
+    assert!(
+        text.contains(&format!("every file matches: {expected} ok")),
+        "{text}"
+    );
     assert!(text.contains("OK: line\\nbreak.txt"), "{text}");
 }
