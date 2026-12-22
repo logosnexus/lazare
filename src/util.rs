@@ -130,9 +130,14 @@ pub fn open_regular_file(path: &Path, follow_link: bool) -> io::Result<File> {
 pub fn open_image_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags};
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+        use std::os::unix::fs::OpenOptionsExt;
+        // Through `OpenOptions` (`openat`, `O_CLOEXEC`) as before, with only
+        // `O_NONBLOCK` added.
+        let nonblock = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nonblock)
+            .open(path)?;
         refuse_stream(&file)?;
         clear_nonblock(&file)?;
         Ok(file)
