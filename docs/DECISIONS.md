@@ -9037,7 +9037,9 @@ written, each is checked against the actual `files[]`. Other names inside
 Review (2026-12-22), S13: `select_scan_regions` handled `--no-fs` before
 `--offset` and never looked at `--partition`, so both were silently ignored.
 Like `--mode unallocated/allocated`, they are now a usage error (exit 2)
-with `--no-fs`. Test: `d651_no_fs_conflicts_with_a_volume_choice`.
+with `--no-fs`. The benchmark's raw runs passed `--partition largest` with
+`--no-fs`, so they now pass only `--no-fs`, which scans the same space. Test:
+`d651_no_fs_conflicts_with_a_volume_choice`.
 
 ## D-652. --threads is bounded (2026-12-22)
 

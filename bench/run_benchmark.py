@@ -666,10 +666,6 @@ def build_command(
             spec.mode,
             "--types",
             "jpeg,png,pdf",
-            # Pin the published v0.0.1 space while the CLI default scans all
-            # volumes and gaps (A-07 step 2, D-23).
-            "--partition",
-            "largest",
             "--no-gaps",
             "--min-score",
             str(args.min_score),
@@ -678,7 +674,14 @@ def build_command(
             str(report_path),
         ]
         if spec.mode == "raw":
+            # `--no-fs` scans the whole image and refuses a volume choice
+            # (D-651), which is the same space `--partition largest` gave
+            # raw runs before.
             cmd.append("--no-fs")
+        else:
+            # Pin the published v0.0.1 space while the CLI default scans all
+            # volumes and gaps (A-07 step 2, D-23).
+            cmd.extend(["--partition", "largest"])
         if args.repair:
             cmd.append("--repair")
         if args.threads is not None:
@@ -1260,7 +1263,7 @@ def write_markdown(
     )
     lines.append(
         "lazare scan IMAGE -o OUT --mode raw --no-fs --types jpeg,png,pdf "
-        f"--partition largest --no-gaps --min-score {args.min_score} --quiet"
+        f"--no-gaps --min-score {args.min_score} --quiet"
     )
     lines.append(
         "foremost -Q -c bench/foremost.conf -t jpg,png,pdf -i IMAGE -o OUT"
