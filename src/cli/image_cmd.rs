@@ -271,6 +271,11 @@ fn output_format(args: &ImageArgs) -> Result<OutputFormat> {
     }
     if !e01 {
         if let Some((flag, _)) = fields.iter().find(|(_, set)| *set) {
+            // D-539 (P-I7): --hash-only conflicts with --output-format, so
+            // the hint names no flag that cannot be added.
+            if args.hash_only {
+                anyhow::bail!("{flag} applies to an E01 image, and --hash-only writes no image");
+            }
             anyhow::bail!(
                 "{flag} applies to an E01 image; name the output *.E01 or add --output-format e01"
             );
