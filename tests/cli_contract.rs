@@ -1339,3 +1339,36 @@ fn d651_no_fs_conflicts_with_a_volume_choice() {
         assert!(!out_dir.exists());
     }
 }
+
+/// D-652: `--threads` above 1024 is a usage error instead of an attempt to
+/// start that many threads.
+#[test]
+fn d652_threads_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_file(dir.path());
+    let out_dir = dir.path().join("out");
+    for n in ["1025", "1000000"] {
+        let out = run(&[
+            "scan",
+            image.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--threads",
+            n,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{n}: {}", stderr(&out));
+        assert!(stderr(&out).contains("1024"), "{}", stderr(&out));
+    }
+    let out = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--threads",
+        "2",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}

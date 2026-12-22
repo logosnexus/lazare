@@ -255,6 +255,20 @@ pub(super) struct RunDisplay {
 }
 
 /// `--partition all|largest|<N>` (A-07).
+/// D-652: `--threads`, 0 to [`crate::scan::MAX_THREADS`].
+fn parse_threads(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a whole number"))?;
+    if n > crate::scan::MAX_THREADS {
+        return Err(format!(
+            "{n} is more than the {} worker threads one scan may start",
+            crate::scan::MAX_THREADS
+        ));
+    }
+    Ok(n)
+}
+
 fn parse_partition_sel(s: &str) -> Result<PartitionSel, String> {
     s.parse()
 }
@@ -648,12 +662,13 @@ pub(super) struct ScanArgs {
     pub(super) max_validator_memory: u64,
     #[command(flatten)]
     pub(super) container: ContainerArgs,
-    /// Worker threads (0 = one per CPU)
+    /// Worker threads (0 = one per CPU; at most 1024)
     #[arg(
         help_heading = "Limits",
         display_order = 880,
         long,
         value_name = "N",
+        value_parser = parse_threads,
         default_value_t = 0
     )]
     pub(super) threads: usize,

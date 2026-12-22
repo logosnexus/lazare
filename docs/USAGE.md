@@ -316,7 +316,7 @@ a partial report, emits a coded warning and exits 3.
 
 | Option | Default | Bounds |
 |---|---|---|
-| `--threads` | number of CPUs | Worker threads. |
+| `--threads` | number of CPUs | Worker threads (at most 1024). |
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
 | `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
