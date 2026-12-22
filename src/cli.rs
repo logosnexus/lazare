@@ -625,21 +625,30 @@ pub(super) fn refuse_outputs_as_segments(
         .iter()
         .map(|path| imaging::resolve_for_compare(path))
         .collect();
-    for &(flag, path) in written {
+    let offending = |path: &Path| {
         let target = imaging::resolve_for_compare(path);
-        let Some(ext) = target.extension().and_then(|ext| ext.to_str()) else {
-            continue;
-        };
+        let ext = target.extension().and_then(|ext| ext.to_str())?;
         if !extends_segment_set(format, backing, ext) {
-            continue;
+            return None;
         }
-        let beside = segments.iter().find(|segment| {
-            segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
-        });
-        if let Some(segment) = beside {
-            if flag == "--log-file" {
-                ui::refuse_held_log();
-            }
+        segments
+            .iter()
+            .find(|segment| {
+                segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
+            })
+            .cloned()
+    };
+    // D-644: the held log is refused whenever it is an offender, not only
+    // when it is the first one; otherwise refusing an earlier path would
+    // still publish the log as the next segment.
+    if written
+        .iter()
+        .any(|&(flag, path)| flag == "--log-file" && offending(path).is_some())
+    {
+        ui::refuse_held_log();
+    }
+    for &(flag, path) in written {
+        if let Some(segment) = offending(path) {
             bail!(
                 "{flag} '{}' would be read as a segment of the image '{}' the next time it \
                  is opened; choose another name",

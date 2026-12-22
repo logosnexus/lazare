@@ -1051,6 +1051,37 @@ fn d293_report_named_as_the_next_segment_is_refused() {
     assert!(!report.exists());
 }
 
+/// D-644: when a report is refused as the next segment before the log is
+/// examined, the log named as a segment too is still not created.
+#[test]
+fn d644_a_log_named_as_a_segment_is_not_created_when_a_report_is_refused_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = mixed_raw_image();
+    let half = image.len() / 2;
+    fs::write(dir.path().join("t.001"), &image[..half]).unwrap();
+    fs::write(dir.path().join("t.002"), &image[half..]).unwrap();
+    let first = dir.path().join("t.001");
+    let report = dir.path().join("t.003");
+    let log = dir.path().join("t.000");
+    let out = run(&[
+        "scan",
+        first.to_str().unwrap(),
+        "-o",
+        dir.path().join("out").to_str().unwrap(),
+        "--mode",
+        "raw",
+        "--no-fs",
+        "--json-report",
+        report.to_str().unwrap(),
+        "--log-file",
+        log.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--json-report"), "{}", stderr(&out));
+    assert!(!report.exists());
+    assert!(!log.exists(), "the log became a segment of the image");
+}
+
 /// D-527: `image`'s image, map and log and `info`'s log are held to the same
 /// rule: none may become the next segment of the source set.
 #[test]
