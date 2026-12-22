@@ -139,8 +139,8 @@ behind it where one exists.
   second stitch that also passes makes the first `suspect`. An interior entry
   of a stitched archive that the carver also found stays as its own row.
 - **Index-guided reassembly (`--recover index`, experimental).**
-  It needs a detected FAT32, exFAT or NTFS volume and looks only in its free
-  space. A ZIP entry stored without compression that crosses two or more
+  It needs a detected volume (any filesystem Lazare reads) and looks only in
+  its free space. A ZIP entry stored without compression that crosses two or more
   breaks cannot be placed (only its CRC-32 at the end could prove it); a
   deflated one can, because the inflater says where its data stops making
   sense. ZIP64 archives, a SQLite database whose page is larger than a
@@ -228,7 +228,8 @@ behind it where one exists.
   large or very fragmented volume can need a larger value; it is then
   reported as not parsed. A `--resume` session file may take at most a
   quarter of the pool, and the candidates it keeps another quarter. Files
-  added by fragment recovery are not charged to the pool.
+  added by fragment recovery, index-guided reassembly and custom signatures
+  are charged with the other kept records after each of those stages.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the

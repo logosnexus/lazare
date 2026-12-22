@@ -54,6 +54,8 @@ extents:
 | FAT12, FAT16, FAT32 | The first FAT copy: clusters with entry `0` are free; bad clusters are skipped. |
 | exFAT | The allocation bitmap. |
 | NTFS | `$MFT` record 6 (`$Bitmap`), found through the `$MFT` runlist with update-sequence fixups, including runs stored in `$ATTRIBUTE_LIST` extension records. |
+| ext2, ext3, ext4 | The block bitmap of each block group, after the committed blocks of an internal journal are applied; a group marked `BLOCK_UNINIT` gets the bitmap the kernel would compute. |
+| XFS | The free-space-by-block B+tree of each allocation group, plus the blocks on its free list; a group whose structures fail a check counts as in use. |
 
 When sector 0 of a volume is wiped, the backup boot sector is used (FAT32
 sector 6, exFAT sector 12, NTFS the last sector). A FAT12/16 boot sector is
@@ -152,7 +154,9 @@ container; `--keep-nested` keeps them.
 
 By default a fragmented file is truncated or rejected, because a carver cannot
 know where the next fragment is. `--recover fragments` adds a bounded stage
-for the common two-fragment case inside a FAT, exFAT or NTFS volume:
+for the common two-fragment case inside a detected volume (FAT, exFAT, NTFS,
+ext2/3/4 or XFS), whose cluster or block size gives the boundaries a tail can
+start on:
 
 - A truncated carve, a carve with filler inside it, or a PDF with more than one
   footer is probed for a later, cluster-aligned tail fragment.
@@ -194,9 +198,11 @@ allocated clusters, without reading those clusters.
 
 ## 9. Deleted metadata (opt-in)
 
-`--recover metadata` reads deleted directory entries: the deleted entry sets of exFAT,
-the root directory and subdirectories of FAT12/16/32, and `$MFT` records on
-NTFS. The recovered names, sizes and times annotate the carved files and can
+`--recover metadata` reads deleted directory entries and inodes: the deleted
+entry sets of exFAT, the root directory and subdirectories of FAT12/16/32,
+`$MFT` records on NTFS, deleted inodes of ext2/3/4 from the inode tables and
+from older inode copies in the journal, and freed XFS inodes that kept their
+extent records or block map tree. The recovered names, sizes and times annotate the carved files and can
 add files that the carver did not find. They are reported, never used as
 output paths, and never on their own make a file `verified`. Orphan-MFT and
 orphan-directory scans are not implemented.
