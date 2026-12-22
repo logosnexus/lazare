@@ -317,8 +317,25 @@ fn d529_many_recorded_ranges_are_compared_in_one_pass() {
             .collect();
         doc["unreadable"] = Value::Array(ranges);
     });
+    // The resume itself checkpoints at the default 1 GiB: every checkpoint
+    // writes the whole range list, and at 64 KiB those writes (not the
+    // comparison this test is about) took most of the time on a slow runner.
+    let (source, output, map) = (case.source(), case.out("disk.raw"), case.out("map.json"));
+    let args = [
+        "image",
+        path(&source),
+        "-o",
+        path(&output),
+        "--map",
+        path(&map),
+        "--chunk-size",
+        "16K",
+        "--resume",
+        "--resume-check",
+        "full",
+    ];
     let started = std::time::Instant::now();
-    let o = case.image("disk.raw", &["--resume", "--resume-check", "full"], None);
+    let o = run(&args, None);
     assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(60),
