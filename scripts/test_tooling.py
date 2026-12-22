@@ -720,6 +720,24 @@ class GateSkipsTest(TempDirTest):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class MkntfsTestsTest(unittest.TestCase):
+    """D-680: the mkntfs tests run on every push, not in the nightly."""
+
+    def test_d680_mkntfs_tests_run_in_the_push_jobs(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        test_job = ci[ci.index("  test:"):ci.index("  msrv:")]
+        self.assertIn("LAZARE_REQUIRE_MKNTFS: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}", test_job)
+        self.assertIn("cargo test --all-features --locked", test_job)
+        self.assertNotIn("--ignored", test_job)
+        # With the variable set, build.rs enables the cfg that un-ignores
+        # them; a plain #[ignore] would hide them from every push.
+        self.assertIn("lazare_has_mkntfs", (ROOT / "build.rs").read_text())
+        metadata = (ROOT / "tests/metadata.rs").read_text()
+        gated = re.findall(r"#\[cfg_attr\(\s*not\(lazare_has_mkntfs\),\s*ignore", metadata)
+        self.assertGreaterEqual(len(gated), 7)
+        self.assertNotRegex(metadata, r'#\[ignore = "[^"]*mkntfs')
+
+
 class FuzzTargetsTest(unittest.TestCase):
     """D-572: the local fuzz run and CI cover every fuzz target."""
 
