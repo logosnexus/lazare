@@ -30,6 +30,7 @@ import ab_bench  # noqa: E402
 import bench_o  # noqa: E402
 import check_status  # noqa: E402
 import golden  # noqa: E402
+import make_corpus  # noqa: E402
 import make_images  # noqa: E402
 import perf_gate  # noqa: E402
 import perf_gate_o  # noqa: E402
@@ -579,6 +580,29 @@ class MakeImagesTest(TempDirTest):
         self.assertFalse(any(line.endswith("a.jpg") for line in listing), listing)
         # The deleted file's bytes stay in the image for the carver.
         self.assertIn(payload.read_bytes()[:1024], Path(image).read_bytes())
+
+
+class MakeCorpusTest(TempDirTest):
+    """D-677: an edge-case sample is never silently written without its property."""
+
+    def test_d677_missing_tool_stops_the_corpus(self) -> None:
+        missing = {"exiftool": None, "convert": "/usr/bin/convert"}
+        with mock.patch.object(make_corpus, "found_tools", return_value=missing), mock.patch.object(
+            make_corpus, "MISSING_DEPENDENCY", None
+        ):
+            code, out = run_main(make_corpus, ["--out", str(self.root / "corpus")])
+        self.assertNotEqual(code, 0)
+        self.assertIn("exiftool (EXIF thumbnail sample)", out)
+        self.assertIn("--allow-missing-tools", out)
+        self.assertFalse((self.root / "corpus").exists())
+
+    def test_d677_properties_are_read_from_the_bytes(self) -> None:
+        corpus = ROOT / "bench/corpus"
+        self.assertTrue(make_corpus.has_exif_thumbnail(corpus / "jpeg/jpeg_08_exif_thumb_900x700.jpg"))
+        self.assertFalse(make_corpus.has_exif_thumbnail(corpus / "jpeg/jpeg_01_baseline_640x480.jpg"))
+        self.assertTrue(make_corpus.png_interlaced(corpus / "png/png_08_interlaced_700x500.png"))
+        self.assertFalse(make_corpus.png_interlaced(corpus / "png/png_02_rgb_800x600.png"))
+        self.assertIsNone(make_corpus.missing_tool_error({"exiftool": "/x", "convert": "/y"}))
 
 
 class GateSkipsTest(TempDirTest):
