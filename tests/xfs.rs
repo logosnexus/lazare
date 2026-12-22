@@ -7,6 +7,10 @@
 //!   `agno agbno length` triple per line;
 //! - `NAME.deleted` lists `sha256 size name` for each file the script wrote
 //!   and then deleted through the kernel.
+//!
+//! `xfs_nrext64` has 64-bit extent counters, and each of its deleted files
+//! had an attribute fork (the kernel clears the fork offset on delete but
+//! leaves the attribute format and the fork's bytes in the inode).
 
 mod common;
 
@@ -74,8 +78,15 @@ fn deleted_oracle(name: &str) -> Vec<(String, u64, String)> {
 }
 
 /// Volumes whose `.free` oracle was taken from the image as stored.
-const CLEAN: [&str; 4] = ["xfs_v5", "xfs_v5_1k", "xfs_frag", "xfs_v4"];
-const ALL: [&str; 5] = ["xfs_v5", "xfs_v5_1k", "xfs_frag", "xfs_v4", "xfs_dirty"];
+const CLEAN: [&str; 5] = ["xfs_v5", "xfs_v5_1k", "xfs_frag", "xfs_v4", "xfs_nrext64"];
+const ALL: [&str; 6] = [
+    "xfs_v5",
+    "xfs_v5_1k",
+    "xfs_frag",
+    "xfs_v4",
+    "xfs_dirty",
+    "xfs_nrext64",
+];
 
 fn detail(info: &fs::FsInfo, key: &str) -> u64 {
     info.details[key].parse().unwrap()
@@ -190,7 +201,9 @@ fn recovered(name: &str) -> Vec<(Vec<u8>, fs::DeletedEntry)> {
 
 #[test]
 fn d389_deleted_files_come_back_from_their_freed_inodes() {
-    for name in ["xfs_v5", "xfs_v5_1k", "xfs_frag"] {
+    // D-586: xfs_nrext64 has 64-bit extent counters and an attribute fork
+    // on every deleted file.
+    for name in ["xfs_v5", "xfs_v5_1k", "xfs_frag", "xfs_nrext64"] {
         let found = recovered(name);
         assert_eq!(found.len(), deleted_oracle(name).len(), "{name}");
         for (want, size, file) in deleted_oracle(name) {

@@ -47,8 +47,8 @@ deleted_line() { # payload name, name on the volume
         "$(stat -c %s "$work/payload/$1")" "$2"
 }
 
-populate_and_delete() { # name, image, block size, fragment (no, or blocks per piece)
-    local name=$1 image=$2 block=$3 fragment=$4
+populate_and_delete() { # name, image, block size, fragment (no, or blocks per piece), attrs
+    local name=$1 image=$2 block=$3 fragment=$4 attrs=${5:-no}
     mkdir "$mnt/sub"
     cp "$work/payload/keep.png" "$mnt/keep.png"
     # Enough names that the root directory leaves the inode for a block.
@@ -62,6 +62,18 @@ populate_and_delete() { # name, image, block size, fragment (no, or blocks per p
     cp "$work/payload/small.png" "$mnt/small.png"
     cp "$work/payload/photo.png" "$mnt/sub/photo.png"
     cp "$work/payload/archive.zip" "$mnt/archive.zip"
+    if [[ $attrs == attrs ]]; then
+        # An attribute fork beside each data fork: a short value kept in the
+        # inode, and on two files a value too long for it, kept in blocks.
+        python3 - "$mnt" <<'PY'
+import os, sys
+mnt = sys.argv[1]
+for name in ("frag.png", "small.png", "sub/photo.png", "archive.zip"):
+    os.setxattr(f"{mnt}/{name}", "user.tag", b"lazare")
+for name in ("small.png", "archive.zip"):
+    os.setxattr(f"{mnt}/{name}", "user.long", bytes(range(256)) * 12)
+PY
+    fi
     sync
     xfs_io -r -c "bmap" "$mnt/frag.png" | wc -l >&2
     # Remount, so the inodes reach their place on disk before the delete, as
@@ -79,21 +91,23 @@ populate_and_delete() { # name, image, block size, fragment (no, or blocks per p
     } >"$out/$name.deleted"
 }
 
-kernel_volume() { # name, size, block size, fragment, mkfs.xfs args...
-    local name=$1 size=$2 block=$3 fragment=$4
-    shift 4
+kernel_volume() { # name, size, block size, fragment, attrs, mkfs.xfs args...
+    local name=$1 size=$2 block=$3 fragment=$4 attrs=$5
+    shift 5
     local image="$work/$name.img"
     truncate -s "$size" "$image"
     mkfs.xfs -q -f -L "${name:0:12}" -m uuid="$uuid" -b size="$block" "$@" "$image"
     mount -o loop "$image" "$mnt"
-    populate_and_delete "$name" "$image" "$block" "$fragment"
+    populate_and_delete "$name" "$image" "$block" "$fragment" "$attrs"
     umount "$mnt"
     oracles "$name" "$image"
 }
 
-kernel_volume xfs_v5 32M 4096 no -d agcount=2
-kernel_volume xfs_v5_1k 32M 1024 1 -d agcount=2
-kernel_volume xfs_frag 24M 4096 2 -d agcount=1
+kernel_volume xfs_v5 32M 4096 no no -d agcount=2
+kernel_volume xfs_v5_1k 32M 1024 1 no -d agcount=2
+kernel_volume xfs_frag 24M 4096 2 no -d agcount=1
+# 64-bit extent counters, and an attribute fork on every deleted file.
+kernel_volume xfs_nrext64 24M 4096 no attrs -d agcount=1 -i nrext64=1
 
 # A V4 volume (no checksums, 256-byte inodes).  The kernel no longer mounts
 # V4, so this one holds only what mkfs.xfs writes.
