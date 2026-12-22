@@ -1369,7 +1369,7 @@ mod tests {
         if let Some(group) = &mut empty.open {
             group.entries.clear();
         }
-        let mut beyond = point.clone();
+        let mut beyond = point;
         if let Some(group) = &mut beyond.open {
             beyond.file_len = group.base;
         }
