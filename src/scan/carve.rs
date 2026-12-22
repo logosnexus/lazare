@@ -69,11 +69,15 @@ fn outcome_bytes(outcome: &CarveOutcome) -> u64 {
 }
 
 /// D-309: what the kept records hold from the postfilter to the write stage.
-pub(super) fn kept_record_bytes(kept: &[CarvedData]) -> u64 {
+///
+/// D-626 (review R20): the list's own allocation is counted by its capacity,
+/// not its length: a list that grew by doubling holds up to twice the
+/// records it has. `capacity` is the capacity of the `Vec` behind `kept`.
+pub(super) fn kept_record_bytes(kept: &[CarvedData], capacity: usize) -> u64 {
+    let own =
+        (capacity.max(kept.len()) as u64).saturating_mul(std::mem::size_of::<CarvedData>() as u64);
     kept.iter()
-        .fold((std::mem::size_of_val(kept)) as u64, |sum, data| {
-            sum.saturating_add(record_heap_bytes(data))
-        })
+        .fold(own, |sum, data| sum.saturating_add(record_heap_bytes(data)))
 }
 
 /// D-309: heap bytes behind one [`CarvedData`] record.
@@ -105,6 +109,11 @@ pub(super) fn record_heap_bytes(data: &CarvedData) -> u64 {
         .join
         .as_ref()
         .map_or(0, |join| join.method.capacity() as u64);
+    // D-626 (review R20): a custom-signature carve also holds its
+    // definition's name and extension.
+    let custom = data.custom.as_ref().map_or(0, |custom| {
+        (custom.name.capacity() + custom.extension.capacity()) as u64
+    });
     [
         strings(&data.analysis.notes, data.analysis.notes.capacity()),
         checks(
@@ -122,6 +131,7 @@ pub(super) fn record_heap_bytes(data: &CarvedData) -> u64 {
         payload,
         joins,
         join,
+        custom,
     ]
     .iter()
     .fold(0u64, |sum, part| sum.saturating_add(*part))
