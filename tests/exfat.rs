@@ -1049,3 +1049,107 @@ fn d600_zeroed_exfat_bitmap_keeps_the_volume_with_allocation_unknown() {
         .any(|w| w["code"] == "VOLUME_ALLOCATION_UNKNOWN"));
     assert!(report["files"].as_array().unwrap().is_empty());
 }
+
+/// Byte offset of `cluster` in an image built by [`Writer::image`].
+fn heap_at(cluster: usize) -> usize {
+    HEAP_OFFSET * BPS + (cluster - 2) * CLUSTER
+}
+
+/// Where the allocation bitmap's directory entry (the second root entry,
+/// after the label) keeps its data length.
+fn bitmap_len_at() -> usize {
+    heap_at(4) + 32 + 24
+}
+
+/// D-701 (review 2026-12-23, P4): an allocation bitmap whose recorded length
+/// is too short for the volume's clusters made `parse` fail, so the volume
+/// was dropped, while the documentation (and NTFS, for a short `$Bitmap`)
+/// keep the volume with allocation unknown. It is now kept, with no cluster
+/// counted as free, and its deleted files are still recovered with an
+/// unknown allocation state.
+#[test]
+fn d701_too_short_exfat_bitmap_keeps_the_volume_with_allocation_unknown() {
+    let (png, _, _) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let a = w.add_file(FileSpec::new("a.png"), &png);
+    w.delete(&a, true, false);
+    let mut image = w.image();
+    let short = (CLUSTERS.div_ceil(8) - 1) as u64;
+    image[bitmap_len_at()..bitmap_len_at() + 8].copy_from_slice(&short.to_le_bytes());
+    let source = MemSource::new(image.clone());
+    let info = fs::probe(&source, 0, image.len() as u64, None, None)
+        .unwrap()
+        .expect("D-701: the volume is kept");
+    assert_eq!(info.kind, FsKind::ExFat);
+    assert!(info.allocation_unknown(), "{:?}", info.details);
+    assert!(info.free_extents.is_empty());
+    assert_eq!(info.free_clusters, 0);
+    assert!(
+        info.details["warning"].contains("too short"),
+        "{:?}",
+        info.details
+    );
+    let ctx = VolumeCtx {
+        source: &source,
+        offset: 0,
+        max_len: image.len() as u64,
+        partition_index: None,
+        partition_type: None,
+        reads: MetadataReads::default(),
+        fat: None,
+    };
+    let entries = fs::deleted_entries(&ctx, &limits()).unwrap().entries;
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|e| e.allocation_unknown), "{entries:?}");
+}
+
+/// D-702 (review 2026-12-23, P9): the allocation bitmap and the directories
+/// are read a run of clusters at a time into one buffer, and `--max-memory`
+/// was checked per read only, so a fragmented bitmap or root (up to 128 and
+/// 64 MiB) could grow past it. The buffer as a whole is now checked: a root
+/// directory or a bitmap of three 4 KiB clusters in three runs fits no
+/// 6000-byte read limit, although each run does.
+#[test]
+fn d702_exfat_bitmap_and_root_runs_are_charged_together_against_max_memory() {
+    let fat = |cluster: usize| FAT_OFFSET * BPS + cluster * 4;
+    // The root's chain, or the bitmap's: three separate runs.
+    let root = {
+        let mut image = Writer::new("CARDVOL").image();
+        for (cluster, next) in [(4usize, 6u32), (6, 8), (8, 0xFFFF_FFFF)] {
+            image[fat(cluster)..fat(cluster) + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        image
+    };
+    let bitmap = {
+        let mut image = Writer::new("CARDVOL").image();
+        let len = (3 * CLUSTER) as u64;
+        image[bitmap_len_at()..bitmap_len_at() + 8].copy_from_slice(&len.to_le_bytes());
+        for (cluster, next) in [(2usize, 6u32), (6, 8), (8, 0xFFFF_FFFF)] {
+            image[fat(cluster)..fat(cluster) + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        image
+    };
+    for image in [root, bitmap] {
+        let source = MemSource::new(image.clone());
+        let parse = |max_read_bytes: u64| {
+            let ctx = VolumeCtx {
+                source: &source,
+                offset: 0,
+                max_len: image.len() as u64,
+                partition_index: None,
+                partition_type: None,
+                reads: MetadataReads {
+                    max_read_bytes,
+                    ..MetadataReads::default()
+                },
+                fat: None,
+            };
+            exfat::parse(&ctx, &image[..512])
+        };
+        let free = parse(0).expect("no limit").free_clusters;
+        assert!(free > 0);
+        assert_eq!(parse(4 * CLUSTER as u64).unwrap().free_clusters, free);
+        let err = parse(6000).expect_err("the three runs do not fit together");
+        assert!(format!("{err:#}").contains("--max-memory"), "{err:#}");
+    }
+}
