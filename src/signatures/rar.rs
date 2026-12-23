@@ -77,6 +77,12 @@ fn vint(data: &[u8], at: usize) -> Option<(u64, usize)> {
     let mut value = 0u64;
     for i in 0..10 {
         let byte = *data.get(at.checked_add(i)?)?;
+        // D-764 (review N7): the tenth byte holds only bit 63. Anything more,
+        // or a continuation bit, overflows 64 bits and is refused rather
+        // than truncated to a smaller value.
+        if i == 9 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
             return Some((value, i + 1));
@@ -198,6 +204,9 @@ enum Step {
     /// The header or its data continues past the buffer.
     Short,
     Bad(String),
+    /// D-765: the next bytes are not a block at all (an unknown block type),
+    /// as when other data follows an archive that has no end block.
+    Foreign(String),
 }
 
 /// The archive's format from the marker at the candidate start: `Some(None)`
@@ -283,6 +292,19 @@ fn file4(header: &[u8], flags: u16, data_start: usize) -> Option<Entry> {
     })
 }
 
+/// A RAR 4 block type Lazare walks (the marker type 0x72 is not a block).
+fn known4_kind(kind: u8) -> bool {
+    (0x73..=0x7b).contains(&kind)
+}
+
+/// D-765: whether the bytes left after a block, too few for a header, can
+/// not be the start of one: none at all, zero fill, or a RAR 4 type byte
+/// that names no block.
+fn short_tail_is_foreign(format: u8, rest: &[u8]) -> bool {
+    rest.iter().all(|&b| b == 0)
+        || (format == 4 && rest.get(2).is_some_and(|&kind| !known4_kind(kind)))
+}
+
 fn step4(data: &[u8], pos: usize, walk: &mut Walk) -> Step {
     let Some(base) = data.get(pos..pos.saturating_add(7)) else {
         return Step::Short;
@@ -290,8 +312,8 @@ fn step4(data: &[u8], pos: usize, walk: &mut Walk) -> Step {
     let kind = base.get(2).copied().unwrap_or(0);
     let flags = le16(base, 3).unwrap_or(0);
     let size = usize::from(le16(base, 5).unwrap_or(0));
-    if !(0x72..=0x7b).contains(&kind) || kind == 0x72 {
-        return Step::Bad(format!("unknown RAR block type {kind:#04x}"));
+    if !known4_kind(kind) {
+        return Step::Foreign(format!("unknown RAR block type {kind:#04x}"));
     }
     let need_add = flags & F4_LONG != 0 || kind == B4_FILE || kind == B4_SUB;
     if size < if need_add { 11 } else { 7 } {
@@ -567,6 +589,8 @@ fn walk(data: &[u8], at_limit: bool, work: Option<&WorkMeter>) -> Result<Outcome
         volume: false,
         next_volume: false,
     };
+    // D-765: whether the walk stopped where the next bytes cannot be a block.
+    let mut clean_stop = false;
     for _ in 0..MAX_BLOCKS {
         charge(work, 32)?;
         let step = if format == 4 {
@@ -591,7 +615,9 @@ fn walk(data: &[u8], at_limit: bool, work: Option<&WorkMeter>) -> Result<Outcome
             Step::Short => {
                 // Fewer bytes than a block header left: nothing to keep.
                 let header = if format == 4 { 7 } else { 6 };
-                walk.stop = if data.len().saturating_sub(pos) < header {
+                let rest = data.get(pos..).unwrap_or_default();
+                walk.stop = if rest.len() < header {
+                    clean_stop = short_tail_is_foreign(format, rest);
                     Stop::Damaged("the archive stops before its end-of-archive block".into())
                 } else {
                     Stop::Cut
@@ -602,16 +628,23 @@ fn walk(data: &[u8], at_limit: bool, work: Option<&WorkMeter>) -> Result<Outcome
                 walk.stop = Stop::Damaged(reason);
                 break;
             }
+            Step::Foreign(reason) => {
+                clean_stop = true;
+                walk.stop = Stop::Damaged(reason);
+                break;
+            }
         }
     }
     // RAR before 2.9 writes no end-of-archive block (D-142): when every file
     // needs at most RAR 2.0 to extract, a clean stop at a block boundary is
-    // the end of the archive.
+    // the end of the archive. D-765 (review N9): clean means nothing follows
+    // or the next bytes are not a block; a header that fails its CRC or a
+    // cut inside the next header is damage, not an end.
     let old = walk
         .entries
         .iter()
         .all(|e| e.version.is_some_and(|v| v < 29));
-    if old && matches!(walk.stop, Stop::Damaged(_)) {
+    if old && clean_stop && matches!(walk.stop, Stop::Damaged(_)) {
         walk.stop = Stop::Implied;
     }
     walk.end = if walk.stop == Stop::Cut {
@@ -987,6 +1020,81 @@ mod tests {
                     let _ = validate_meter(&noisy, &a, ValidationLimits::default(), None);
                 }
             }
+        }
+    }
+
+    /// D-764 (review N7): a tenth vint byte can only carry bit 63. A larger
+    /// value, or a continuation bit, is an overflow and is refused instead of
+    /// being truncated to its low 64 bits.
+    #[test]
+    fn d764_overflowing_vint_is_refused() {
+        let mut max = vec![0xffu8; 9];
+        max.push(0x01);
+        assert_eq!(vint(&max, 0), Some((u64::MAX, 10)));
+        // 2^64 + 5: the low bits read 5 and the tenth byte carries bit 64.
+        let mut wrapped = vec![0x85u8];
+        wrapped.extend_from_slice(&[0x80; 8]);
+        wrapped.push(0x02);
+        assert_eq!(vint(&wrapped, 0), None);
+        let mut continued = vec![0x80u8; 9];
+        continued.push(0x81);
+        continued.push(0x00);
+        assert_eq!(vint(&continued, 0), None);
+    }
+
+    /// A RAR 2.x archive (version 20, no end-of-archive block).
+    fn rar2() -> Vec<u8> {
+        let mut data = rar4(0, 0x30);
+        // Every file needs version 2.0 to extract; drop the end block.
+        data.truncate(data.len() - end_block4().len());
+        let mut at = MARK4.len() + 13;
+        while at < data.len() {
+            let size = usize::from(le16(&data, at + 5).unwrap());
+            let add = le32(&data, at + 7).unwrap() as usize;
+            data[at + 7 + 17] = 20;
+            let header = data[at + 2..at + size].to_vec();
+            data[at..at + 2].copy_from_slice(&crc16(&header));
+            at += size + add;
+        }
+        data
+    }
+
+    /// D-765 (review N9): a RAR 2.x archive ends where its blocks stop only
+    /// when nothing follows or the next bytes are not a block. A damaged
+    /// block header or a cut inside one stays incomplete.
+    #[test]
+    fn d765_rar2_implied_end_needs_a_clean_stop() {
+        let clean = rar2();
+        for tail in [
+            &[][..],
+            &[0u8; 3][..],
+            &[0xffu8; 40][..],
+            &b"\x89PNG\r\n\x1a\n"[..],
+        ] {
+            let mut data = clean.clone();
+            data.extend_from_slice(tail);
+            let a = analysis(analyze(&data, true, None));
+            assert!(a.complete, "tail {tail:02x?}: {:?}", a.notes);
+            assert_eq!(a.score, 100);
+            assert_eq!(a.end, clean.len());
+        }
+        // The second file header's CRC fails: the walk stops after the first.
+        let mut bad = clean.clone();
+        let at = memchr::memmem::find(&bad, b"b.bin").unwrap();
+        bad[at] ^= 1;
+        let a = analysis(analyze(&bad, true, None));
+        assert!(!a.complete, "{:?}", a.notes);
+        assert_eq!(a.score, 50);
+        assert!(
+            a.integrity_checks.iter().any(|c| c.name == "rar_blocks"),
+            "{:?}",
+            a.integrity_checks
+        );
+        // The archive is cut inside the next block header.
+        let first = memchr::memmem::find(&clean, b"b.bin").unwrap() - 32;
+        for cut in [first + 2, first + 5] {
+            let a = analysis(analyze(&clean[..cut], true, None));
+            assert!(!a.complete, "cut {cut}: {:?}", a.notes);
         }
     }
 
