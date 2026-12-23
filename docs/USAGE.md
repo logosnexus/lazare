@@ -422,7 +422,9 @@ usage error (exit 2), not a silent no-op.
   reassembles JPEG and PNG files split into any number of fragments with other
   data between them, by how well the picture continues across each cluster
   boundary. JPEG results are always `suspect`; PNG results are kept only when
-  every chunk CRC matches. `--fragment-max-gap` and the other `--fragment-*` limits bound it.
+  every chunk CRC matches. `--fragment-max-gap` and the other `--fragment-*` limits bound it;
+  `--fragment-time-limit` covers `--recover fragments` and `--recover images` together,
+  not each of them.
 - **`--recover free-stream`** adds a pass over one volume's free space read as a single
   stream of concatenated free extents, to catch files fragmented in ascending
   order. It needs exactly one selected volume and never reads allocated

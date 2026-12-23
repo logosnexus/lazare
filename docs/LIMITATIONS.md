@@ -255,7 +255,13 @@ behind it where one exists.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the
-  report marks such a stop as `nondeterministic_stop: true`. All of them exit
+  report marks such a stop as `nondeterministic_stop: true`
+  (`--fragment-time-limit` is one limit for `--recover fragments` and
+  `--recover images` together). The PNG chunk-CRC probes of PNG heads that
+  look complete read up to 8 MiB each and have their own allowance of
+  `--fragment-max-candidates` probes, apart from the join attempts, so that
+  clean PNGs cannot use up the joins of broken ones; they are not counted
+  against `--max-work-per-candidate`. All of them exit
   with code 3 and a coded warning. During `--recover metadata` the deadline
   and Ctrl-C are checked between records, directory clusters, log pages and
   4 MiB slices of a long metadata read, not inside one step: the runs of one
