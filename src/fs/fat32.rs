@@ -455,7 +455,8 @@ fn check_fat_copy(
                 .checked_sub(done)
                 .and_then(|off| theirs.get(off..off.checked_add(4)?))
             {
-                root_used = entry.iter().any(|b| *b != 0);
+                root_used = <[u8; 4]>::try_from(entry)
+                    .is_ok_and(|raw| u32::from_le_bytes(raw) & 0x0FFF_FFFF != 0);
             }
             if mine != theirs.as_slice() {
                 count_differences(mine, &theirs, (done / 4) as u64, &mut diff);
