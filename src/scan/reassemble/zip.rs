@@ -4,7 +4,8 @@
 //! with exactly its CRC, which data from anywhere else does not.
 
 use super::space::{read_file, Run, Space};
-use super::walk::{Bridge, Locator, Plan};
+use super::walk::{Bridge, Clock, Locator, Plan};
+use super::Miss;
 use super::*;
 use crate::scan::budget::MemoryBudget;
 use flate2::{Decompress, FlushDecompress, Status as InflateStatus};
@@ -331,10 +332,7 @@ impl Splice<'_, '_, '_> {
         pos: u64,
         depth: usize,
     ) -> Option<Vec<Run>> {
-        if depth > SPLICE_DEPTH
-            || self.feeds > SPLICE_FEEDS
-            || Instant::now() >= self.bridge.deadline
-        {
+        if depth > SPLICE_DEPTH || self.feeds > SPLICE_FEEDS || self.bridge.clock.over() {
             return None;
         }
         let mut snaps = Vec::new();
@@ -411,7 +409,7 @@ impl Splice<'_, '_, '_> {
                 space.read_into(chunk_at, usize::try_from(clusters * cs).ok()?, &mut chunk)?;
                 for k in 0..clusters {
                     let image = chunk_at + k * cs;
-                    if Instant::now() >= self.bridge.deadline || self.feeds > SPLICE_FEEDS {
+                    if self.bridge.clock.over() || self.feeds > SPLICE_FEEDS {
                         return None;
                     }
                     let probe = Run {
@@ -694,16 +692,22 @@ fn parse_directory(tail: &[u8], cd_size: u64, cd_offset: u64, count: usize) -> O
 /// directory. D-260: each kept directory is charged to `--max-memory`
 /// (twice its bytes, for the parsed entries); once the budget is full the
 /// search stops and `held` says what was charged.
+///
+/// D-722 (review P8): the second value is the clock's ending when the search
+/// or the reading of the directories stopped early, so that the list is
+/// partial.
 fn directories(
     space: &Space<'_>,
-    deadline: Instant,
+    clock: Clock<'_>,
     budget: &MemoryBudget,
     held: &mut u64,
-) -> Vec<Directory> {
+) -> (Vec<Directory>, Option<Miss>) {
     let mut out = Vec::new();
-    for image in space.find_all(EOCD_SIG, MAX_EOCDS, deadline) {
+    let (found, mut cut) = space.find_all(EOCD_SIG, MAX_EOCDS, clock);
+    for image in found {
         // D-281: reading and parsing each directory is work of its own.
-        if Instant::now() >= deadline {
+        if let Some(end) = clock.ended() {
+            cut = Some(end);
             break;
         }
         let Some(record) = space.read(image, EOCD_LEN as usize) else {
@@ -761,7 +765,7 @@ fn directories(
             entries: entries.into(),
         });
     }
-    out
+    (out, cut)
 }
 
 /// The directories of a volume, found once and shared by its heads.
@@ -770,6 +774,8 @@ pub(super) struct ZipIndex {
     budget: Arc<MemoryBudget>,
     /// Bytes of `budget` the kept directories hold (D-260).
     held: u64,
+    /// D-722: how the clock cut the search short, if it did.
+    cut: Option<Miss>,
 }
 
 impl Drop for ZipIndex {
@@ -779,14 +785,22 @@ impl Drop for ZipIndex {
 }
 
 impl ZipIndex {
-    pub(super) fn new(space: &Space<'_>, deadline: Instant, budget: &Arc<MemoryBudget>) -> Self {
+    pub(super) fn new(space: &Space<'_>, clock: Clock<'_>, budget: &Arc<MemoryBudget>) -> Self {
         let mut held = 0;
-        let dirs = directories(space, deadline, budget, &mut held);
+        let (dirs, cut) = directories(space, clock, budget, &mut held);
         Self {
             dirs,
             budget: Arc::clone(budget),
             held,
+            cut,
         }
+    }
+
+    /// D-722 (review P8): [`Miss::Deadline`] or [`Miss::Stopped`] when the
+    /// directories were not all looked for, so that a head this index does
+    /// not plan may still have one.
+    pub(super) fn cut(&self) -> Option<&Miss> {
+        self.cut.as_ref()
     }
 
     /// The plan for the ZIP head at image byte `head`: the directory whose
@@ -798,15 +812,15 @@ impl ZipIndex {
         space: &Space<'_>,
         head: u64,
         max_size: u64,
-        deadline: Instant,
+        clock: Clock<'_>,
     ) -> Option<ZipPlan> {
         let extent = space.extent_of(head)?;
         let room = extent.end() - head;
         let mut best: Vec<(usize, &Directory)> = Vec::new();
         for dir in &self.dirs {
             // D-281: matching a head against every directory reads entries;
-            // the reassembly deadline bounds it.
-            if Instant::now() >= deadline {
+            // the reassembly deadline bounds it (D-721: and the run's stop).
+            if clock.over() {
                 break;
             }
             let total = dir.cd_offset.saturating_add(dir.tail.len() as u64);

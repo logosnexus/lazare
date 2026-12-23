@@ -17,7 +17,7 @@ mod walk;
 mod zip;
 
 use space::{fragments_of, read_file, Run, Space};
-use walk::{Miss, Placed, Plan, Walker};
+use walk::{Clock, Miss, Placed, Plan, Walker};
 
 /// Wall-clock budget for the whole stage.
 const STAGE_TIME: Duration = Duration::from_secs(120);
@@ -73,28 +73,22 @@ enum AnyPlan {
 }
 
 impl AnyPlan {
-    fn walk(
-        &self,
-        space: &Space<'_>,
-        head: u64,
-        (deadline, stop): (Instant, &Stop),
-    ) -> Result<Placed, Miss> {
+    fn walk(&self, space: &Space<'_>, head: u64, clock: Clock<'_>) -> Result<Placed, Miss> {
         match self {
             Self::Mp4(p) => Walker {
                 space,
                 plan: p,
-                deadline,
-                stop,
+                clock,
             }
             .walk(head),
             Self::Zip(p) => Walker {
                 space,
                 plan: p,
-                deadline,
-                stop,
+                clock,
             }
             .walk(head),
-            Self::Sqlite(p) => p.place(space, head, deadline),
+            // D-721 (review N1): the placer polls the stop too.
+            Self::Sqlite(p) => p.place(space, head, clock),
         }
     }
 
@@ -210,9 +204,12 @@ pub(super) fn reassemble_by_index(
             continue;
         }
         tally.heads += 1;
-        let deadline = (Instant::now() + HEAD_TIME).min(stage_deadline);
+        let clock = Clock {
+            deadline: (Instant::now() + HEAD_TIME).min(stage_deadline),
+            stop: ctx.stop,
+        };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            follow_head(ctx, state, &cands, deadline, &mut tally)
+            follow_head(ctx, state, &cands, clock, &mut tally)
         }));
         match outcome {
             Ok(Ok(Some(data))) => results.push(data),
@@ -292,12 +289,16 @@ fn volume_state<'a>(
 struct WorkCaps {
     index: mp4::IndexCaps,
     sqlite_cache: usize,
+    /// D-720: bytes of index records the SQLite placer may keep.
+    sqlite_keys: usize,
 }
 
 impl WorkCaps {
     fn for_pool(limit: u64) -> Self {
         // A sixteenth each for the MP4 index and its samples (held twice), and
         // for the SQLite page cache: at most a quarter of the pool together.
+        // D-720: and a sixteenth for the SQLite index records (a SQLite head
+        // holds its cache and its records, an eighth).
         let part = limit / 16;
         let sample = std::mem::size_of::<crate::signatures::mp4::SampleAt>() as u64;
         Self {
@@ -310,6 +311,9 @@ impl WorkCaps {
             sqlite_cache: usize::try_from(part)
                 .unwrap_or(usize::MAX)
                 .min(sqlite::MAX_CACHED_BYTES),
+            sqlite_keys: usize::try_from(part)
+                .unwrap_or(usize::MAX)
+                .min(sqlite::MAX_KEY_BYTES),
         }
     }
 
@@ -319,30 +323,32 @@ impl WorkCaps {
         let sweep = space::SWEEP_CHUNK + space::SWEEP_WINDOW as u64 + cs;
         let own = match kind {
             FileType::Mp4 => self.index.held_bytes(),
-            FileType::Sqlite => self.sqlite_cache as u64,
+            FileType::Sqlite => (self.sqlite_cache as u64).saturating_add(self.sqlite_keys as u64),
             _ => zip::splice_window(cs),
         };
         sweep.saturating_add(own)
     }
 }
 
-/// Build the plan for one head offset.
+/// Build the plan for one head offset. D-721 (review N1): planning ends at
+/// the head's deadline or the run's stop.
 fn plan_for(
     ctx: &ReassembleCtx<'_>,
     state: &mut VolumeState<'_>,
     cands: &[&Candidate],
-    (deadline, caps): (Instant, WorkCaps),
+    (clock, caps): (Clock<'_>, WorkCaps),
 ) -> Option<AnyPlan> {
     let first = cands.first()?;
     let head = first.offset;
     match first.kind {
-        FileType::Mp4 => mp4::plan(&state.space, head, deadline, caps.index).map(AnyPlan::Mp4),
+        FileType::Mp4 => mp4::plan(&state.space, head, clock, caps.index).map(AnyPlan::Mp4),
         FileType::Sqlite => {
             let header = state
                 .space
                 .read(head, crate::signatures::sqlite::HEADER_LEN)?;
             let mut plan = sqlite::SqlitePlan::new(&header)?;
             plan.cache_bytes = caps.sqlite_cache;
+            plan.key_bytes = caps.sqlite_keys;
             // Page 1 has to be in the head's own run.
             let extent = state.space.extent_of(head)?;
             (extent.end() - head >= plan.head_proven()).then_some(AnyPlan::Sqlite(plan))
@@ -351,9 +357,9 @@ fn plan_for(
             let space = &state.space;
             let index = state
                 .zips
-                .get_or_insert_with(|| zip::ZipIndex::new(space, deadline, ctx.budget));
+                .get_or_insert_with(|| zip::ZipIndex::new(space, clock, ctx.budget));
             index
-                .plan(space, head, ctx.opts.max_size, deadline)
+                .plan(space, head, ctx.opts.max_size, clock)
                 .map(AnyPlan::Zip)
         }
     }
@@ -363,7 +369,7 @@ fn follow_head(
     ctx: &ReassembleCtx<'_>,
     state: &mut VolumeState<'_>,
     cands: &[&Candidate],
-    deadline: Instant,
+    clock: Clock<'_>,
     tally: &mut Tally,
 ) -> Result<Option<CarvedData>> {
     let Some(&first) = cands.first() else {
@@ -381,14 +387,29 @@ fn follow_head(
         return Ok(None);
     }
     let mut window_guard = BudgetGuard::assume(ctx.budget, window);
-    let Some(plan) = plan_for(ctx, state, cands, (deadline, caps)) else {
+    let plan = plan_for(ctx, state, cands, (clock, caps));
+    // D-722 (review P8): a ZIP index the clock cut short is kept for the
+    // volume (rebuilding it would spend each later head's time on the same
+    // search), but what it plans depends on how far the search got: every
+    // head planned against it marks the stage timed out.
+    if zip::ZIP_KINDS.contains(&first.kind)
+        && state
+            .zips
+            .as_ref()
+            .is_some_and(|z| matches!(z.cut(), Some(Miss::Deadline)))
+    {
+        tally.timed_out = true;
+    }
+    let Some(plan) = plan else {
         // D-628: a plan cut short by the head's deadline is out of time,
-        // as a walk that the deadline ends is.
-        if Instant::now() >= deadline {
-            tally.timed_out = true;
-            tally.miss(Miss::Deadline.reason());
-        } else {
-            tally.miss("with no usable index");
+        // as a walk that the deadline ends is. D-721: one the run's stop
+        // ends is named as such, and the run reports the stop itself.
+        match clock.ended() {
+            Some(end) => {
+                tally.timed_out |= matches!(end, Miss::Deadline);
+                tally.miss(end.reason());
+            }
+            None => tally.miss("with no usable index"),
         }
         return Ok(None);
     };
@@ -411,7 +432,7 @@ fn follow_head(
         return Ok(None);
     }
     let _guard = BudgetGuard::assume(ctx.budget, len);
-    let placed = match plan.walk(&state.space, first.offset, (deadline, ctx.stop)) {
+    let placed = match plan.walk(&state.space, first.offset, clock) {
         Ok(placed) => placed,
         Err(miss) => {
             tally.timed_out |= matches!(miss, Miss::Deadline);
