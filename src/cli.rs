@@ -330,7 +330,7 @@ fn print_info(
             volumes: &volumes,
             regions: &regions,
         };
-        ui::out_line(format_args!("{}", serde_json::to_string_pretty(&doc)?));
+        ui::out_json(&serde_json::to_string_pretty(&doc)?);
         return Ok(0);
     }
 
@@ -1408,7 +1408,7 @@ fn write_abort_partial_report(spec: AbortReportSpec<'_, '_>) -> Result<()> {
     // final report's, so an aborted run still prints its summary line.
     if args.json {
         for line in report::ndjson_lines(&partial) {
-            ui::out_line(format_args!("{line}"));
+            ui::out_json(&line);
         }
     }
     Ok(())
@@ -1441,7 +1441,7 @@ fn finish_scan_report(
     write_reports(&report, args)?;
     if args.json {
         for line in report::ndjson_lines(&report) {
-            ui::out_line(format_args!("{line}"));
+            ui::out_json(&line);
         }
     }
     scan::print_footer(&report);

@@ -462,7 +462,7 @@ fn hash_only(
             "unreadable_bytes": outcome.unreadable_bytes(),
             "unreadable_regions": outcome.unreadable,
         });
-        ui::out_line(format_args!("{}", serde_json::to_string_pretty(&doc)?));
+        ui::out_json(&serde_json::to_string_pretty(&doc)?);
     }
     Ok(final_status(&outcome, stored.as_ref()))
 }
@@ -747,7 +747,7 @@ fn report(
         ));
     }
     if args.json {
-        ui::out_line(format_args!("{}", serde_json::to_string_pretty(&map)?));
+        ui::out_json(&serde_json::to_string_pretty(&map)?);
     }
     Ok(final_status(outcome, stored))
 }

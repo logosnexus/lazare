@@ -231,6 +231,11 @@ pub struct StoredHashes {
     pub sha1: Option<[u8; 20]>,
     /// Why a stored hash could not be used.
     pub problem: Option<String>,
+    /// D-788: two different MD5 values were found, so none is kept, even
+    /// when a later section repeats one of them.
+    md5_conflict: bool,
+    /// D-788: the same for SHA-1.
+    sha1_conflict: bool,
 }
 
 impl StoredHashes {
@@ -246,27 +251,64 @@ impl StoredHashes {
     }
 
     /// Keep `value` unless an earlier, different value was found.
+    ///
+    /// D-788: a conflict is remembered in `conflict`, so a third section
+    /// that repeats one of the two values does not bring it back.
     fn merge<const N: usize>(
         slot: &mut Option<[u8; N]>,
+        conflict: &mut bool,
         value: Option<[u8; N]>,
         problem: &mut Option<String>,
         what: &str,
     ) {
+        if *conflict {
+            return;
+        }
         match (*slot, value) {
             (_, None) => {}
             (None, Some(value)) => *slot = Some(value),
             (Some(known), Some(value)) if known == value => {}
             (Some(_), Some(_)) => {
                 *slot = None;
+                *conflict = true;
                 problem
                     .get_or_insert_with(|| format!("the E01 stores two different {what} values"));
             }
         }
     }
 
+    fn merge_md5(&mut self, value: Option<[u8; 16]>) {
+        Self::merge(
+            &mut self.md5,
+            &mut self.md5_conflict,
+            value,
+            &mut self.problem,
+            "MD5",
+        );
+    }
+
+    fn merge_sha1(&mut self, value: Option<[u8; 20]>) {
+        Self::merge(
+            &mut self.sha1,
+            &mut self.sha1_conflict,
+            value,
+            &mut self.problem,
+            "SHA-1",
+        );
+    }
+
     fn absorb(&mut self, other: Self) {
-        Self::merge(&mut self.md5, other.md5, &mut self.problem, "MD5");
-        Self::merge(&mut self.sha1, other.sha1, &mut self.problem, "SHA-1");
+        // D-788: a segment that found a conflict passes it on.
+        if other.md5_conflict {
+            self.md5 = None;
+            self.md5_conflict = true;
+        }
+        if other.sha1_conflict {
+            self.sha1 = None;
+            self.sha1_conflict = true;
+        }
+        self.merge_md5(other.md5);
+        self.merge_sha1(other.sha1);
         if let Some(problem) = other.problem {
             self.note_problem(problem);
         }
@@ -279,7 +321,7 @@ impl StoredHashes {
         };
         if stored_checksum_ok(&bytes, 32) {
             let md5 = fixed::<16>(&bytes, 0)?;
-            Self::merge(&mut self.md5, md5, &mut self.problem, "MD5");
+            self.merge_md5(md5);
         } else {
             self.note_problem(format!(
                 "the E01 hash section at byte {data_offset} fails its checksum"
@@ -297,8 +339,8 @@ impl StoredHashes {
         if stored_checksum_ok(&bytes, 76) {
             let md5 = fixed::<16>(&bytes, 0)?;
             let sha1 = fixed::<20>(&bytes, 16)?;
-            Self::merge(&mut self.md5, md5, &mut self.problem, "MD5");
-            Self::merge(&mut self.sha1, sha1, &mut self.problem, "SHA-1");
+            self.merge_md5(md5);
+            self.merge_sha1(sha1);
         } else {
             self.note_problem(format!(
                 "the E01 digest section at byte {data_offset} fails its checksum"
@@ -1003,6 +1045,13 @@ enum SegmentEnd {
 /// D-140: offset of the set identifier inside an `EnCase` `volume`/`data`
 /// section (libewf `ewf_volume.set_identifier`).
 const SET_ID_OFFSET: usize = 64;
+/// D-786: bytes of a section descriptor, which a section's size includes.
+const SECTION_DESCRIPTOR_LEN: u64 = 76;
+/// D-786: payload of the `EnCase` `volume`/`data`/`disk` layout.
+const ENCASE_VOLUME_LEN: u64 = 1052;
+/// D-786: the geometry fields every layout starts with: chunk count, sectors
+/// per chunk, bytes per sector and a 32-bit sector count.
+const SMART_GEOMETRY_LEN: u64 = 20;
 
 /// Geometry declared by a segment's `volume`, `data` or `disk` sections.
 #[derive(Default)]
@@ -1023,11 +1072,26 @@ impl Geometry {
         size: u64,
         seen: &mut Checksums,
     ) -> Result<()> {
-        let want = (size.min(1052) as usize).max(24);
+        // D-786: the section size counts the 76-byte descriptor, so the
+        // payload is what follows it, and only that is read. Its length
+        // chooses the layout, once, for every field below: the 1052-byte
+        // EnCase layout (64-bit sector count, set identifier, Adler-32) or
+        // the shorter SMART one (94 bytes, 32-bit sector count). A payload
+        // too short for the geometry is refused instead of read past.
+        let payload = size.saturating_sub(SECTION_DESCRIPTOR_LEN);
+        if payload < SMART_GEOMETRY_LEN {
+            bail!(
+                "EWF volume section at byte {data_offset} holds {payload} bytes, too few for \
+                 the media geometry"
+            );
+        }
+        let encase_layout = payload >= ENCASE_VOLUME_LEN;
+        let want =
+            usize::try_from(payload.min(ENCASE_VOLUME_LEN)).context("EWF volume section size")?;
         let data = read_vec_at(file, data_offset, want)?;
         // D-240: the 1052-byte EnCase payload ends in the Adler-32 of its
-        // first 1048 bytes. The section size counts the 76-byte descriptor.
-        if size >= 76 + 1052 && data.len() >= 1052 {
+        // first 1048 bytes.
+        if encase_layout {
             check_adler(&data, 1048, seen, || {
                 format!("EWF volume payload at byte {data_offset}")
             })?;
@@ -1049,7 +1113,7 @@ impl Geometry {
             }
             self.chunk_size = bytes;
         }
-        let sectors = if data.len() >= 24 {
+        let sectors = if encase_layout {
             le_u64(&data, 16, "EWF sector count")?
         } else {
             u64::from(le_u32(&data, 16, "EWF sector count")?)
@@ -1065,7 +1129,6 @@ impl Geometry {
         }
         // Only the 1052-byte `EnCase` layout carries a set identifier;
         // the 94-byte SMART `volume` keeps other fields there.
-        let encase_layout = size >= 1052;
         if let Some(id) = encase_layout
             .then(|| data.get(SET_ID_OFFSET..SET_ID_OFFSET + 16))
             .flatten()
@@ -1787,6 +1850,41 @@ mod tests {
 
     fn chunk(len: usize) -> Arc<Vec<u8>> {
         Arc::new(vec![0u8; len])
+    }
+
+    /// D-788: once two sections stored different hashes, a third section
+    /// that repeats one of them does not make it the stored hash again, in
+    /// one segment or across segments.
+    #[test]
+    fn d788_a_hash_repeated_after_a_conflict_is_not_kept() {
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let mut one = StoredHashes::default();
+        one.merge_md5(Some(a));
+        one.merge_md5(Some(b));
+        one.merge_md5(Some(a));
+        one.merge_sha1(Some([3u8; 20]));
+        assert_eq!(one.md5, None);
+        assert_eq!(one.sha1, Some([3u8; 20]));
+        assert!(one
+            .problem
+            .as_deref()
+            .is_some_and(|p| p.contains("two different MD5")));
+
+        let mut set = StoredHashes::default();
+        set.absorb(one.clone());
+        let mut later = StoredHashes::default();
+        later.merge_md5(Some(a));
+        set.absorb(later);
+        assert_eq!(set.md5, None, "a later segment brought the value back");
+        assert_eq!(set.sha1, Some([3u8; 20]));
+
+        let mut first = StoredHashes::default();
+        first.merge_md5(Some(a));
+        first.absorb(one);
+        assert_eq!(
+            first.md5, None,
+            "a conflicting segment kept the earlier value"
+        );
     }
 
     /// D-190 (B7): a duplicate insert of a cached chunk (two readers that

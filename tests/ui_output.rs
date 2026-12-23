@@ -574,6 +574,58 @@ fn display_flags_are_global_and_info_keeps_its_data_on_stdout() {
     assert!(out(&sig).contains("JPEG"));
 }
 
+/// D-780: `--json` output stays valid JSON when a path holds a character
+/// that reorders text or a C1/DEL control: those are written as JSON escapes,
+/// never raw and never as the terminal's `\xNN` / `\u{NNNN}` forms, which
+/// JSON does not have.
+#[cfg(unix)]
+#[test]
+fn d780_json_output_stays_valid_json_for_hostile_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = "disk\u{202e}gmi\u{85}\u{7f}";
+    let image = dir.path().join(format!("{hostile}.img"));
+    fs::write(&image, common::fat32_volume()).unwrap();
+    let image_arg = image.to_str().unwrap();
+    let copy = dir.path().join("copy.raw");
+    let scan_out = dir.path().join(format!("out{hostile}"));
+    let runs: [Vec<&str>; 3] = [
+        vec!["info", image_arg, "--json"],
+        vec!["image", image_arg, "-o", copy.to_str().unwrap(), "--json"],
+        vec![
+            "scan",
+            image_arg,
+            "-o",
+            scan_out.to_str().unwrap(),
+            "--mode",
+            "raw",
+            "--no-fs",
+            "--json",
+            "-q",
+        ],
+    ];
+    for args in runs {
+        let o = Command::new(bin()).args(&args).output().unwrap();
+        assert!(
+            o.status.code().is_some_and(|c| c == 0 || c == 3),
+            "{args:?}: {}",
+            err(&o)
+        );
+        let text = out(&o);
+        for c in ['\u{202e}', '\u{85}', '\u{7f}'] {
+            assert!(!text.contains(c), "{args:?} printed {c:?} raw: {text:?}");
+        }
+        let docs: Vec<serde_json::Value> = if args[0] == "scan" {
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l:?}: {e}")))
+                .collect()
+        } else {
+            vec![serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"))]
+        };
+        let all = docs.iter().map(ToString::to_string).collect::<String>();
+        assert!(all.contains("\u{202e}gmi\u{85}\u{7f}"), "{args:?}: {all}");
+    }
+}
+
 /// Remove ANSI colour/cursor sequences (`ESC [ ... letter`).
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

@@ -963,15 +963,31 @@ pub fn check_map_path(path: &Path, force: bool) -> Result<()> {
         ),
         _ => {}
     }
-    // Prove now that the directory takes a new file, not after hours of copying.
-    let probe = path
-        .parent()
-        .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
-    if probe {
-        let (temp, file) = create_private_temp(path)?;
-        drop(file);
-        let _ = std::fs::remove_file(&temp);
+    // D-787: a parent that is missing or is not a directory is refused here
+    // too; it used to skip the probe, so the copy ran to the end and only the
+    // map then failed.
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        match std::fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "the map path '{}' is inside '{}', which is not a directory",
+                path.display(),
+                dir.display()
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot use '{}', the directory of the map path",
+                        dir.display()
+                    )
+                })
+            }
+        }
     }
+    // Prove now that the directory takes a new file, not after hours of copying.
+    let (temp, file) = create_private_temp(path)?;
+    drop(file);
+    let _ = std::fs::remove_file(&temp);
     Ok(())
 }
 

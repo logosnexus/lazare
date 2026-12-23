@@ -524,7 +524,8 @@ EWF-E01 segment.
   the copied part is read back and must match its saved SHA-256, then it is
   compared with the source (16 sampled 1 MiB windows, or every byte with
   `--resume-check full`), and a source of another size, format or modification
-  time is refused. The finished image, its hashes and an E01's sections are
+  time is refused. Ranges the state records as unreadable must hold the zeroes
+  the copy wrote there, or the resume is refused. The finished image, its hashes and an E01's sections are
   the same as those of an uninterrupted copy. A run without `--resume` refuses
   to start over an interrupted copy unless `--force` is given, which discards
   it. A lock file keeps two runs from writing the same output. The saved

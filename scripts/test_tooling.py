@@ -425,6 +425,12 @@ class ReviewReproScenarioTest(TempDirTest):
         self.assertEqual(review_repro.x15_slow_median([1.0] * 5 + [1.2] * 4, times, times), "")
         self.assertNotEqual(review_repro.x15_slow_median([], [], []), "")
 
+    def test_d785_x18_second_run_leaves_detection_to_lazare(self) -> None:
+        args = review_repro.auto_x18_args(Path("lazare"), Path("x.img"), Path("o"), Path("r.json"))
+        for flag in ("--mode", "--no-fs", "--input-format"):
+            self.assertNotIn(flag, args)
+        self.assertIn("--json-report", args)
+
     def test_d676_x08_fixture_has_its_descriptor_where_the_header_says(self) -> None:
         if not hasattr(os, "wait4"):
             self.skipTest("X08 needs os.wait4")
@@ -544,6 +550,40 @@ class ImportableTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
+
+
+class HelperArgsTest(TempDirTest):
+    """D-783: the developer helpers parse their arguments with argparse."""
+
+    def run_helper(self, script: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts" / script), *args],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_d783_ntfs_history_eval_help_and_missing_arguments(self) -> None:
+        shown = self.run_helper("ntfs_history_eval.py", "--help")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("usage:", shown.stdout)
+        missing = self.run_helper("ntfs_history_eval.py")
+        self.assertEqual(missing.returncode, 2)
+        self.assertNotIn("Traceback", missing.stderr)
+        self.assertIn("required", missing.stderr)
+
+    def test_d783_ext4_fixture_payloads_help_writes_nothing(self) -> None:
+        shown = self.run_helper("ext4_fixture_payloads.py", "--help")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("usage:", shown.stdout)
+        self.assertEqual(list(self.root.iterdir()), [])
+        missing = self.run_helper("ext4_fixture_payloads.py")
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(list(self.root.iterdir()), [])
+        written = self.run_helper("ext4_fixture_payloads.py", "payload")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.assertTrue((self.root / "payload" / "keep.png").is_file())
 
 
 class MakeImagesTest(TempDirTest):

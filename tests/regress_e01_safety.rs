@@ -38,7 +38,7 @@ fn section(buf: &mut Vec<u8>, name: &[u8; 16], link: u64, data: &[u8]) {
     let mut desc = [0u8; 76];
     desc[..16].copy_from_slice(name);
     le64(&mut desc, 16, link);
-    le64(&mut desc, 24, data.len() as u64);
+    le64(&mut desc, 24, 76 + data.len() as u64);
     buf.extend_from_slice(&desc);
     buf.extend_from_slice(data);
 }
@@ -351,7 +351,7 @@ fn damaged_chunk_e01(dir: &Path) -> PathBuf {
     le64(&mut volume, 16, (data.len() / 512) as u64);
     out.extend_from_slice(&volume);
     let next = out.len() as u64;
-    patch(&mut out, volume_desc, next, 1052);
+    patch(&mut out, volume_desc, next, 76 + 1052);
 
     let sectors_desc = descriptor(&mut out, "sectors");
     let sectors_data = out.len();
@@ -630,4 +630,70 @@ fn d297_json_lines_are_printed_on_an_abort() {
             .any(|line| line.contains("\"event\":\"summary\"")),
         "stdout: {stdout}"
     );
+}
+
+/// D-786: an E01 of one compressed 4 KiB chunk whose `volume` section holds
+/// `volume` as its payload (the section size counts the descriptor too).
+fn e01_with_volume(dir: &Path, name: &str, volume: &[u8]) -> PathBuf {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&[0x5Au8; 4096]).unwrap();
+    let chunk = enc.finish().unwrap();
+    let off_chunk = 13 + 76 + volume.len();
+    let off_table = off_chunk + chunk.len();
+    let off_done = off_table + 76 + 28;
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"EVF\x09\x0d\x0a\xff\x00\x01\x00\x00\x00\x00");
+    le16(&mut buf, 9, 1);
+    le16(&mut buf, 11, 0);
+    section(&mut buf, &name16(b"volume"), off_table as u64, volume);
+    buf.extend_from_slice(&chunk);
+    let mut table = vec![0u8; 28];
+    le32(&mut table, 0, 1);
+    le32(&mut table, 24, 0x8000_0000 | off_chunk as u32);
+    section(&mut buf, &name16(b"table"), off_done as u64, &table);
+    section(&mut buf, &name16(b"done"), 0, &[]);
+    let path = dir.join(name);
+    fs::write(&path, &buf).unwrap();
+    path
+}
+
+/// D-786: the 94-byte SMART `volume` stores a 32-bit sector count; the
+/// bytes after it are other fields, not the high half of a 64-bit count.
+#[test]
+fn d786_a_smart_volume_reads_its_32_bit_sector_count() {
+    let dir = tmp_dir("d786_smart");
+    let mut volume = [0u8; 94];
+    le32(&mut volume, 4, 1);
+    le32(&mut volume, 8, 8);
+    le32(&mut volume, 12, 512);
+    le32(&mut volume, 16, 8);
+    volume[20..24].copy_from_slice(&[0xAA; 4]);
+    let path = e01_with_volume(&dir, "smart.E01", &volume);
+    let image = open_image(&path, InputFormat::E01).expect("open SMART E01");
+    assert_eq!(image.source.len(), 4096);
+    let mut out = vec![0u8; 16];
+    image.source.read_at(100, &mut out).unwrap();
+    assert!(out.iter().all(|b| *b == 0x5A));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// D-786: a `volume` section too short for the geometry is refused instead
+/// of being read past its end, into the next section's bytes.
+#[test]
+fn d786_a_volume_section_shorter_than_its_geometry_is_refused() {
+    let dir = tmp_dir("d786_short");
+    let mut volume = [0u8; 12];
+    le32(&mut volume, 8, 8);
+    let path = e01_with_volume(&dir, "short.E01", &volume);
+    let error = open_image(&path, InputFormat::E01)
+        .err()
+        .expect("a 12-byte volume payload opens");
+    let text = format!("{error:#}");
+    assert!(text.contains("too few for the media geometry"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
 }
