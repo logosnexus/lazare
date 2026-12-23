@@ -413,3 +413,52 @@ fn d700_fat32_with_mirroring_disabled_reads_the_active_copy() {
         info.details
     );
 }
+
+/// D-704 (review 2026-12-23, N13): the coverage map let the row that starts
+/// first win where volumes overlap (D-172 gave allocated rows priority only
+/// at an equal start), so a free row of the first volume covered the second
+/// volume's boot sector and FAT and was reported as free and scanned,
+/// although the scan plan leaves those bytes out. Allocated rows now win
+/// wherever they overlap a free row, and every scanned row is in the plan.
+#[test]
+fn d704_a_free_row_never_covers_another_volumes_allocated_bytes() {
+    let image = mbr_image(&[
+        (2048, 0x0C, &fat32_volume_sectors(4096)),
+        (4096, 0x0C, &fat32_volume_sectors(1024)),
+    ]);
+    let src = MemSource::new(image);
+    let set = fs::detect_all(&src, src.len()).unwrap();
+    assert_eq!(set.volumes.len(), 2, "{:?}", set.errors);
+    let (_, plan) = lazare::scan::plan_extents(
+        lazare::scan::ScanMode::Unallocated,
+        &set.volumes,
+        &[],
+        src.len(),
+    )
+    .unwrap();
+    let regions = set.regions_with_plan(fs::RegionPlanSpec {
+        selected: &set.volumes,
+        whole_image_scanned: false,
+        scans_free: true,
+        scans_allocated: false,
+        include_gaps: false,
+        scans_unknown: false,
+        plan: &plan,
+        max_regions: 0,
+    });
+    let second = &set.volumes[1];
+    let boot = second.offset;
+    let at_boot = regions
+        .iter()
+        .find(|r| r.offset <= boot && boot < r.offset + r.len)
+        .unwrap();
+    assert_eq!(at_boot.kind, RegionKind::Allocated, "{at_boot:?}");
+    assert!(!at_boot.scanned);
+    for region in regions.iter().filter(|r| r.scanned) {
+        assert!(
+            plan.iter()
+                .any(|e| e.offset <= region.offset && region.offset + region.len <= e.end()),
+            "{region:?} is reported scanned but is not in the plan {plan:?}"
+        );
+    }
+}

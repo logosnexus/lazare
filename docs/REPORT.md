@@ -877,8 +877,11 @@ added.
 creates scanner work. A supported volume contributes its merged free extents
 and the allocated complement inside that volume; gaps and unsupported
 partitions contribute their own extents. The rows are sorted, disjoint and
-cover the whole logical image. Holes left by malformed partition metadata are
-filled with unscanned gap rows. `info --json` uses the same builder, so a
+cover the whole logical image. Where malformed partition metadata makes
+volumes overlap, a volume's allocated row keeps the shared bytes, then a free
+row, then a gap or unsupported partition, so a free row never claims bytes
+another volume allocates (the scan plan leaves those out too). Holes left by
+malformed partition metadata are filled with unscanned gap rows. `info --json` uses the same builder, so a
 standalone FAT32 volume reports its real free extents rather than the whole
 volume.
 
