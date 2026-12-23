@@ -59,13 +59,18 @@ carved, how it was validated and what was not scanned.
   superblocks when the primary one is wiped.
 - **Forensic containers and devices.** Reads raw/dd, split raw (`.001`),
   EnCase E01 segment sets, VHD, VMDK, stdin and physical devices, and
-  `lazare image` writes raw or E01 copies with a map of unreadable ranges.
+  `lazare image` writes raw or E01 copies with a map of unreadable ranges,
+  continues an interrupted copy with `--resume` and checks the MD5 and SHA-1
+  an E01 stores.
 - **Evidence you can defend.** The source is opened read-only, outputs are
   verified by SHA-256 before they are published, and reports carry the command
   line, tool version, commit, coverage map, warnings and per-file validity.
 - **Built for real images.** Parallel extent scanning, bounded memory, output
   and time budgets, cooperative Ctrl-C with a partial report, and resumable
   header discovery.
+- **Your own signatures.** `--signatures FILE` adds header/footer definitions
+  for formats Lazare does not parse, and `lazare signatures` checks the file
+  first ([example](docs/examples/signatures.toml)).
 - **Honest about results.** Exit code 3 means "finished but incomplete", and
   `validity` separates *structurally intact* from *content verified*.
 - **Opt-in depth when you need it:** `--repair` for truncated files,
@@ -141,11 +146,12 @@ lazare scan evidence.img -o recovered \
 ```
 
 **3. Review and verify.** Read `warnings[]` and `files[]` in the report, then
-check the carved files against the manifest.
+check the carved files against the manifest and the report. `lazare verify`
+exits 0 when every file matches and 5 when one is missing or changed.
 
 ```bash
 jq '.stats, .warnings' report.json
-(cd recovered && sha256sum -c SHA256SUMS)
+lazare verify recovered --report report.json
 ```
 
 Recovered files are named by sequence, type and byte offset in the image, for
@@ -167,9 +173,14 @@ recovery.
 | Recover deleted file names, sizes and times | `lazare scan disk.img -o out --recover metadata --json-report report.json` |
 | Build a visual review page | `lazare scan disk.img -o out --html-report review.html` |
 | Copy a disk or image to E01 | `lazare image /dev/sdb -o evidence.E01 --map evidence.map.json` |
+| Continue an interrupted copy | `lazare image /dev/sdb -o evidence.E01 --map evidence.map.json --resume` |
+| Check the hashes an E01 stores | `lazare image case.E01 --hash-only` |
+| Carve your own formats too | `lazare scan disk.img -o out --signatures my-signatures.toml` |
+| Check carved files later | `lazare verify out --report report.json --strict` |
 | Record case details in the report | `lazare scan disk.img -o out --case-number 2026-041 --examiner "J. Doe"` |
 | Keep a case's options in one file | `lazare --config case.toml scan disk.img -o out` ([example](docs/examples/lazare.toml)) |
 | List signatures and validators | `lazare signatures` |
+| Print shell completions or write the man pages | `lazare completions bash`, `lazare man --output ~/.local/share/man/man1` |
 
 Every command, option and exit code is described in the
 [user guide](docs/USAGE.md).

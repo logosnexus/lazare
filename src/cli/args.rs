@@ -48,9 +48,10 @@ use std::path::PathBuf;
     version,
     about = "Multi-format header/footer file carver for JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR with FAT, exFAT, NTFS, ext2/3/4 and XFS awareness",
     long_about = "Lazare recovers deleted JPEG, PNG, PDF, Word DOCX, Excel XLSX,\n\
-PowerPoint PPTX, SQLite, MP4, ZIP and RAR files from raw disk images. All\n\
-supported signatures are scanned by default; --types narrows the set. It\n\
-combines signature carving (header/footer) with structural validation and,\n\
+PowerPoint PPTX, SQLite, MP4, ZIP and RAR files from disk images (raw, E01,\n\
+VHD, VMDK) and devices. All supported signatures are scanned by default;\n\
+--types narrows the set and --signatures adds your own. It combines\n\
+signature carving (header/footer) with structural validation and,\n\
 for FAT12/16/32, exFAT, NTFS, ext2/3/4 and XFS, restricts scanning to\n\
 unallocated clusters reported by the filesystem allocation metadata (FAT,\n\
 exFAT bitmap, $Bitmap, the ext block bitmaps or the XFS free-space trees).",
@@ -407,7 +408,7 @@ pub(super) struct ScanArgs {
     pub(super) no_gaps: bool,
 
     // ---- Find ------------------------------------------------------------
-    /// File types to look for, comma-separated [default: all]
+    /// File types to look for, comma-separated [default: every type]
     #[arg(
         help_heading = "Find",
         display_order = 300,

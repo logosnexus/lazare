@@ -218,6 +218,27 @@ A supported filesystem is reported with its partition offset, cluster geometry
 and free extents. An unsupported or unparsable image still scans with `raw`
 when that mode is selected, but `info` will say what was detected.
 
+### Shell completions and manual pages
+
+The archives and packages hold only the binary and its documents; the binary
+prints its own completion scripts and manual pages. For bash, zsh, fish,
+PowerShell or Elvish:
+
+```bash
+lazare completions bash > ~/.local/share/bash-completion/completions/lazare
+lazare completions zsh > "${fpath[1]}/_lazare"
+lazare completions fish > ~/.config/fish/completions/lazare.fish
+```
+
+`lazare man` prints `lazare(1)`; `--output DIR` writes every page, one per
+command, into an existing directory:
+
+```bash
+mkdir -p ~/.local/share/man/man1
+lazare man --output ~/.local/share/man/man1
+man lazare-scan
+```
+
 ## 5. Build from source
 
 Lazare requires Rust 1.88 or newer (MSRV). The repository's

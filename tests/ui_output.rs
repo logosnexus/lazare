@@ -1172,7 +1172,10 @@ fn a_utf8_terminal_gets_the_window_banner_and_the_designed_layout() {
         rows[bottom + 2].starts_with(&format!("    v{}", env!("CARGO_PKG_VERSION"))),
         "{text}"
     );
-    assert!(rows[bottom + 2].ends_with("FAT/exFAT · NTFS"), "{text}");
+    assert!(
+        rows[bottom + 2].ends_with("FAT/exFAT · NTFS · ext · XFS"),
+        "{text}"
+    );
     assert_eq!(
         rows[bottom + 5],
         "For authorized forensic and educational use only. Always work on a copy."

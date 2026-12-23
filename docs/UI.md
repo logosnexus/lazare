@@ -238,11 +238,12 @@ rows, yellow the disclaimer, which is wrapped to the width rather than cut:
 
 └── 0x0000D133 ───────────────────────────────── FF D9 ──┘
     Lazare, veni foras                    multi-format
-    v0.1.0                            FAT/exFAT · NTFS
+    v0.1.0                FAT/exFAT · NTFS · ext · XFS
 ```
 
 The design's last row said `FAT32 · NTFS`; the filesystem detection also
-reads FAT12/16 and exFAT, so the banner says so. A
+reads FAT12/16, exFAT, ext2/3/4 and XFS, so the banner says so (`ext` names the
+ext2/3/4 family, to fit the row beside a long version string). A
 scan with no `--types` covers every supported signature, so the format row
 says `multi-format` instead of listing three; the exact set appears under
 `Signatures` in the run configuration and in `lazare signatures`. Every
@@ -296,7 +297,7 @@ On a UTF-8 terminal 100 columns wide:
 
 └── 0x0000D133 ───────────────────────────────── FF D9 ──┘
     Lazare, veni foras                    multi-format
-    v0.1.0                            FAT/exFAT · NTFS
+    v0.1.0                FAT/exFAT · NTFS · ext · XFS
 
 
 For authorized forensic and educational use only. Always work on a copy.

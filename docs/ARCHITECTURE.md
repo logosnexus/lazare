@@ -14,8 +14,9 @@ The decisions *why* are in [`DECISIONS.md`](DECISIONS.md).
         ▼           ▼                   ▼
    fs::detect*   scan::run_scan      report::write_*
    (partition,   (find candidates →  (JSON schema 2 / 1,
-    FAT/exFAT/NTFS, validate → filter → CSV, atomic write)
-    free extent)  write files → report)
+    FAT/exFAT/    validate → filter → CSV, atomic write)
+    NTFS/ext/XFS, write files → report)
+    free extent)
 ```
 
 The source layer is selected once by `open_image()` in `src/image.rs`; the
@@ -37,7 +38,8 @@ according to the degree of completeness of the evidence.
 |---|---|
 | `src/lib.rs` | Library crate; `#![forbid(unsafe_code)]`; exports all public modules. |
 | `src/main.rs` | Thin `main()`: calls `cli::run()`, maps `Err` → exit 1, prints error messages. |
-| `src/cli.rs` | clap arguments (`info`, `scan`, `image`, `signatures`), maps selection → `ScanOptions`, generates coded warnings, decides the exit code. `src/cli/image_cmd.rs` holds `lazare image` (D-132). |
+| `src/cli.rs`, `src/cli/args.rs` | clap arguments (`info`, `scan`, `image`, `signatures`, `verify`, `completions`, `man`) in `args.rs`; `cli.rs` maps selection → `ScanOptions`, generates coded warnings, decides the exit code. `src/cli/image_cmd.rs` holds `lazare image` (D-132). |
+| `src/cli/{config,legacy,tools_cmd}.rs` | `--config FILE` (D-158); the old `scan` option names, rewritten before parsing (D-157); `lazare verify` (D-414), `lazare completions` and `lazare man` (D-416). |
 | `src/io.rs` | `trait ImageSource { len, read_at }`; `RawFile` (pread by offset, no pointer sharing between threads); `sha256_source` for `--hash-image`. |
 | `src/image/*` | Read-only B-04 sources: concatenated raw segments, classic EWF-E01, fixed/dynamic VHD, flat/sparse VMDK and a stdin spool; `open_image()`/``InputFormat`` selection and `SourceIdentity` for change detection. |
 | `src/util.rs` | `Extent` (offset+len) + addition/subtraction/merge/complement with overflow checking; `parse_size`, `human_size`, `file_identity`. |
@@ -51,6 +53,7 @@ according to the degree of completeness of the evidence.
 | `src/signatures/pdf_validate.rs` | Bounded structural PDF validation for `--validate decode`: cross-reference graph, trailer, object headers and catalog chain. |
 | `src/signatures/repair.rs`, `src/signatures/repair_image.rs` | `--repair`: repair planning and revalidation (PDF xref/trailer rebuild, ZIP directory) and validated PNG/JPEG crops; a file is labelled `repaired` only after the rebuilt bytes pass the deep validator. |
 | `src/signatures/{zip,sqlite}.rs` | DOCX/XLSX/PPTX, plain ZIP and SQLite (D-137, D-142; default set since D-141): ZIP local entries, central directory and OOXML main part (with a repair that rebuilds the directory from verified entries); the SQLite header, page count and a decode walk that accounts for every page. |
+| `src/signatures/custom.rs`, `src/scan/custom.rs` | User-defined signatures from `--signatures FILE` (D-410, D-411): the TOML definitions and their limits, and the pass that carves them over the same planned extents after the built-in carve. |
 | `src/signatures/{mp4,rar}.rs` | MP4 and RAR (D-142): the MP4 top-level box walk, `moov` tracks and a decode check of sample tables and NAL lengths; the RAR 4/5 block walk with header CRCs and a CRC-32 check of stored files. |
 | `src/scan.rs` | Orchestration (`run_scan`, `partial_report`) of the pipeline: extent → find header (memmem, with boundary overlap) → structure validation → filter (min-score/size/dedupe/nested) → write files → `ScanReport` (D-145, LZ-13: one submodule per stage; public items keep their `scan::` paths). |
 | `src/scan/{options,budget,model}.rs` | `ScanOptions` and the default limits; the time, work and memory budgets; the report data model (`ScanReport`, `CarvedFile`, `Warning`, `ToolInfo`). |
@@ -59,19 +62,26 @@ according to the degree of completeness of the evidence.
 | `src/scan/fragments/` | B-06 fragment recovery: `src/scan/fragments.rs` orchestration and fuzz entry points, `gap.rs` footers and gap evidence, `joins.rs` join candidates and the PNG CRC oracle, `head.rs` head validation and `try_fragment_join`, `kinds.rs` what B-06 knows about each file type (D-152): how its end is found and what a stitch has to show. |
 | `src/scan/{filter,output,metadata,summary}.rs` | Post-filter (suppression, warnings); file writing, `--sync`, output limit and manifest; the deleted-metadata pass; console summary through `crate::ui`. Unit tests of the scan module are in `src/scan/tests/`. |
 | `src/scan/interrupt.rs` | Cooperative Ctrl-C state for one scan: the first interrupt stops after the current work and writes a partial report. |
+| `src/scan/reassemble.rs`, `src/scan/reassemble/*` | `--recover index` (D-156): an MP4, ZIP family or SQLite file followed through any number of pieces by its own index. |
+| `src/scan/prob_images.rs`, `src/scan/prob_images/*` | `--recover images` (D-155, experimental): probabilistic reassembly of JPEG and PNG files in many fragments. |
+| `src/fs/ntfs/{history,logfile,usn,vss}.rs` | `--recover ntfs-history` (D-153): `$LogFile`, the USN journal and volume shadow copies as sources for deleted records whose `$MFT` record was reused. |
 | `src/scan/png_chain.rs` | `--fragment-max-pieces` (D-131): chained PNG chunk-CRC assembly of three to eight pieces, called from B-06's `recover_fragments`. |
 | `src/session.rs` | `--save-session` / `--resume` (D-130): the discovery result as an untrusted JSON file with an image fingerprint. |
 | `src/html/*` | `--html-report` (D-129): self-contained page, bounded EXIF reader, thumbnails. |
 | `src/image/free_stream.rs` | `--recover free-stream`: a read-only logical stream over one volume's free extents that never reads an allocated byte. |
 | `src/cli/image_cmd.rs` | Option parsing and reporting for `lazare image`; the copy itself lives in `src/imaging.rs`. |
 | `src/imaging.rs` | `lazare image` (D-132): chunked copy with a temporary file, SHA-256, the unreadable-range map and the same-file refusals; raw or E01 output (D-138). |
+| `src/imaging/resume.rs` | `lazare image --resume` (D-440 to D-445): the `.lazare-partial` copy, its checkpoints and the check of the copied part against the source. |
+| `src/device_guard.rs` | Refuses carved files, reports and logs on the disk being recovered (D-161). |
 | `src/ewf_write.rs` | EWF-E01 writer (D-138): one segment, `header2`/`header`, `volume`, `sectors`/`table`/`table2` groups of up to 16 375 chunks compressed in parallel, `data`, `error2`, MD5 `hash`, `done`. |
 | `src/ui/*` | Terminal presentation: banner, log lines, progress, findings, tables and footer on stderr through one renderer thread; the engine never prints (see [`UI.md`](UI.md)). |
 | `src/report.rs` | JSON, NDJSON and CSV writers for the `ScanReport` model of `src/scan/model.rs`; atomic write (temp + rename, following `--sync`); schema 1 = schema 2 without the v2 fields (`strip_v2_fields`). |
 
 ## 3. Invariants
 
-1. **The source image is opened read-only.** All write paths are inside the `-o` directory.
+1. **The source image is opened read-only.** Carved files are written only
+   below `-o`; reports, logs, sessions and maps go to the paths given, and
+   output on the source (or, by default, on its device) is refused.
 2. **Reads are bounded by the extent.** A candidate never reads past the end of
    its containing extent — this is the basis for `unallocated` not touching
    allocated data.
@@ -81,9 +91,10 @@ according to the degree of completeness of the evidence.
    `src/signatures/*` deny `unwrap_used`/`expect_used`/`indexing_slicing`;
    corrupt data returns `Err` (caught and turned into a fallback/warning) or
    is discarded at the filtering step.
-4. **Allocation derived from the image is capped:** `--max-memory` is a hard
-   budget checked before carve-buffer allocation/growth and before retaining
-   each carved or stitched result; `--max-candidates` and `--time-budget` bound
+4. **Allocation derived from the image is capped:** `--max-memory` is one
+   pool: the container index and cache, the volume maps and the scan plan are
+   taken off it first, and the rest bounds discovery, carve, join, reassembly,
+   metadata and write buffers; `--max-candidates` and `--time-budget` bound
    work; `--max-size`/`--max-truncated-size` and chunk sizing cap per-candidate
    and scan buffers. All offset/length operations use checked/saturating
    arithmetic. Decode validation reserves a best-effort temporary budget. PNG
@@ -115,6 +126,9 @@ according to the degree of completeness of the evidence.
 - Completed but evidence was missed (coded warnings `*_NOT_SCANNED`,
   `IMAGE_MODIFIED`, `FS_DETECTION_FAILED`, `VOLUME_PARSE_FAILED`…) → **exit 3**
   (`Warning::incomplete()` in `src/scan/model.rs`).
+- A hash that does not match → **exit 5**: `lazare verify` (a carved file
+  missing, changed or, with `--strict`, unlisted) and `lazare image` (the data
+  differs from the MD5 or SHA-1 an E01 source stores).
 - Interrupted (SIGINT/Ctrl-C) → **exit 4** after an atomic partial report with
   `interrupted: true` and `INTERRUPTED`; a second signal exits **130** (H-28).
 - Informational warning (`RAW_SCANS_ALLOCATED`) does not change the exit code (D-20).
@@ -138,11 +152,13 @@ according to the degree of completeness of the evidence.
   footer, validation), wire it into `analyze`/`validate_deep`, give
   `plausible_header` in `src/scan/candidates.rs` a cheap check, and add a
   fixture, a CLI contract test and a fuzz target.
-- **Adding a filesystem:** write `looks_like_<fs>()` and
-  `parse(&VolumeCtx, &boot)` in `src/fs/<fs>.rs` returning `FsInfo`
-  (requires `free_extents` + `length` so `regions[]` tiles the image
-  completely), and register it in `fs::probe` (and `fs::probe_backup` if the
-  format keeps a backup boot sector).
+- **Adding a filesystem:** in `src/fs/<fs>.rs`, return an `FsInfo` (it
+  needs `free_extents` + `length` so `regions[]` tiles the image completely)
+  from one of two shapes: a boot-sector probe, `looks_like_<fs>()` and
+  `parse(&VolumeCtx, &boot)` (FAT, exFAT, NTFS), or a superblock probe at an
+  offset, `looks_like(source, offset, len)`, `superblock_valid(&ctx)` and
+  `parse(&ctx)` (ext, XFS). Register it in `fs::probe`, and in
+  `fs::probe_backup` if the format keeps a backup boot sector or superblock.
 - **New data source:** implement `ImageSource`; the filesystem and scan pipeline
   are unchanged. `src/image/` holds the B-04 read-only sources (split raw,
   classic E01, fixed/dynamic VHD, flat/sparse VMDK and a stdin spool), selected

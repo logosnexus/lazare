@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The window banner's filesystem row reads `FAT/exFAT · NTFS · ext · XFS`,
+  and the README banner lists ext2/3/4 and XFS.
+- `lazare --help` says that disk images (raw, E01, VHD, VMDK) and devices are
+  read and names `--signatures`; the `--types` help says `[default: every type]`.
+
 ## [0.1.0] — 2026-12-23
 
 First public version, *Lazare, veni foras*.
