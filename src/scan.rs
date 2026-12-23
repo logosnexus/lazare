@@ -9,10 +9,10 @@ use crate::io::{read_exact_at, ImageSource, RegionLog, UnreadableRegion};
 use crate::signatures::png::png_split_chunk_crc_ok;
 use crate::signatures::png::{png_chunk_header_plausible, png_first_crc_gap, PngCrcGap};
 use crate::signatures::{
-    analyze_with_limits, analyze_with_limits_meter, base_validity_checks, build_plan,
-    validate_deep_detail, validate_deep_detail_meter, validate_repair, Analysis, FileType, Need,
-    PdfEofMode, RepairError, RepairPlan, Status, ValidatedRepair, Validation, ValidationCheck,
-    ValidationDetail, ValidationLimits, ValidationMode, Validity, WorkMeter,
+    analyze_with_limits_meter, base_validity_checks, build_plan, validate_deep_detail_meter,
+    validate_repair, Analysis, FileType, Need, PdfEofMode, RepairError, RepairPlan, Status,
+    ValidatedRepair, Validation, ValidationCheck, ValidationDetail, ValidationLimits,
+    ValidationMode, Validity, WorkMeter,
 };
 use crate::util::{
     complement_extents, create_private_temp, hex, human_size, merge_extents, publish_file,
@@ -234,7 +234,9 @@ struct CarvedData {
     /// The output is a PNG/JPEG crop repair. D-310: its bytes are not kept;
     /// the write stage rebuilds them from the source prefix (the repair is
     /// deterministic) and the recorded digest proves the rebuild matches.
-    crop_repair: bool,
+    /// D-741 (review N16): the limits it was built under, so the rebuild
+    /// uses the same ones and not the smaller pool left at write time.
+    crop_repair: Option<ValidationLimits>,
     /// Row coverage of a successful crop repair.
     recovered_rows: Option<u32>,
     total_rows: Option<u32>,
@@ -451,8 +453,16 @@ fn apply_unreadable_regions(
                     region.offset, region.len
                 );
                 data.validation = Validation::Partial;
-                data.validity =
-                    Validity::from_legacy(data.validation, data.analysis.status(data.repaired));
+                // D-743 (review N18): a repaired row keeps `repaired` from
+                // its status, but its bytes now fail this check, so it is
+                // labelled as a complete row that fails one: `suspect`.
+                data.validity = match Validity::from_legacy(
+                    data.validation,
+                    data.analysis.status(data.repaired),
+                ) {
+                    Validity::Repaired => Validity::Suspect,
+                    other => other,
+                };
                 data.validated_bytes = 0;
                 data.validation_checks.push(ValidationCheck::new(
                     "overlaps_unreadable_region",
@@ -775,7 +785,8 @@ pub fn run_scan(
         &mut warnings,
     )?;
     let mut stats = ScanStats::for_plan(&plan, candidates.len());
-    let mut records = HeldCharge::new(&budget);
+    // D-740 (review N5): the kept records leave the write buffer free.
+    let mut records = HeldCharge::keeping(&budget, WRITE_BUF_LEN);
     let (outcomes, budget) = carve_candidates(
         source,
         &candidates,

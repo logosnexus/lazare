@@ -48,7 +48,10 @@ fn type_row(report: &ScanReport, kind: FileType) -> Option<crate::ui::TypeRow> {
         suspect: count(Validity::Suspect),
         partial: count(Validity::Partial),
         repaired: count(Validity::Repaired),
-        bytes: files.iter().map(|f| f.size).sum(),
+        // D-744 (review N19): a metadata row's size is the declared size a
+        // crafted image controls; a plain sum overflows (and panics with
+        // overflow checks on) before the reports are written.
+        bytes: total_size(files.iter().copied()),
     })
 }
 
@@ -123,7 +126,7 @@ fn footer_rows(report: &ScanReport) -> Vec<crate::ui::Row> {
     if !filtered.is_empty() {
         rows.push(Row::new("Filtered", filtered.join(" ")));
     }
-    let bytes: u64 = report.files.iter().map(|f| f.size).sum();
+    let bytes = total_size(report.files.iter());
     let recovered = Row::new(
         "Recovered",
         format!("{} file(s), {}", report.files.len(), human_size(bytes)),
@@ -159,4 +162,9 @@ pub fn print_summary(report: &ScanReport) {
 pub fn announce_remaining_findings(report: &ScanReport) {
     let all: Vec<crate::ui::Finding> = report.files.iter().map(ui_finding).collect();
     crate::ui::findings_not_shown(&all);
+}
+
+/// D-744 (review N19): the bytes of `files`, saturating at `u64::MAX`.
+pub(super) fn total_size<'a>(files: impl Iterator<Item = &'a CarvedFile>) -> u64 {
+    files.fold(0u64, |sum, file| sum.saturating_add(file.size))
 }

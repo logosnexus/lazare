@@ -223,7 +223,10 @@ impl MemoryBudget {
     }
 
     /// D-309: charge `bytes` for the rest of the scan if they fit now.
-    fn try_pin(&self, bytes: u64, what: &str) -> Result<bool> {
+    ///
+    /// D-740: `floor` bytes of the pool must stay free after the pin, so a
+    /// later stage that has to reserve them (the write buffer) still can.
+    fn try_pin(&self, bytes: u64, floor: u64, what: &str) -> Result<bool> {
         let mut used = self
             .used
             .lock()
@@ -231,7 +234,7 @@ impl MemoryBudget {
         let Some(next) = used.checked_add(bytes) else {
             bail!("{what} would overflow the --max-memory accounting");
         };
-        if next > self.limit {
+        if next > self.limit.saturating_sub(floor) {
             return Ok(false);
         }
         *used = next;
@@ -508,13 +511,24 @@ impl FixedCharge {
 pub(super) struct HeldCharge {
     budget: Arc<MemoryBudget>,
     bytes: u64,
+    /// D-740: pool bytes this charge never grows into.
+    floor: u64,
 }
 
 impl HeldCharge {
     pub(super) fn new(budget: &Arc<MemoryBudget>) -> Self {
+        Self::keeping(budget, 0)
+    }
+
+    /// D-740 (review N5): a charge that leaves `floor` bytes of the pool
+    /// free whatever it holds. The kept records use it so that the write
+    /// stage can always reserve its buffer: a pin that took the whole pool
+    /// made that reservation fail and the run end with no report.
+    pub(super) fn keeping(budget: &Arc<MemoryBudget>, floor: u64) -> Self {
         Self {
             budget: Arc::clone(budget),
             bytes: 0,
+            floor,
         }
     }
 
@@ -525,7 +539,7 @@ impl HeldCharge {
     /// Grow the charge by `bytes` if that fits now; `Ok(false)` leaves it
     /// unchanged.
     pub(super) fn try_grow(&mut self, bytes: u64, what: &str) -> Result<bool> {
-        if !self.budget.try_pin(bytes, what)? {
+        if !self.budget.try_pin(bytes, self.floor, what)? {
             return Ok(false);
         }
         self.bytes = self.bytes.saturating_add(bytes);
