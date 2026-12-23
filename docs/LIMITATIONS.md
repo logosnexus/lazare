@@ -25,7 +25,8 @@ behind it where one exists.
   can only be carved. A deletion made with `debugfs` keeps the map and is
   read from the inode table. Through a backup superblock, a group whose only
   descriptor is the stale backup and says the group was never used counts as
-  in use. A bigalloc volume whose primary superblock is lost is not read
+  in use, and its inode table is searched for deleted files only as far as
+  that backup says it was used. A bigalloc volume whose primary superblock is lost is not read
   through a backup, since only the group sizes of volumes without clusters
   are looked for. A journal whose replay stops early (a deadline, the
   transaction limit, the read budget, or the memory it may keep for block
