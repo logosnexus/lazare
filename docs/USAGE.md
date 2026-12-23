@@ -200,7 +200,8 @@ raw; its regions carry `may_contain_allocated: true`.
 
 When a volume parses but its allocation map cannot be used (an NTFS `$Bitmap`
 or exFAT allocation bitmap that is too short, or that marks the volume's own
-metadata as free, as a zeroed map does), the volume is kept and no cluster in
+metadata as free, as a zeroed map does, or FAT copies that disagree about
+which clusters are in use), the volume is kept and no cluster in
 it is counted as free. `info` and `scan` say so with
 `VOLUME_ALLOCATION_UNKNOWN` and exit 3. `--mode auto` then scans the whole
 volume, live files included, and its region carries

@@ -51,7 +51,7 @@ extents:
 
 | Filesystem | Allocation source |
 |---|---|
-| FAT12, FAT16, FAT32 | The first FAT copy: clusters with entry `0` are free; bad clusters are skipped. |
+| FAT12, FAT16, FAT32 | The FAT: clusters with entry `0` are free; bad clusters are skipped. The first copy that looks like a FAT is used and every other copy is compared with it; copies that disagree leave the volume's allocation unknown. With FAT32 mirroring turned off, only the active copy is read. |
 | exFAT | The allocation bitmap. |
 | NTFS | `$MFT` record 6 (`$Bitmap`), found through the `$MFT` runlist with update-sequence fixups, including runs stored in `$ATTRIBUTE_LIST` extension records. |
 | ext2, ext3, ext4 | The block bitmap of each block group, after the committed blocks of an internal journal are applied; a group marked `BLOCK_UNINIT` gets the bitmap the kernel would compute. |
