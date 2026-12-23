@@ -164,8 +164,11 @@ const WINDOW_TAGLINE: &str = "Lazare, veni foras";
 const WINDOW_FORMATS: &str = "multi-format";
 
 /// The filesystems it reads, flush right on the second row. The design said
-/// `FAT32 · NTFS`; since D-133 detection also covers FAT12/16 and `exFAT`.
-const WINDOW_FILESYSTEMS: &str = "FAT/exFAT · NTFS";
+/// `FAT32 · NTFS`; since D-133 detection also covers FAT12/16 and `exFAT`,
+/// and since D-370 and the XFS reader ext2/3/4 and XFS (D-791). `ext` names
+/// the ext2/3/4 family: the row has room for 28 columns next to the longest
+/// version a test allows.
+const WINDOW_FILESYSTEMS: &str = "FAT/exFAT · NTFS · ext · XFS";
 
 /// `┌── FF D8 FF ──── 0x0000A000 ──┐`: the top of the carving window.
 fn window_top() -> BannerLine {
@@ -389,7 +392,10 @@ mod tests {
         assert!(first.starts_with("    Lazare, veni foras"), "{first:?}");
         assert!(first.ends_with("multi-format"), "{first:?}");
         assert!(second.starts_with("    v9.8.7"), "{second:?}");
-        assert!(second.ends_with("FAT/exFAT \u{b7} NTFS"), "{second:?}");
+        assert!(
+            second.ends_with("FAT/exFAT \u{b7} NTFS \u{b7} ext \u{b7} XFS"),
+            "{second:?}"
+        );
         assert_eq!(
             first.chars().count(),
             second.chars().count(),

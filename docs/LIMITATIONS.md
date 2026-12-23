@@ -195,6 +195,12 @@ behind it where one exists.
 - **Repair.** Interlaced PNG, progressive or non-interleaved JPEG and
   restart-interval JPEG cannot be repaired and stay `partial`, and so do cut
   SQLite, MP4 and RAR files.
+- **Custom signatures.** A `--signatures` carve is one contiguous run from
+  the header to the first footer after it, or a prefix cut at `max-size`.
+  Nothing inside it is parsed, so it is `structural` at best and `partial`
+  without its footer, never `verified`, and fragment recovery does not apply
+  to it. A definition file holds at most 64 definitions in 1 MiB; headers and
+  footers are 2 to 64 bytes and `header-offset` is at most 4096.
 - **Old versions in free space.** Unallocated space can hold several old
   copies of the same file. The benchmark images are freshly created, so this
   is not fully represented there.

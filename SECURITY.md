@@ -55,9 +55,10 @@ whether you have already disclosed it publicly.
   deny `unwrap_used`/`expect_used`/`indexing_slicing`; corrupt-data errors
   return `Err` or are filtered out rather than crashing the process.
 - **Image-derived memory limits:** every allocation derived from image data is
-  bounded by `--max-memory` / `--max-size` / `--max-truncated-size`, except
-  the FAT tables kept from volume detection for the metadata pass, which have
-  a cap of their own of 1 GiB across all volumes.
+  bounded by `--max-memory` / `--max-size` / `--max-truncated-size`. The FAT
+  tables kept from volume detection for the metadata pass count against
+  `--max-memory` too, and also have a cap of their own of 1 GiB across all
+  volumes. Decode working memory is bounded by `--max-validator-memory`.
 - Fuzzing: every parser has a cargo-fuzz target (32 targets, the `[[bin]]`
   entries of `fuzz/Cargo.toml`). CI fuzzes each
   for 60 s on every push and pull request and for 10 minutes nightly, keeping

@@ -2,7 +2,7 @@
 
 This tutorial recovers deleted files from a disk image and verifies the result.
 It is written for Lazare 0.1.0 on Linux. On Windows, use the executable path in
-place of `lazare` and PowerShell equivalents for `sha256sum` and `jq`.
+place of `lazare` and a PowerShell equivalent for `jq`.
 
 > **Work on a copy.** Lazare opens images read-only, but the safest workflow is
 > still a verified copy. Never scan the only copy of an exhibit, and record the
@@ -132,7 +132,17 @@ Interpret the fields carefully:
 
 ## Step 5: Verify the output
 
-With `--manifest`, Lazare writes `SHA256SUMS` in the output directory:
+With `--manifest`, Lazare writes `SHA256SUMS` in the output directory.
+`lazare verify` hashes every carved file again and compares it with the
+manifest and the report, on every platform:
+
+```bash
+lazare verify /work/recovered --report /work/recovered-report.json
+```
+
+It exits 0 when every file matches, and 5 when a file is missing or its hash
+differs; `--strict` also flags files that neither lists. On Linux and macOS
+`sha256sum -c` gives the same answer for the manifest alone:
 
 ```bash
 (cd /work/recovered && sha256sum -c SHA256SUMS)

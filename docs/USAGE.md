@@ -97,7 +97,8 @@ it cannot ask), it does not refuse the run; it prints a
 When a byte range cannot be read, `--on-read-error zero-fill` (the default)
 substitutes zeroes and records the range in `unreadable_regions[]`;
 `--on-read-error skip` records it the same way and drops the candidates that
-need those bytes; `--on-read-error abort` stops instead.
+need those bytes; `--on-read-error abort` stops instead. `skip` applies to
+`scan` and `info`; `lazare image` takes `zero-fill` or `abort`.
 
 ## `lazare info`: inspect an image
 
@@ -132,8 +133,8 @@ Regions:
   free        offset=208896       len=8179712 (7.80 MiB) scanned=yes
 ```
 
-If `info` reports an unsupported filesystem, a scan can still run in `raw`
-mode. An unsupported filesystem does not mean there are no deleted files; it
+If `info` finds no supported filesystem or partition table, it says so and
+exits 1; a scan can still run in `raw` mode. An unsupported filesystem does not mean there are no deleted files; it
 means Lazare cannot use allocation metadata to limit the scan.
 
 ## `lazare scan`: recover files
@@ -183,7 +184,7 @@ skipped.
 |---|---|
 | `--partition all` | Every supported volume (default). |
 | `--partition largest` | The largest supported volume only. |
-| `--partition N` | Partition `N` (1-based) only. |
+| `--partition N` | Partition `N` (1-based) only. On an image with no partition table (one volume), the selection is ignored and that volume is scanned. |
 | `--no-gaps` | Do not scan gaps and unsupported partitions. |
 
 Anything you choose not to scan is still reported: `volumes[]` and `regions[]`
@@ -194,7 +195,10 @@ earlier single-volume behaviour (largest volume only, no gaps) use
 
 When the boot sector of a volume is wiped, the backup copy that the format
 keeps is used instead (FAT32 sector 6, exFAT sector 12, NTFS the last sector)
-and the report says so with `FS_BOOT_BACKUP_USED`. A partition that is
+and the report says so with `FS_BOOT_BACKUP_USED`. An ext2/3/4 volume whose
+primary superblock is unusable is read through the backup in block group 1;
+its `superblock` detail in `info` and in the report says
+`backup in group 1 at byte N`. XFS secondary superblocks are not used. A partition that is
 recognised but cannot be parsed raises `VOLUME_PARSE_FAILED` and is scanned
 raw; its regions carry `may_contain_allocated: true`.
 
@@ -213,7 +217,7 @@ volume's deleted entries, each with an unknown allocation state.
 
 Without `--types`, every signature is searched: JPEG, PNG, PDF, DOCX, XLSX,
 PPTX, SQLite, MP4, ZIP and RAR. `--types` takes a comma-separated subset (`jpg`
-is accepted for `jpeg`, `m4v` for `mp4`). A ZIP that is a DOCX, XLSX or PPTX
+is accepted for `jpeg`, `sqlite3` for `sqlite`, `m4v` for `mp4`). A ZIP that is a DOCX, XLSX or PPTX
 package is carved only under that type, so `--types zip` alone skips Office
 files:
 
@@ -268,8 +272,7 @@ Nothing inside a custom carve is parsed. One whose footer was found is
 limit is `partial` (`custom_footer_not_found` or, without a footer,
 `custom_no_footer`). So `--verified-only` keeps none of them: the
 search is skipped with the warning `CUSTOM_SIGNATURES_SKIPPED` and the run
-exits 3 and `--complete-only` keeps only those
-with a footer. `--min-score`, `--dedupe-hashes` and nested-file suppression do
+exits 3. `--complete-only` keeps only those with a footer. `--min-score`, `--dedupe-hashes` and nested-file suppression do
 not apply to them, a header inside an earlier carve of the same definition is
 not carved again, and a footer that occurs inside the file (GIF's `00 3B` can)
 ends the carve early. Custom headers count towards `--max-candidates`.
@@ -359,7 +362,7 @@ lazare scan disk.img -o out --recover ntfs-history --history-sources logfile,usn
 
 | Method | What it adds | Needs |
 |---|---|---|
-| `metadata` | Deleted directory entries and MFT records: names, sizes, times and exact fragments. | A detected filesystem |
+| `metadata` | Deleted FAT and exFAT directory entries, NTFS MFT records, ext2/3/4 inodes (journal copies included) and XFS inodes: names, sizes, times and exact fragments. | A detected filesystem |
 | `ntfs-history` | `metadata`, plus old MFT records from `$LogFile` and shadow copies and deletions from `$UsnJrnl`. | A detected NTFS volume |
 | `fragments` | Joins a file split around a small gap. | A detected filesystem (its cluster boundaries) |
 | `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | A detected filesystem (its cluster boundaries) |
@@ -367,8 +370,10 @@ lazare scan disk.img -o out --recover ntfs-history --history-sources logfile,usn
 | `free-stream` | A second pass over one volume's free space read as one stream. | Exactly one selected volume |
 
 `metadata`, `ntfs-history` and `free-stream` read free space, so they cannot
-be used with `--mode allocated`; the methods that need a filesystem cannot be
-used with `--no-fs`. An option that tunes one method carries that method's
+be used with `--mode allocated`. `metadata`, `ntfs-history`, `index` and
+`free-stream` cannot be used with `--no-fs` (exit 2); `fragments` and `images`
+are accepted but join nothing without a volume, so the run prints
+`FRAGMENT_RECOVERY_SKIPPED` and exits 3. An option that tunes one method carries that method's
 name (`--history-sources`, `--fragment-*`); giving it without the method is a
 usage error (exit 2), not a silent no-op.
 
@@ -430,6 +435,7 @@ usage error (exit 2), not a silent no-op.
   stream of concatenated free extents, to catch files fragmented in ascending
   order. It needs exactly one selected volume and never reads allocated
   clusters.
+
 Sessions are in the Find section:
 
 - **`--save-session FILE` / `--resume FILE`** store the result of header
@@ -497,7 +503,8 @@ also takes units now; a bare number is still seconds.
 ## `lazare image`: copy a source to raw or E01
 
 ```text
-lazare image SOURCE -o FILE [--map FILE] [--retries N] [--sparse] [--force]
+lazare image SOURCE -o FILE [--output-format auto|raw|e01] [--map FILE]
+             [--retries N] [--chunk-size SIZE] [--sparse] [--json] [--force]
 lazare image SOURCE -o FILE.E01 [--compression none|fast|best]
              [--case-number T] [--evidence-number T] [--description T]
              [--examiner T] [--notes T]
@@ -512,7 +519,10 @@ EWF-E01 segment.
 - A range that cannot be read is written as zeroes and listed, with its
   reason, in the JSON map (`--map`). `--retries` (default 2) gives each failing
   sector more attempts; `--on-read-error abort` stops at the first sector that
-  still fails. `--sparse` leaves holes for zero blocks in a raw output.
+  still fails. `--chunk-size` (4K to 256M, default 1M) sets the bytes read per
+  request. `--sparse` leaves holes for zero blocks in a raw output and is
+  refused for an E01 output. `--json` prints the map, or the `--hash-only`
+  summary, as JSON on stdout.
 - An output named `*.E01`, or `--output-format e01`, writes 32 KiB zlib chunks
   (`--compression`), an MD5 `hash` and an MD5 + SHA-1 `digest` section, an
   `error2` section for unreadable sectors and the case fields in `header2` and
@@ -631,7 +641,7 @@ that takes several):
 ```toml
 no-banner = true                  # global options come first
 
-[scan]                            # one table per command: scan, info, image
+[scan]                            # one table per command: scan, info, image, signatures, verify, man
 mode = "unallocated"
 recover = ["metadata", "fragments"]
 fragment-max-gap = 32
@@ -653,7 +663,8 @@ lazare --config case.toml scan disk.img -o recovered --types pdf   # replaces th
   directly or under a table named after its help section in lower case
   (`[scan.input]`, `[scan.volumes]`, `[scan.find]`, `[scan.keep]`,
   `[scan.recovery]`, `[scan.output]`, `[scan.reports]`, `[scan.limits]`,
-  `[scan.display]`; `[image.e01]` for `image`). An option filed under another
+  `[scan.display]`). The other commands use their own help sections the same
+  way, for example `[image.resume]`, `[image.e01]` or `[verify.check]`. An option filed under another
   section, set twice, or unknown is an error.
 - **The same checks apply.** Values go through the same parsing and the same
   dependency checks as typed options (`fragment-max-gap` without
@@ -685,8 +696,8 @@ that every line is valid when set.
 Everything meant for people goes to **stderr**: the banner, the run
 configuration, timestamped log lines (UTC), one live status line, a `[+]` line
 per carved file, a results table by type and a summary. **stdout** is reserved
-for machine output: `info`, `signatures`, and with `scan --json` one JSON
-object per finding (NDJSON).
+for machine output: `info`, `signatures`, `verify`, `image --json`, `man`,
+`completions`, and with `scan --json` one JSON object per finding (NDJSON).
 
 ```bash
 lazare scan disk.img -o recovered --json -q > findings.ndjson
@@ -712,7 +723,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files already written. | Partial, `interrupted: true` |
@@ -791,7 +802,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--offset <SIZE>` | `off` | Scan one volume at this byte offset (suffix K/M/G allowed) |
 | `--no-fs` | `off` | Do not detect filesystems; scan the image as raw bytes |
 | `--no-gaps` | `off` | Do not scan gaps between volumes or partitions without a supported filesystem |
-| `--types <TYPES>` | `all` | File types to look for, comma-separated |
+| `--types <TYPES>` | `every type` | File types to look for, comma-separated |
 | `--align <ALIGN>` | `none` | Where a header may start |
 | `--max-size <SIZE>` | `64M` | Bytes to inspect after a header before giving up |
 | `--pdf-eof <RULE>` | `smart` | Which %%EOF ends a PDF |

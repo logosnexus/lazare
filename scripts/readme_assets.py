@@ -246,7 +246,7 @@ def banner_body(g: Glyphs, w: int, h: int, social: bool = False) -> str:
         cx = chip(label, GREEN, cx)
     chips_y += 44
     cx = left
-    for label in ["FAT12/16/32", "exFAT", "NTFS", "E01 · VHD · VMDK"]:
+    for label in ["FAT12/16/32", "exFAT", "NTFS", "ext2/3/4", "XFS", "E01 · VHD · VMDK"]:
         cx = chip(label, BLUE, cx)
     if social:
         body.append(g.text("github.com/logosnexus/lazare", left, h - 52, INTER_MD, 22, MUTED))
@@ -544,7 +544,7 @@ def write_terminal(path: Path, lines, prompt: str, cols: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lazare", type=Path, default=ROOT / "target/release/lazare")
-    parser.add_argument("--cols", type=int, default=96)
+    parser.add_argument("--cols", type=int, default=100)
     args = parser.parse_args()
     ASSETS.mkdir(parents=True, exist_ok=True)
 

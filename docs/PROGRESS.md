@@ -5436,3 +5436,27 @@ limits, ScanOptions::default and the metadata notes at exit 0 (D-683), the
 VMDK extent cap, rebuilding a cut ZIP index per head, real-kernel XFS V4
 fixtures (no mkfs.xfs here), and the feature gaps.
 ```
+
+### Banner, README images and documentation for 0.1.0 — D-791 (2026-12-23, branch `docs/refresh-banner-assets`)
+
+```text
+Task: owner: review and update the terminal banner, the README images and the
+docs against main d868ea6 (the 0.1.0 release).
+Done: src/ui/banner.rs: the window banner's filesystem row reads
+FAT/exFAT · NTFS · ext · XFS. src/cli/args.rs: top-level help says disk
+images (raw, E01, VHD, VMDK) and devices and names --signatures; --types help
+says [default: every type]. scripts/readme_assets.py: ext2/3/4 and XFS chips,
+recording at 100 columns; lazare-banner.svg, lazare-scan.svg and
+social-preview.png regenerated from the release binary. README: verify,
+custom signatures, imaging resume and the E01 hash check in Highlights,
+Quick start and Common tasks. QUICKSTART: lazare verify as step 5. USAGE:
+ext backup superblock, --no-fs rules per method, --partition on a
+superfloppy, sqlite3 alias, image options (--output-format, --chunk-size,
+--json), config tables of every command, stdout users, exit 1 cases.
+INSTALL: shell completions and man pages. FAQ, LIMITATIONS, HOW_IT_WORKS,
+ARCHITECTURE, SECURITY, docs/README, UI and Cargo.toml descriptions brought
+up to date.
+Not changed: the finding line's type column (SQLite stays wider, D-536);
+an ext backup superblock still raises no FS_BOOT_BACKUP_USED warning (now
+documented); historical records (REPORT, VALIDATION, BENCHMARK, CFREDS).
+```

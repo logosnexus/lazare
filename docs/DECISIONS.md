@@ -9854,3 +9854,25 @@ refused, and 2965225718 is refused as longer than 2^31-1. The corpus part
 and every other mutated case are byte-for-byte the same, so the hash is
 re-pinned to the current text. No source change.
 
+
+## D-791. The banner, README images and user guides match 0.1.0 (2026-12-23)
+
+The window banner's filesystem row still read `FAT/exFAT · NTFS`, from
+before ext2/3/4 (D-370) and XFS (D-384) were read, and the README banner's
+filesystem chips left them out too. The row now reads
+`FAT/exFAT · NTFS · ext · XFS`: `ext` names the ext2/3/4 family because the
+row has 28 columns beside the 22-column version string that
+`a_long_version_cannot_push_the_text_rows_out_of_their_columns` allows, and
+the frame and text width (58 and 50 columns) stay as designed. The README
+banner gains `ext2/3/4` and `XFS` chips, and `scripts/readme_assets.py`
+records the scan at 100 columns (was 96), because the `SQLite` finding line
+is wider than the others (D-536) and its file name was shortened at 96.
+`lazare --help` no longer says "raw disk images" (E01, VHD, VMDK and devices
+are read) and names `--signatures`; the `--types` help says
+`[default: every type]`, because `all` is not a value it accepts. The user
+guides were checked against the 0.1.0 binary: `lazare verify`, custom
+signatures, imaging resume, the E01 hash check, completions and man pages,
+the ext backup superblock, exit code 5 and the `--no-fs` rules of each
+recovery method are now described where users look for them. Tests:
+`ui::banner::tests::the_text_rows_end_in_the_same_column_and_carry_the_version`
+and `ui_output` window-banner tests updated to the new row.

@@ -58,7 +58,9 @@ extents:
 | XFS | The free-space-by-block B+tree of each allocation group, plus the blocks on its free list; a group whose structures fail a check counts as in use. |
 
 When sector 0 of a volume is wiped, the backup boot sector is used (FAT32
-sector 6, exFAT sector 12, NTFS the last sector). A FAT12/16 boot sector is
+sector 6, exFAT sector 12, NTFS the last sector). An ext2/3/4 volume whose
+primary superblock is unusable is read through the backup in block group 1;
+XFS secondary superblocks are not used. A FAT12/16 boot sector is
 accepted only when the first FAT entry holds a media descriptor; otherwise the
 volume is scanned raw.
 
@@ -209,8 +211,8 @@ add files that the carver did not find. They are reported, never used as
 output paths, and never on their own make a file `verified`. Orphan-MFT and
 orphan-directory scans are not implemented.
 
-A deleted file is rebuilt from its NTFS run list or FAT or exFAT cluster chain
-into one buffer, which the format analyzers then check like a carve. The
+A deleted file is rebuilt from its NTFS run list, FAT or exFAT cluster chain,
+ext extent tree or block map, or XFS extent list into one buffer, which the format analyzers then check like a carve. The
 buffer is limited by `--max-size`, `--max-memory` and `--max-output`; a larger
 file is kept as a prefix and named in a warning rather than dropped. A row that
 extends the carve at the same offset does not replace it: both rows stay, each

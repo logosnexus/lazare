@@ -14,7 +14,11 @@ before and after the scan and keep the hashes with the report. See
 JPEG, PNG, PDF, Word (DOCX), Excel (XLSX), PowerPoint (PPTX), SQLite 3, MP4
 (also MOV, M4V, M4A and 3GP), ZIP and RAR files. Run `lazare signatures` for
 the exact signatures and validators. Other formats, such as MKV/AVI video,
-audio other than M4A, 7z or gzip archives, are not carved.
+audio other than M4A, 7z or gzip archives, have no built-in signature. You can
+add a header/footer definition for them with `--signatures FILE` (check the
+file with `lazare signatures --signatures FILE`; see the
+[example](examples/signatures.toml)). Nothing parses such a carve, so it is
+never `verified`.
 
 ### Why is a recovered MP4 never `verified`?
 
@@ -72,7 +76,7 @@ verified files. See [status and validity](REPORTS.md#status-and-validity).
 
 ### Can Lazare recover the original file names?
 
-With `--recover metadata`, Lazare reads deleted FAT, exFAT and NTFS directory entries,
+With `--recover metadata`, Lazare reads deleted FAT and exFAT directory entries and NTFS records,
 and deleted ext2/3/4 and XFS inodes with the names left in their directories, and
 reports their names, sizes and times in the JSON report. On ext3 and ext4 the
 kernel clears a deleted file's block map, so the file comes back only while the
@@ -108,8 +112,9 @@ number of pieces; a JPEG result is always `suspect`. See
 
 Lazare can read a device directly, but analysis should be done on an image.
 `lazare image` copies a device to a raw or E01 file with a map of unreadable
-ranges. For a physically failing disk use a dedicated imager such as GNU
-ddrescue first.
+ranges. An interrupted copy continues with `--resume`, and `--hash-only`
+checks the MD5 and SHA-1 an E01 stores. For a physically failing disk use a
+dedicated imager such as GNU ddrescue first.
 
 ### How fast is it?
 
