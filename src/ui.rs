@@ -912,7 +912,7 @@ pub fn out_line(args: fmt::Arguments<'_>) {
 
 /// D-780: write one JSON document (or one NDJSON line) to stdout. It does
 /// not go through [`out_line`], whose `\xNN` and `\u{NNNN}` forms are not
-/// JSON escapes: [`term::json_safe`] neutralises the same characters with
+/// JSON escapes: `term::json_safe` neutralises the same characters with
 /// JSON's own `\uNNNN`, so the output stays valid JSON.
 pub fn out_json(json: &str) {
     let mut text = term::json_safe(json).into_owned();
