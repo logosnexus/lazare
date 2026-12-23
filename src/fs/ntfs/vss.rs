@@ -69,6 +69,22 @@ pub(super) struct Store {
     blocks: BTreeMap<u64, Mapping>,
 }
 
+#[cfg(test)]
+impl Store {
+    /// D-703: a store whose snapshot keeps each `(block, at)` of `copies`
+    /// at volume offset `at`, for tests outside this module.
+    pub(super) fn with_copies(volume_size: u64, copies: &[(u64, u64)]) -> Self {
+        Self {
+            created: 0,
+            volume_size,
+            blocks: copies
+                .iter()
+                .map(|&(block, at)| (block, Mapping::Copy(at)))
+                .collect(),
+        }
+    }
+}
+
 /// Counters of one shadow-copy read.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct VssStats {

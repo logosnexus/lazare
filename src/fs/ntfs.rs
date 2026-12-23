@@ -1394,6 +1394,19 @@ struct MftScan<'a, 'b> {
 /// D-605: what one kept [`MetadataPiece`] costs against the piece budget.
 const PIECE_COST: u64 = std::mem::size_of::<MetadataPiece>() as u64;
 
+/// D-703: what `pieces` cost against the piece budget, in pieces: one each,
+/// plus the inline bytes of a resident piece counted in piece sizes, since
+/// a resident value (up to the record size) is held as well.
+fn piece_units(pieces: &[MetadataPiece]) -> u64 {
+    pieces.iter().fold(0u64, |sum, piece| {
+        let inline = piece
+            .resident_bytes
+            .as_ref()
+            .map_or(0, |bytes| (bytes.len() as u64).div_ceil(PIECE_COST));
+        sum.saturating_add(1).saturating_add(inline)
+    })
+}
+
 impl MftScan<'_, '_> {
     /// D-252: take `bytes` from the extension-read budget.
     fn charge_extra(&self, bytes: u64) -> Option<()> {
@@ -1660,9 +1673,10 @@ struct RecordSpec {
 /// Build the deleted entry for one fixed-up record image.
 fn record_entry(scan: &MftScan<'_, '_>, rec: &[u8], spec: &RecordSpec) -> Result<RecordOutcome> {
     let outcome = build_record_entry(scan, rec, spec)?;
-    // D-605: an entry that is kept takes its pieces from the scan's budget.
+    // D-605: an entry that is kept takes its pieces from the scan's budget;
+    // D-703: a resident value's bytes too.
     if let RecordOutcome::Entry(entry) = &outcome {
-        let used = entry.pieces.len() as u64;
+        let used = piece_units(&entry.pieces);
         scan.pieces_left
             .set(scan.pieces_left.get().saturating_sub(used));
     }
