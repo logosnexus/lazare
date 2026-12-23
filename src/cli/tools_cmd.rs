@@ -1057,7 +1057,7 @@ impl Printer {
                     obj.insert("note".into(), note.clone().into());
                 }
             }
-            ui::out_line(format_args!("{value}"));
+            ui::out_json(&value.to_string());
         } else {
             let label = line.outcome.label().to_ascii_uppercase();
             let path = shown_path(&line.path);
@@ -1080,7 +1080,7 @@ impl Printer {
                 }
                 obj.insert("match".into(), (bad == 0).into());
             }
-            ui::out_line(format_args!("{value}"));
+            ui::out_json(&value.to_string());
         } else {
             let parts: Vec<String> = Outcome::ALL
                 .iter()

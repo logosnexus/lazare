@@ -296,6 +296,29 @@ pub(crate) fn sanitize(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// D-780: [`sanitize`] for a JSON document `serde_json` wrote. Every
+/// control or reordering character left in it can only sit inside a string
+/// (`serde_json` already escapes C0 controls, and its own layout is ASCII
+/// spaces and line breaks), so each becomes the JSON escape `\uNNNN`: the
+/// document stays valid JSON, decodes to the same text, and a terminal that
+/// shows it is not driven or reordered. Line breaks of the layout are kept.
+pub(crate) fn json_safe(json: &str) -> Cow<'_, str> {
+    let unsafe_char = |c: char| c != '\n' && (c.is_control() || is_reordering(c));
+    if !json.chars().any(unsafe_char) {
+        return Cow::Borrowed(json);
+    }
+    let mut out = String::with_capacity(json.len() + 8);
+    for c in json.chars() {
+        if unsafe_char(c) {
+            // Every such character is in the Basic Multilingual Plane.
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Conservative display width: ASCII is one column, everything else is
 /// counted as two so wide (CJK) text can never overflow a truncated line.
 pub(crate) fn display_width(text: &str) -> usize {
@@ -504,6 +527,34 @@ mod tests {
             assert!(!sanitize(&text).contains(c), "{c:?}");
         }
         assert_eq!(sanitize("caf\u{e9} \u{4e2d}"), "caf\u{e9} \u{4e2d}");
+    }
+
+    /// D-780: a JSON document keeps its layout and stays valid JSON that
+    /// decodes to the same text, while no control or reordering character
+    /// reaches the terminal raw.
+    #[test]
+    fn d780_json_output_is_neutralised_and_stays_valid_json() {
+        let hostile = "disk\u{202e}gpj\u{7f}\u{85}\u{9b}[31m\u{2028}\u{1b}x\ty\u{2066}";
+        let value = serde_json::json!({ "image": hostile, "n": [1, 2] });
+        for text in [
+            serde_json::to_string_pretty(&value).unwrap(),
+            value.to_string(),
+        ] {
+            let safe = json_safe(&text);
+            assert!(
+                !safe
+                    .chars()
+                    .any(|c| c != '\n' && (c.is_control() || is_reordering(c))),
+                "{safe:?}"
+            );
+            let back: serde_json::Value = serde_json::from_str(&safe).unwrap();
+            assert_eq!(back, value);
+            assert_eq!(safe.lines().count(), text.lines().count());
+        }
+        assert!(matches!(
+            json_safe("{\"a\": \"caf\u{e9}\"}"),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

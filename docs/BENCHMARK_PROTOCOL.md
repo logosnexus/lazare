@@ -189,6 +189,14 @@ ablation missing); steps 4–6 **not run**. There are no lockbox results.
 
 ## 10. Reproduction
 
+Tools: `foremost`, `scalpel`, `photorec` (from `testdisk`), `parted`,
+`mkfs.vfat`, `mtools`, `mkntfs` and `ntfs-3g` for the images and the
+comparison; Python `numpy` and `Pillow`, `exiftool` and ImageMagick `convert`
+for the corpus (`bench/make_corpus.py --allow-missing-tools` builds it without
+them, with the EXIF-thumbnail and interlaced-PNG samples marked as lacking
+their property); `7z` only for CFReDS. See
+`docs/BENCHMARK.md` for the full steps.
+
 ```bash
 # Current dev-set (requires root for loop mount)
 python3 bench/make_corpus.py

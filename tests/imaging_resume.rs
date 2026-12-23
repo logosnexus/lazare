@@ -310,11 +310,16 @@ fn d529_many_recorded_ranges_are_compared_in_one_pass() {
     let o = case.image("disk.raw", &[], Some(3 << 20));
     assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
     // 200,000 one-byte ranges spread over the copied part: per byte, every
-    // range was tested before (about 6e11 steps here).
+    // range was tested before (about 6e11 steps here). D-781: they lie on
+    // the zero runs of the pattern, as zero-filled unreadable bytes do.
     edit_state(&case, "disk.raw", |doc| {
-        let ranges: Vec<Value> = (0..200_000u64)
-            .map(|i| serde_json::json!({"offset": i * 13, "len": 1, "reason": "x"}))
+        let ranges: Vec<Value> = (0..3u64 << 20)
+            .filter(|offset| (offset / 65_536) % 3 == 0)
+            .step_by(5)
+            .take(200_000)
+            .map(|offset| serde_json::json!({"offset": offset, "len": 1, "reason": "x"}))
             .collect();
+        assert_eq!(ranges.len(), 200_000);
         doc["unreadable"] = Value::Array(ranges);
     });
     // The resume itself checkpoints at the default 1 GiB: every checkpoint
@@ -342,6 +347,58 @@ fn d529_many_recorded_ranges_are_compared_in_one_pass() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// D-781: a state's unreadable ranges are not trusted. One over bytes the
+/// partial copy holds (the copy zero-fills what it cannot read) or one that
+/// starts past the checkpoint is refused, with either `--resume-check`, so it
+/// can neither hide copied bytes from the comparison nor reach the map; a
+/// range over zero-filled bytes is kept.
+#[test]
+fn d781_recorded_unreadable_ranges_must_match_the_partial_copy() {
+    let case = Case::new(LEN);
+    let o = case.image("disk.raw", &[], Some(300_000));
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    let state = map_of(&case.out("disk.raw.lazare-resume.json"));
+    let done = state["done"].as_u64().unwrap();
+    assert!(done > 200_000, "{done}");
+    let partial = fs::read(case.out("disk.raw.lazare-partial")).unwrap();
+    // 70,000 lies in the second 64 KiB block, which the pattern fills.
+    assert_ne!(partial[70_000], 0);
+    for check in ["sample", "full"] {
+        edit_state(&case, "disk.raw", |doc| {
+            doc["unreadable"] =
+                serde_json::json!([{"offset": 69_990, "len": 100, "reason": "edited"}]);
+        });
+        let o = case.image("disk.raw", &["--resume", "--resume-check", check], None);
+        assert_eq!(o.status.code(), Some(1), "{check}: {}", text(&o.stderr));
+        assert!(
+            text(&o.stderr).contains("holds data there"),
+            "{check}: {}",
+            text(&o.stderr)
+        );
+        assert!(!case.out("disk.raw").exists());
+    }
+    edit_state(&case, "disk.raw", |doc| {
+        doc["unreadable"] =
+            serde_json::json!([{"offset": done + 10, "len": 100, "reason": "edited"}]);
+    });
+    let o = case.image("disk.raw", &["--resume"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("do not fit the source"),
+        "{}",
+        text(&o.stderr)
+    );
+    // The first 64 KiB block of the pattern is zero, as a zero-filled range is.
+    edit_state(&case, "disk.raw", |doc| {
+        doc["unreadable"] = serde_json::json!([{"offset": 1_000, "len": 100, "reason": "kept"}]);
+    });
+    let o = case.image("disk.raw", &["--resume", "--resume-check", "full"], None);
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
+    assert_eq!(fs::read(case.out("disk.raw")).unwrap(), case.data);
+    let regions = map_of(&case.out("map.json"))["unreadable_regions"].clone();
+    assert_eq!(regions[0]["offset"], 1_000, "{regions}");
 }
 
 #[test]

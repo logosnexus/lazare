@@ -194,7 +194,8 @@ Common warning codes:
 | Code | Meaning |
 |---|---|
 | `VOLUME_NOT_SCANNED`, `GAP_NOT_SCANNED` | A volume or gap was excluded by `--partition` or `--no-gaps`. |
-| `VOLUME_UNSUPPORTED`, `FS_DETECTION_FAILED` | A filesystem Lazare does not parse (or a damaged one) was found; the region was scanned raw, live files included. |
+| `VOLUME_UNSUPPORTED` | A partition holds no filesystem Lazare parses and `--no-gaps` kept it out of the scan; drop `--no-gaps` to scan it raw. Without `--no-gaps` such a partition is scanned raw (its `regions[]` row is `unsupported`) and gets no warning. |
+| `FS_DETECTION_FAILED` | Filesystem detection failed (a damaged or unparsable volume); the region was scanned raw, live files included. |
 | `NO_FILESYSTEM_FOUND` (note) | The image has no filesystem signature and no partition table; it was scanned whole as raw data. Not a reason for exit code 3. |
 | `VOLUME_PARSE_FAILED` | A recognised partition could not be parsed; it was scanned raw. |
 | `VOLUME_ALLOCATION_UNKNOWN` | A volume's allocation map could not be used, so no space in it is known to be free. `auto` scanned the whole volume (live files included), `unallocated` none of it, `allocated` all of it. |

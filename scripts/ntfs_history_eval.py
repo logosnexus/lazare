@@ -4,13 +4,13 @@ from ntfs_history_fixture.py (D-153). Prints one JSON summary per scenario.
 
 Usage: ntfs_history_eval.py LAZARE IMAGE_DIR WORK_DIR scenario...
 """
+import argparse
 import json
 import os
 import re
 import time
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -61,9 +61,23 @@ def score(truth, rep):
     }
 
 
-def main():
-    lazare, images, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-    for name in sys.argv[4:]:
+def parse_args(argv=None):
+    """D-783: the command line, checked by argparse (`--help` prints usage)."""
+    ap = argparse.ArgumentParser(
+        description="Compare --recover metadata with --recover ntfs-history on the images "
+        "ntfs_history_fixture.py writes; prints one JSON summary per scenario."
+    )
+    ap.add_argument("lazare", help="the lazare binary")
+    ap.add_argument("image_dir", type=Path, help="directory holding SCENARIO.img and SCENARIO.json")
+    ap.add_argument("work_dir", type=Path, help="directory for the scan outputs and reports")
+    ap.add_argument("scenarios", nargs="+", metavar="scenario", help="scenario names to evaluate")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    lazare, images, work = args.lazare, args.image_dir, args.work_dir
+    for name in args.scenarios:
         truth = json.loads((images / f"{name}.json").read_text())
         base, base_cost = run(lazare, images / f"{name}.img", work / f"{name}-base", work / f"{name}-base.json",
                                ["--recover", "metadata"])

@@ -161,6 +161,11 @@ python3 bench/run_benchmark.py --reps 3 --out bench/results/new-run
 
 Required tools: `foremost`, `scalpel`, `photorec` (from `testdisk`), `parted`,
 `mkfs.vfat`, `mtools`, `mkntfs` and `ntfs-3g`, and optionally `7z` for CFReDS.
+`bench/make_corpus.py` also needs Python's `numpy` and `Pillow`, `exiftool`
+(the EXIF-thumbnail sample) and ImageMagick's `convert` (the interlaced-PNG
+sample); without the two tools it stops, unless `--allow-missing-tools` is
+given: those two samples are then written without their property and say so
+in their manifest descriptions.
 The images are not byte-for-byte reproducible (volume serial numbers and
 timestamps differ per build); the benchmark and the release gate compare the
 recovered files with the corpus hashes, which are. The release gate in CI

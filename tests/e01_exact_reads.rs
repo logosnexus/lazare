@@ -77,7 +77,12 @@ fn build_e01(dir: &Path, name: &str, payloads: &[Vec<u8>], compressed: bool) -> 
     le64(&mut volume, 16, (total / 512) as u64);
     out.extend_from_slice(&volume);
     let sectors_desc = out.len() as u64;
-    patch(&mut out, volume_desc, sectors_desc, volume.len() as u64);
+    patch(
+        &mut out,
+        volume_desc,
+        sectors_desc,
+        76 + volume.len() as u64,
+    );
 
     let sectors_desc = descriptor(&mut out, "sectors");
     let sectors_data = out.len();
@@ -322,7 +327,12 @@ fn d640_duplicate_table_entries_do_not_reread_a_crafted_extent() {
     le64(&mut volume, 16, (ENTRIES * CHUNK / 512) as u64);
     out.extend_from_slice(&volume);
     let sectors_desc_at = out.len() as u64;
-    patch(&mut out, volume_desc, sectors_desc_at, volume.len() as u64);
+    patch(
+        &mut out,
+        volume_desc,
+        sectors_desc_at,
+        76 + volume.len() as u64,
+    );
 
     let sectors_desc = descriptor(&mut out, "sectors");
     let sectors_data = out.len();

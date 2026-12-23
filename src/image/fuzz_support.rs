@@ -171,7 +171,7 @@ pub fn build_e01_segment(
     volume[64..80].copy_from_slice(&spec.set_id);
     out.extend_from_slice(&volume);
     let next = out.len() as u64;
-    patch_descriptor(&mut out, volume_desc, next, 1052);
+    patch_descriptor(&mut out, volume_desc, next, 76 + 1052);
 
     let sectors_desc = put_descriptor(&mut out, "sectors");
     let sectors_data = out.len();
@@ -406,7 +406,7 @@ pub fn hostile_e01_huge_chunk() -> Vec<u8> {
     volume[16..24].copy_from_slice(&1u64.to_le_bytes());
     out.extend_from_slice(&volume);
     let volume_next = out.len() as u64;
-    patch_descriptor(&mut out, volume_desc, volume_next, 1052);
+    patch_descriptor(&mut out, volume_desc, volume_next, 76 + 1052);
 
     let sectors_desc = put_descriptor(&mut out, "sectors");
     let sectors_data = out.len();
