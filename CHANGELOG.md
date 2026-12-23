@@ -314,6 +314,112 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   root of a git checkout.
 - The generated option table in `docs/USAGE.md` shows the computed defaults of
   `--max-work-per-candidate` and `--spool-dir` instead of `off`.
+- ext4: a damaged extent tree whose entries overlap or go backwards no
+  longer makes the overwrite check of a deleted file repeat work without
+  limit; the overlapping entries are dropped, the map is reported
+  incomplete, and the check stops at the time budget or Ctrl-C (leaving the
+  overwrite state unknown).
+- ext4: a deleted file whose block map could only be partly read now ends
+  where its map does, instead of being padded with zeros to its declared
+  size.
+- ext4: a journal replay that stops at a log block the journal file's own
+  map does not reach, or that cannot be read, is now reported as only partly
+  replayed instead of complete.
+- XFS: free inodes of an allocation group whose inode tree or inode header
+  cannot be read are now counted as not scanned in the metadata statistics.
+- FAT12, FAT16 and FAT32: every copy of the allocation table is now read and
+  compared. A damaged first copy that still looked valid used to make live
+  files count as free space (and be carved as deleted with `--mode
+  unallocated`); when the copies disagree the volume is now kept with its
+  allocation unknown (`VOLUME_ALLOCATION_UNKNOWN`, exit 3, as for an
+  unusable NTFS or exFAT map), and the deleted files found in it carry an
+  unknown allocation state. A FAT12/16 volume whose first copy is no FAT now
+  falls back to the second, as FAT32 did. With FAT32 mirroring turned off,
+  the active copy is read.
+- exFAT: a volume whose allocation bitmap is too short for its clusters is
+  kept with its allocation unknown, as documented, instead of being dropped.
+- exFAT: the allocation bitmap and the directories are bounded by
+  `--max-memory` as a whole, not only one read at a time; a deleted-file
+  walk cuts a directory at that limit instead of failing.
+- NTFS deleted-file recovery: resident file data, and the pieces a
+  shadow-copy file is split into once mapped onto the volume, now count
+  against the limit on the pieces one scan keeps; a shadow-copy file cut
+  there is marked as truncated.
+- `regions[]`: where volumes overlap, a free row of one volume no longer
+  covers another volume's allocated bytes (reported as scanned although they
+  were not read).
+- `--recover index`: a SQLite page whose cells overlap is no longer taken
+  for a b-tree page, and the index records kept to place index pages are
+  capped (16 MiB, or a sixteenth of `--max-memory`); past the cap the
+  database is `suspect`.
+- `--recover index`: Ctrl-C and `--time-budget` now end planning and placing
+  within one step of a head (the SQLite placement, the MP4 index search, the
+  ZIP directory search and matching), and the `INDEX_REASSEMBLY` note names
+  a stop, a time-out, an unreadable sweep and too many matches apart.
+- `--recover index`: when the search for ZIP central directories runs out of
+  time, the ZIP heads that use what it found mark the run
+  `nondeterministic_stop: true`.
+- `--recover fragments`: a `--fragment-time-limit` reached while the joins
+  of a head are listed, or at the last JPEG head, now emits
+  `FRAGMENT_TIME_LIMIT` and sets `nondeterministic_stop`.
+- `--recover images` now shares `--fragment-time-limit` with fragment
+  recovery instead of starting the limit again, and reaching it there emits
+  `FRAGMENT_TIME_LIMIT` too.
+- A scan whose kept results filled `--max-memory` no longer ends without a
+  report: the kept results always leave room for the write buffer, and a
+  write buffer that still cannot be reserved is reported as
+  `OUTPUT_WRITE_FAILED` with the report written.
+- A cropped PNG or JPEG repair is rebuilt at write time with the same
+  validator limit it was made with, so it is no longer dropped as
+  `SOURCE_CHANGED` when memory is tight.
+- `--max-work-per-candidate` now also bounds the analysis and decode check
+  of each deleted file examined by `--recover metadata`; a file that reaches
+  it is skipped with a `WORK_LIMIT` warning (exit 3).
+- A repaired file that overlaps an unreadable region is now labelled
+  `suspect` with `validity_reason: failed_check:overlaps_unreadable_region`,
+  not `repaired`.
+- The results table and the closing summary no longer overflow (and abort
+  before the reports are written) when deleted-file rows declare huge sizes.
+- A `--time-budget` stop during `--recover metadata` now sets
+  `nondeterministic_stop: true`.
+- The `CANDIDATE_LIMIT` message of the carve stage now counts carved files,
+  says that the files carved in the last batch were discarded, and the
+  rejections of that batch are still counted.
+- The HTML review page's total preview read is now no more than
+  `--max-memory`, like its other bounds.
+- PDF decode validation honours free cross-reference entries: an object
+  freed by a newer revision is no longer taken from an older one, and a
+  `/Root` reference must name the generation the cross-reference holds.
+- Hybrid-reference PDFs are read with their classic trailer, so a valid
+  hybrid file whose cross-reference stream does not repeat `/Root` is no
+  longer suspect, and its `/Encrypt` entry is always seen.
+- PDF validation no longer reads an indirect reference such as `/Length 12 0
+  R` as the integer 12; such values are reported as unsupported.
+- A PDF cut inside a stream keeps its end at the last verifiable stream byte
+  instead of moving past it to a later `obj` in the padding.
+- RAR 5 headers with a variable-length integer that overflows 64 bits are
+  treated as malformed instead of being truncated.
+- A RAR 2.x archive whose next block header is damaged or cut short is
+  reported as incomplete instead of complete.
+- A SQLite stitch whose junction falls inside a page is accepted only when
+  the next page is also one the page walk parses.
+- PNG decode validation lists at most 16 bad-CRC chunks and counts the rest,
+  as the structural check does.
+- `--json` output (`info`, `image`, `image --hash-only`, `scan`, `verify`)
+  stays valid JSON when a path or name holds a control character or one that
+  reorders text: such characters are written as JSON `\uNNNN` escapes
+  instead of the terminal's `\xNN`/`\u{NNNN}` forms.
+- `lazare image --resume` refuses a resume state whose unreadable ranges
+  cover bytes the partial copy holds, or start past the checkpoint, instead
+  of skipping those bytes in the source comparison and marking them
+  unreadable in the map.
+- E01 `volume`/`data` sections are read from their declared payload: a short
+  section is refused instead of being read into the next section, and the
+  94-byte SMART layout's 32-bit sector count is read correctly.
+- An E01 that stores two different MD5 (or SHA-1) values no longer reports
+  one of them as matching when a later section repeats it.
+- `lazare image --map` fails before the copy when the map's directory is a
+  file or does not exist, instead of after the whole image was copied.
 
 ### Security
 
@@ -360,6 +466,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--time-budget` takes whole seconds only; `--color always` gives colour and
   the banner in a pipe.
 - `docs/REPORTS.md` lists every join method the report schema allows.
+- Limitations: a cut-short ext4 journal map and an incomplete file map are
+  described; a stale ext backup group descriptor's inode table is searched
+  only as far as it says it was used.
+- How it works, usage and limitations: FAT copies are compared and copies
+  that disagree leave the allocation unknown; an exFAT bitmap or directory
+  counts as one read against `--max-memory`; report: which row keeps the
+  bytes of overlapping volumes.
+- `docs/LIMITATIONS.md` says how the PNG chunk-CRC probes are bounded and
+  that `--fragment-time-limit` covers fragment recovery and image reassembly
+  together.
+- `docs/LIMITATIONS.md` says that `--max-work-per-candidate` applies to
+  `--recover metadata` too.
+- `docs/HOW_IT_WORKS.md`: the PDF score adds 10 once when objects are
+  present, not per object; when a RAR 2.x archive counts as complete; the
+  SQLite in-page junction rule. `docs/LIMITATIONS.md`: when a RAR 2.x
+  archive counts as complete.
+- `docs/REPORTS.md`: `VOLUME_UNSUPPORTED` means a partition `--no-gaps` kept
+  out of the scan; `FS_DETECTION_FAILED` is the raw-fallback warning.
+- `docs/examples/lazare.toml`: the default of `max-work-per-candidate` is 8
+  × `max-size` (512M at the default), at least 256M.
+- The benchmark documents list every corpus prerequisite (`exiftool`,
+  ImageMagick `convert`, `numpy`, `Pillow`) and what `--allow-missing-tools`
+  does.
 
 ## [0.1.0] — 2026-12-18
 

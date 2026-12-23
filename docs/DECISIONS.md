@@ -9262,3 +9262,582 @@ report, the fixed unreadable-range cap) and says that
 `METADATA_VERIFIED_ONLY` and `METADATA_UNSUPPORTED` keep exit code 0;
 `docs/ARCHITECTURE.md` gains section 8 with the known limits, the supported
 VMDK caps, the structure debt and the accepted risks with their sources.
+
+## D-684. ext4 block-map runs never overlap, and the overwrite check polls the stop (2026-12-23)
+
+Review (2026-12-23), P1 (and its fix-first item 1): `Walk::push` merged only
+exactly adjacent runs and took each extent entry's logical block as given, so
+a damaged or crafted tree could hand `overwritten()` up to
+`max_runlist_entries` (4096) runs that all cover the same logical blocks, and
+that loop visited `run.len` blocks per run with no stop poll; `charge(1)` per
+bitmap cache miss only grew a counter the loop never read. `push` now drops
+an entry that starts inside or before what the map already holds and marks
+the map incomplete (the rule the XFS map already follows), so the runs kept
+are ascending and disjoint and the overwrite check visits each of at most
+`want_blocks` blocks once. The check also polls the deadline and interrupt;
+blocks it did not reach leave the overwrite state unknown
+(`allocation_state_unknown`), never "not overwritten". The directory-name
+walk, which reads the same runs, gains the same bound. Tests:
+`d684_overlapping_or_backward_extents_are_dropped` (unit, inode),
+`d684_the_overwrite_check_stops_at_the_deadline` (unit, recover).
+
+## D-685. An incomplete ext4 block map gets no zero-filled tail (2026-12-23)
+
+Review (2026-12-23), N14: after `block_map` stopped early (a node out of
+range, unreadable or over a cap), `pieces()` still filled the bytes from the
+last run to the declared size with a `Sparse` piece, which the materialiser
+zero-fills, so the recovered file claimed its full size with made-up zeros.
+Those bytes are unknown, not a hole: on an incomplete map the entry now ends
+with its last run (`ext4_block_map_incomplete` was already noted and the
+`block_map` check already fails). A complete map still ends in a sparse
+tail, as the kernel reads a file whose size passes its last extent. A gap
+between runs of an incomplete map is still filled as sparse, since a hole
+and a lost child node cannot be told apart there; the entry is downgraded
+for its non-physical piece. Test:
+`d685_an_incomplete_map_gets_no_zero_filled_tail` (unit, recover).
+
+## D-686. A journal replay cut short by its own map is reported as partial (2026-12-23)
+
+Review (2026-12-23), N15: `journal::open` kept `BlockMap::incomplete` of the
+journal inode's map but nothing read it; `fs_block` returned `None` for a
+log block the map did not reach, the transaction walk ended there, and
+`Overlay::capped` stayed false, so `lazare info` and the scan said the
+journal was replayed cleanly. The log reader now records when it asks for a
+log block it cannot map or cannot read, and both the replay overlay and the
+log scan count that as stopping early, so the "only partly replayed" warning
+and the journal detail appear. Test:
+`d686_a_replay_cut_short_by_an_incomplete_journal_map_is_partial` (unit,
+journal, on `ext4_dirty` with the map cut after log block 1).
+
+## D-687. XFS groups whose inode tree or AGI cannot be read count as unscanned (2026-12-23)
+
+Review (2026-12-23), N25: in `scan_inodes` a group whose `free_slots` failed
+added one to `mft_skipped` and nothing else; once every group had been
+passed, the final adjustment from the superblock free count did not run, so
+the free inodes of that group were never reported as unscanned. A group
+whose inode tree walk fails now reports the AGI's free count as unscanned
+(still one skipped record); a group whose AGI itself cannot be read has no
+count of its own, so the superblock's free count less the groups read is
+added, as for groups not reached (D-581). Test:
+`d687_a_group_with_an_unreadable_inode_tree_counts_its_free_inodes_as_unscanned`
+(xfs, both cases).
+
+## D-688. Staged XFS tests for a freed V4 inode and a sparse inode chunk (2026-12-23)
+
+Review (2026-12-23), R-unix: `xfs_v4.deleted` is empty because the kernel no
+longer mounts V4, and no fixture has a sparse inode chunk. The fixture
+script needs `mkfs.xfs`, `xfs_db` and a kernel mount, none available where
+this was done, so the two paths are staged on the existing images instead:
+a free slot of `xfs_v4`'s inode chunk is given the extent record of one
+block holding a PNG, as the kernel leaves a freed inode, and is recovered
+through the V4 inode core; on `xfs_v5` (sparse inodes on) the top four
+hole-mask bits of group 0's chunk mark its last 16 free slots as never
+allocated, with the AGI free count lowered to match, and those slots are not
+read. Both pass on the code as it was: they add coverage, not a fix. The
+other two remaining items were checked and kept as documented: the XFS log's
+newest-record CRCs are still not verified (D-484, `docs/LIMITATIONS.md`; a
+torn last write reads as not cleanly unmounted, the cautious side), and
+`GroupDesc::usable()` still ignores `stale` (D-582: locations do not move
+after mke2fs, and a stale `BLOCK_UNINIT` is already refused); the user
+limits now also say that a stale backup descriptor's inode table is read
+only as far as that descriptor says it was used. Tests:
+`d688_a_freed_v4_inode_that_kept_its_extent_is_recovered`,
+`d688_the_holes_of_a_sparse_inode_chunk_are_not_read` (xfs).
+
+## D-700. Every FAT copy is compared; copies that disagree leave allocation unknown (2026-12-23)
+
+Review (2026-12-23), N3: `read_fat` read only the first FAT copy of a
+FAT12/16 volume, `read_fat32_table` tried the second FAT32 copy only when the
+first failed `fat32_table_problem` (media descriptor and root cluster), and
+the metadata pass read FAT #1 again with no check when no table was kept. A
+first copy that kept entries 0, 1 and the root but lost the other chains was
+trusted, so live files were reported as free space and carved as deleted
+under `--mode unallocated`; on the benchmark smoke image with FAT #1 cleared
+past the root, 14 clusters of a live file became free. `choose_fat` now reads
+the first copy that looks like a FAT (D-174's fallback, now for FAT12/16 too)
+and compares every other copy that looks like a FAT with it, entry by entry
+from cluster 2 (28-bit values; entries 0 and 1 hold the media descriptor and
+the dirty flags), FAT32 in 4 MiB slices so the second copy never doubles the
+memory. Nothing tells which of two disagreeing copies is right (a damaged
+copy and an interrupted update look alike), so the volume is kept with
+allocation unknown through `mark_allocation_unknown` (D-600), no table is kept
+for the scan, and the metadata pass, reading the copies again, marks each
+deleted entry's allocation state unknown instead of counting reused clusters;
+the first usable copy still gives the directory chains. A copy that is
+unreadable or no FAT cannot contradict the one in use. With FAT32 mirroring
+disabled (`BPB_ExtFlags` bit 7) only the active copy is current, so it is read
+first and not compared. Tests
+`d700_fat32_copies_that_disagree_leave_allocation_unknown`,
+`d700_fat32_with_mirroring_disabled_reads_the_active_copy` and
+`d700_fat16_copies_that_disagree_leave_allocation_unknown` (FAT16 through the
+CLI: `VOLUME_ALLOCATION_UNKNOWN`, nothing read in `--mode unallocated`, and
+the second copy used when the first has no media descriptor).
+
+## D-701. A too-short exFAT allocation bitmap keeps the volume (2026-12-23)
+
+Review (2026-12-23), P4: `read_bitmap` `bail!`ed when the bitmap's recorded
+length was shorter than the cluster count needs, and `parse` propagated the
+error, so the volume was dropped although D-600, `docs/USAGE.md` and the
+CHANGELOG promise to keep it with allocation unknown, as NTFS does for a short
+`$Bitmap`. A short map now returns the reason as an untrusted map, and the
+volume is kept with no cluster counted as free; the metadata pass already
+treated an unusable map as unknown. A length above 128 MiB is still refused.
+Test `d701_too_short_exfat_bitmap_keeps_the_volume_with_allocation_unknown`.
+
+## D-702. exFAT bitmap and directory buffers are bounded by `--max-memory` (2026-12-23)
+
+Review (2026-12-23), P9: `read_clusters` appends run after run to one buffer,
+up to 64 MiB for the root and 128 MiB plus a cluster for the bitmap, while
+`--max-memory` (`MetadataReads::check_read`, D-308) was applied to each read,
+so a fragmented root or bitmap could hold far more than the limit. The
+review's correction holds too: the deleted-entry walk's directory limit came
+from `max_work_bytes`, not from `--max-memory`. The bitmap's recorded length
+is now checked before it is read, every run is checked with what the buffer
+already holds, and the walk cuts a directory at what `--max-memory` leaves for
+one read (as at the work budget) instead of failing the pass. Test
+`d702_exfat_bitmap_and_root_runs_are_charged_together_against_max_memory`
+(three 4 KiB runs pass a 16 KiB limit and fail a 6000-byte one, for the root
+and for the bitmap; without the per-run check the root case passed).
+
+## D-703. Resident bytes and mapped shadow-copy pieces are charged to the piece budget (2026-12-23)
+
+Review (2026-12-23), P5 and P11: the D-605 piece budget charged one piece per
+`MetadataPiece`, so a resident value (up to the record size) cost as much as a
+64-byte run (P11). For shadow copies, `record_entry` charged the snapshot
+entry's pieces, then `snapshot_to_image` replaced them with one image piece
+per run the snapshot keeps elsewhere (up to one per 16 KiB block) and the
+entry was kept with no further charge (P5). `piece_units` now counts a
+resident piece's bytes in piece sizes, and `record_entry` charges that.
+`snapshot_to_image` takes the units the entry may hold (what it was charged
+plus what the snapshot scan has left), cuts the mapped pieces there and marks
+the entry `truncated_by_limits` with `clipped_from`, and `vss_entries` charges
+the extra units. Tests `d703_ntfs_resident_bytes_are_charged_to_the_piece_budget`
+and `d703_snapshot_pieces_are_bounded_once_mapped` (unit, with a test-only
+`Store::with_copies`).
+
+## D-704. An allocated row keeps bytes that overlapping volumes share (2026-12-23)
+
+Review (2026-12-23), N13: `flatten_regions` sorted rows by start and let the
+first one keep overlapping bytes; D-172 favoured allocated rows only at an
+equal start. `plan_extents` subtracts every volume's allocated extents from
+the free ones (D-172), so on an image whose partitions overlap, a free row of
+the first volume covered the second volume's boot sector and FAT and was
+reported as free and scanned though nothing read it. Rows are now flattened by
+priority: allocated rows first, then free rows outside them, then gaps and
+unsupported partitions outside both (a volume's free bytes are read whatever
+partition or gap they also lie in), each class by start as before and still in
+linear-logarithmic time. The differential oracle sorts by the same priority
+and the property test now draws every row kind. Test
+`d704_a_free_row_never_covers_another_volumes_allocated_bytes` (two FAT32
+partitions, the second inside the first's free space: the second's boot
+sector is in an allocated, unscanned row and every scanned row is in the
+plan).
+
+## D-720. SQLite index records kept by the placer are bounded (2026-12-23)
+
+Review (2026-12-23), P2: the SQLite placer copied the local record of every
+cell of each interior index page it placed into `keys` with no byte count,
+and `btree_in` accepted a page whose cell pointers all led to one large
+record, so one crafted 64 KiB page could cost hundreds of MiB of copies
+outside `--max-memory`. `btree_in` now refuses a page whose cells overlap
+(real b-tree cells never do; `cell_ok` returns where each cell ends), which
+bounds the records of one page by its size, and the kept records are counted
+in `IndexKeys` against `SqlitePlan::key_bytes`: `MAX_KEY_BYTES` (16 MiB) or a
+sixteenth of the pool, reserved in the head's planning window with the page
+cache. A record past the cap is not kept; the index page it would bound is
+checked against its other neighbour only and the placement notes that it is
+less proven, so the result is `suspect`.
+`d720_a_page_whose_cells_share_one_record_is_refused` and
+`d720_index_records_kept_stay_within_their_cap` check both.
+
+## D-721. Index-reassembly sweeps tell their endings apart and planning honours the stop (2026-12-23)
+
+Review (2026-12-23), P7 and N1: `Space::sweep` returned `None` for the match
+cap, the deadline and an unreadable chunk alike and never polled `Stop`, and
+`Walker::relocate_at` reported every `None` as "too many matches"; the SQLite
+placer, the MP4 tail sweep, the ZIP directory search and the ZIP plan
+matching polled only the head's deadline, so Ctrl-C and `--time-budget` were
+seen only between heads. A `Clock` (the head's deadline and the run's
+`Stop`) now goes to the walker, the bridge, the SQLite placer, the MP4 plan,
+`ZipIndex::new` and `ZipIndex::plan`; `sweep` returns
+`Result<_, Miss>` with `TooMany`, `Deadline`, `Stopped` or `Unreadable`, and
+the walker passes the ending through. `Miss::Stopped` is reported as
+"stopped by Ctrl-C or --time-budget" and does not mark the stage timed out
+(the run reports the stop itself); a plan that fails after the stop is named
+the same way. The D-627 test now expects `Stopped`.
+`d721_sweep_tells_its_endings_apart`,
+`d721_locator_sweep_at_the_deadline_is_not_too_many`,
+`d721_sqlite_placement_ends_at_the_stop` and
+`d721_mp4_tail_plan_ends_at_the_stop` check it.
+
+## D-722. A ZIP index cut short by the deadline marks the stage timed out (2026-12-23)
+
+Review (2026-12-23), P8: the ZIP central directories are searched once per
+volume with the first ZIP head's deadline and cached; a search the deadline
+ended returned a partial list with no flag, and later heads reused it, so a
+head whose directory lay past the cut was "with no usable index" in a run
+reported as deterministic. `Space::find_all` and `directories` now return how
+the clock cut them, `ZipIndex::cut` keeps it, and every ZIP-family head
+planned against a cut index marks the stage timed out
+(`nondeterministic_stop`). The index is still reused rather than rebuilt:
+rebuilding it with each head's own deadline would spend every later head's
+time on the same search. `docs/LIMITATIONS.md` says so.
+`d722_a_head_planned_against_a_cut_zip_index_marks_the_stage_timed_out`
+checks that a complete index places the head and a cut one marks the stage.
+
+## D-723. A fragment deadline reached while listing joins is the fragment time limit (2026-12-23)
+
+Review (2026-12-23), P10: join enumeration ends at the fragment deadline but
+`candidate_joins` returned the possibly empty list with no signal, and the
+per-join loop that asks `time_exhausted` never ran for an empty list; for a
+JPEG head the PNG chain fallback returned at its kind check before its time
+check. On the last head `state.time_limit` stayed false: no
+`FRAGMENT_TIME_LIMIT`, `nondeterministic_stop: false`. `attempt_head_joins`
+now asks `time_exhausted` right after the enumeration, and
+`attempt_png_chain` asks it first. `docs/REPORT.md` says so.
+`d723_a_deadline_reached_in_join_enumeration_marks_the_time_limit` checks
+both paths.
+
+## D-724. Image reassembly shares the fragment stage's time limit (2026-12-23)
+
+Review (2026-12-23), N2: `reassemble_images` started its own
+`Instant::now() + --fragment-time-limit`, so the fragment stage could take
+twice the limit, could add joins after `FRAGMENT_TIME_LIMIT` was earned, and
+an overrun of the image pass alone never set `FRAGMENT_TIME_LIMIT`. It now
+uses `FragmentScanState::deadline` (the B-06 start plus the limit), and a
+stop at that deadline also sets the fragment time limit, so
+`FRAGMENT_TIME_LIMIT` and `nondeterministic_stop` come with
+`IMAGE_REASSEMBLY_LIMIT`. `docs/USAGE.md`, `docs/REPORT.md` and
+`docs/LIMITATIONS.md` say that the limit covers both.
+`d724_image_reassembly_shares_the_fragment_deadline` checks that a fragment
+stage past its limit tries no image head and reports the limit.
+
+## D-725. The PNG chunk-CRC probe allowance is written down (2026-12-23)
+
+Review (2026-12-23), remaining items: the PNG head probes are capped by
+count but not charged as work units. Confirmed and kept: D-621 gave them an
+allowance of their own (`--fragment-max-candidates` probes, apart from the
+join units) so that clean PNGs cannot use up the joins of broken ones; each
+probe reads at most the oracle cap (8 MiB, at most a quarter of the pool)
+into one charged buffer and stops at the fragment deadline and the stop.
+`docs/REPORT.md` already described the allowance; `docs/LIMITATIONS.md` now
+also says that the probes are not counted against
+`--max-work-per-candidate`. No code change.
+
+## D-740. The kept records leave the write buffer free, and a write buffer that does not fit is a warning (2026-12-23)
+
+Review (2026-12-23), N5: the charge of the kept records (`recharge_records`
+in `src/scan.rs`, the custom pass's `keep`) could grow until it pinned the
+whole working pool, because `MemoryBudget::try_pin` accepted anything up to
+the pool. `write_outputs` then reserved its 64 KiB buffer with `?`, the
+`TooLarge` error ended `run_scan`, and the CLI wrote only the read-abort
+partial report: no report of the finished scan and no carved file. Now the
+kept records are a `HeldCharge::keeping(budget, WRITE_BUF_LEN)` whose
+`try_grow` never pins the pool's last `WRITE_BUF_LEN` bytes (a growth past
+that is the existing `CANDIDATE_LIMIT` warning, the records are kept), and a
+write-buffer reservation that still fails is returned as the write stage's
+failure, so `publish_scan_outputs` reports it as `OUTPUT_WRITE_FAILED` and the
+report is written. Tests: `d740_kept_records_leave_the_write_buffer_free`,
+`d740_write_buffer_failure_is_a_warning_not_a_lost_report`.
+
+## D-741. A crop repair is rebuilt under the limits it was built with (2026-12-23)
+
+Review (2026-12-23), N16: the carve stage built a crop repair with
+`ValidationLimits::new(max_validator_memory.min(budget.limit()))` and the
+write stage rebuilt it with the same expression, but at write time
+`budget.limit()` is smaller (the kept records are pinned and the prefix and
+output are reserved), so a rebuild under the smaller validator limit could
+give other bytes or none and the file was dropped as `SOURCE_CHANGED` although
+the source had not changed. `CarvedData::crop_repair` is now
+`Option<ValidationLimits>`, holding the limits the repair was built under, and
+`rebuild_crop_repair` uses them. Test:
+`d741_crop_repair_rebuild_uses_the_recorded_limits` (it also checks that the
+pool's smaller limit gives other bytes for the same prefix).
+
+## D-742. The `--recover metadata` analysis and decode check are metered (2026-12-23)
+
+Review (2026-12-23), N17: `metadata_analysis_for_entry` called
+`analyze_with_limits` and `analyze_entry_contained` called
+`validate_deep_detail`, both without a `WorkMeter`, so
+`--max-work-per-candidate` did not bound the metadata pass while
+`docs/LIMITATIONS.md` said it counts what each analyzer and validator reads.
+Each type tried for an entry now gets a `WorkCounter` of
+`effective_max_work`, as a carve candidate does, and the decode check shares
+the accepted type's counter. An entry that reaches the limit is counted in the
+new `MetadataPassStats::work_limited` (not as a parse failure) and the pass
+adds one `WORK_LIMIT` warning (already in the exit-3 set). Test:
+`d742_metadata_analysis_and_validation_are_metered` (analysis and validation
+limits separately).
+
+## D-743. A repaired row over an unreadable region is `suspect` (2026-12-23)
+
+Review (2026-12-23), N18: `apply_unreadable_regions` set the row's validity
+with `Validity::from_legacy(Partial, analysis.status(repaired))`, which is
+`Repaired` for a repaired row because `from_legacy` checks the repaired
+status first, so the row kept `validity: repaired` and
+`validity_reason: repair_revalidated` while its own new
+`overlaps_unreadable_region` check failed. A repaired row is now `suspect`
+there, like a complete row that fails that check, and its reason is
+`failed_check:overlaps_unreadable_region`; a truncated row stays `partial`.
+Test: `d743_repaired_row_over_an_unreadable_region_is_not_repaired`.
+
+## D-744. The results table and footer saturate the byte sums (2026-12-23)
+
+Review (2026-12-23), N19: `type_row` and `footer_rows`
+(`src/scan/summary.rs`) added `CarvedFile::size` with `Iterator::sum`; a
+metadata row's size is the declared size a crafted image controls and release
+builds keep `overflow-checks = true`, so two huge rows panicked after the scan
+and before the reports were written. Both now use `total_size`, which folds
+with `saturating_add`. The other sums in the report paths were checked: the
+table's total already saturates (`src/ui/table.rs`), the `GAP_NOT_SCANNED`
+total adds disjoint gaps of one image, and the carve-batch charge now folds
+with `saturating_add` too (D-746). Test:
+`d744_huge_declared_sizes_do_not_overflow_the_summary`.
+
+## D-745. A metadata time-budget stop marks the run `nondeterministic_stop` (2026-12-23)
+
+Review (2026-12-23), N22: `merge_metadata_report` (`src/cli.rs`) propagated
+only `stats.interrupted`, so a `--time-budget` stop during `--recover metadata`
+(`METADATA_TIME_LIMIT`) left `nondeterministic_stop: false`, contrary to
+`docs/LIMITATIONS.md`. It now also ORs in `stats.time_limited`. Test:
+`d745_metadata_time_stop_is_nondeterministic`.
+
+## D-746. The carve `CANDIDATE_LIMIT` message counts files, and the let-go batch's other outcomes are kept (2026-12-23)
+
+Review (2026-12-23), N26: when a carve batch's results no longer fitted,
+`carve_candidates` said "holds the results of N carved candidate(s)" with N
+counting every outcome (rejections and contained panics too), called the
+batch that had just been carved and was let go "not carved", and dropped that
+batch's rejections and contained panics before the post-filter, so they never
+reached `stats.rejected` or `internal_errors`. The decision is now
+`keep_carve_batch`: it counts only `CarveOutcome::Carved` in `KeptTally`, lets
+the batch's carved files go and keeps its other (small) outcomes when they
+fit, and `carve_results_limit_warning` says how many files are held, how many
+carved files were discarded and how many candidates were not carved. Tests:
+`d746_batch_over_the_cap_counts_files_and_keeps_other_outcomes`;
+`d309_carve_results_are_charged_and_bounded` now looks for the new wording.
+
+## D-747. The HTML page's total preview bytes are no more than `--max-memory` (2026-12-23)
+
+Review (2026-12-23), N29: `html_options` clamped the per-file preview read and
+the EXIF total to `--max-memory` (D-646) but left `max_decoded_bytes`, the
+carved bytes read for previews in all, at its 256 MiB default, while
+`docs/REPORTS.md` says every bound is at most `--max-memory`. It is clamped the
+same way now, so the document is correct as written. Test:
+`d747_html_preview_total_stays_within_max_memory`.
+
+## D-760. Free PDF xref entries are tombstones (2026-12-23)
+
+Review (2026-12-23), N4: the classic table dropped `f` entries and the xref
+stream dropped type-0 entries, and the newest-first merge kept the first
+in-use entry per object number, so an object a newer revision freed was
+taken from an older revision and a `/Root` the newest xref freed still
+validated as `decoded`. Each section now keeps its free object numbers; the
+merge reads a section's in-use entries first, then marks its free numbers as
+seen, so an older entry for a freed object is discarded whatever its
+generation (inside one section an in-use entry still wins). The `/Root`
+reference's generation must also match the in-use entry the xref holds
+(zero for an object in an object stream), since `5 0 R` does not name
+`5 1 obj`. Free entries now count against the shared entry budget. Tests:
+`d760_an_object_freed_by_a_newer_revision_is_not_resurrected`,
+`d760_root_reference_generation_must_match_the_xref`.
+
+## D-761. A hybrid PDF's trailer is its classic trailer (2026-12-23)
+
+Review (2026-12-23), N6: the section named by `/XRefStm` was pushed before
+the classic section that referenced it, so it became the "newest" section
+and its dictionary decided `/Root`, `/Size` and `/Encrypt`; a valid hybrid
+file whose stream does not repeat `/Root` was suspect, and a stream without
+`/Encrypt` hid the trailer's. Following ISO 32000-1 7.5.8.4, the stream is
+now merged into its classic section: the classic trailer gives `/Root`,
+`/Size` and `/Prev`, the stream's in-use entries come first (a reader that
+supports streams finds the hidden objects there, which the table leaves out
+or marks free), and `/Encrypt` in either part flags the file. The
+`xref_stream` and `stream_length` notes say a stream was parsed. Test:
+`d761_hybrid_file_uses_the_classic_trailer`.
+
+## D-762. A PDF reference is not a direct integer (2026-12-23)
+
+Review (2026-12-23), N10: `direct_int` parsed the first number after a key,
+so `/Length 12 0 R` read as 12 and the "not a direct integer" unsupported
+paths for xref-stream and object-stream lengths never fired. A number
+followed by a generation and `R` is now refused. An indirect `/Prev` or
+`/XRefStm` in a trailer is unsupported instead of silently ending the chain.
+Test: `d762_direct_int_refuses_an_indirect_reference`.
+
+## D-763. A cut PDF keeps its stream-bounded end (2026-12-23)
+
+Review (2026-12-23), N8: in a PDF with no footer, after the end was set to
+the last verifiable byte of the open FlateDecode or DCTDecode stream, a later
+`" obj"` (stream data or padding) still moved the end past it while the note
+still credited the stream. The `" obj"` extension now runs only when no
+stream bound was set, takes only a real `N G obj` header, and ignores any
+inside the open stream's data. Test:
+`d763_a_later_obj_does_not_move_a_stream_bounded_end`.
+
+## D-764. A RAR 5 vint that overflows 64 bits is refused (2026-12-23)
+
+Review (2026-12-23), N7: the tenth vint byte was shifted by 63, so its high
+bits were dropped and 2^64 + 5 read as 5. A tenth byte above 1 (which
+includes a continuation bit) now makes the vint malformed. Test:
+`d764_overflowing_vint_is_refused`.
+
+## D-765. A damaged RAR 2.x walk is not an implied end (2026-12-23)
+
+Review (2026-12-23), N9: for an archive whose files all need RAR 2.0, any
+damaged stop became `Implied`, reported complete with score 100, including a
+header CRC failure and a cut inside the next block header. The implied end
+now needs a clean stop: nothing left, a zero tail shorter than a header, or
+next bytes whose type byte names no block. A header that fails its CRC or a
+cut inside a header stays incomplete (score 50, `rar_blocks` check). Other
+data that happens to look like a block header after a whole archive now
+reads as damage; the type byte rules most file headers out, and
+`docs/LIMITATIONS.md` says so. Test:
+`d765_rar2_implied_end_needs_a_clean_stop`.
+
+## D-766. A SQLite junction inside a page needs the next page parsed (2026-12-23)
+
+Review (2026-12-23), N11: when the junction of a stitched database fell
+inside a page, the pages before and after it were the same page, so the
+check only proved the mixed page was parsed; the second fragment's bytes in
+it could be bytes nothing reads (a freelist trunk past its leaf list, free
+space). For an in-page junction the next page, wholly the second fragment's,
+must also be a page the walk parsed. A page-boundary junction is unchanged.
+Test: `d766_in_page_junction_needs_the_next_whole_page_parsed`.
+
+## D-767. PNG decode validation bounds its bad-CRC notes and checks (2026-12-23)
+
+Review (2026-12-23), N12: decode validation kept one note and one check per
+bad-CRC chunk with no cap, while the structural parser caps at 16 (D-276),
+so a file of tiny bad-CRC chunks grew both with its size outside the
+validator memory budget. Both now stop at the structural parser's bound and
+one note counts the rest. Test:
+`d767_decode_crc_notes_and_checks_are_bounded`.
+
+## D-768. The PDF score row matches the code (2026-12-23)
+
+Review (2026-12-23), N28: `docs/HOW_IT_WORKS.md` said the PDF score adds 10
+per object; the analyzer adds 10 once when objects are present. The row is
+corrected.
+
+## D-780. `--json` output escapes control and reordering characters the JSON way (2026-12-23)
+
+Review (2026-12-23), P3: every `--json` document and NDJSON line went through
+`ui::out_line`, whose `term::sanitize` writes a reordering character as
+`\u{202e}` and a C1 or DEL control as `\xNN`; neither is a JSON escape, so
+`lazare info --json` on an image whose path held U+202E printed invalid JSON
+(also `image --json`, `image --hash-only --json`, `scan --json` and
+`verify --json`). `ui::out_json` now writes these documents through
+`term::json_safe`, which turns each control or reordering character left by
+`serde_json` (which already escapes C0 controls) into `\uNNNN`: the output is
+valid JSON, decodes to the original text and still cannot drive or reorder a
+terminal. Text output keeps `sanitize`. `docs/UI.md` says so. Tests:
+`ui::term::tests::d780_json_output_is_neutralised_and_stays_valid_json`,
+`ui_output::d780_json_output_stays_valid_json_for_hostile_paths`.
+
+## D-781. A resume checks the unreadable ranges its state records (2026-12-23)
+
+Review (2026-12-23), P6: `SourceCheck::new` took the state's `unreadable[]`
+as known-bad ranges, `compare` skipped them with either `--resume-check`, and
+`continue_partial` copied them into this run's log, so an edited or damaged
+state could hide copied bytes from the comparison with the source and mark
+them unreadable in the map (the SHA-256 check covers the partial copy, not
+the range list). A copy zero-fills what it cannot read, so the read-back now
+requires zeroes in every recorded range (`SourceCheck::check_known_bad`,
+whatever `--resume-check` compares), and `check_matches` refuses a range that
+starts at or past the checkpoint (a range is logged by a read of the copied
+part). Reading those ranges from the source again would not help: a sector
+that reads now legitimately differs from the zeroes written. Test:
+`imaging_resume::d781_recorded_unreadable_ranges_must_match_the_partial_copy`;
+`d529_many_recorded_ranges_are_compared_in_one_pass` now places its ranges on
+zero bytes.
+
+## D-782. The benchmark documents list every corpus prerequisite (2026-12-23)
+
+Review (2026-12-23), P12: `docs/BENCHMARK.md` listed the image and comparison
+tools but not `exiftool`, ImageMagick `convert` or Python's `numpy` and
+`Pillow`, which `bench/make_corpus.py` needs (it stops without the two tools
+unless `--allow-missing-tools`), and `docs/BENCHMARK_PROTOCOL.md` had no tool
+list. Both now name them and what `--allow-missing-tools` does.
+
+## D-783. The developer helpers parse their arguments with argparse (2026-12-23)
+
+Review (2026-12-23), P13: `scripts/ntfs_history_eval.py --help` (or no
+argument) raised `IndexError`, and `scripts/ext4_fixture_payloads.py --help`
+wrote its payloads into a directory named `--help`. Both use `argparse` now:
+`--help` prints usage and writes nothing, a missing argument exits 2 with a
+message. Tests: `HelperArgsTest.test_d783_ntfs_history_eval_help_and_missing_arguments`,
+`HelperArgsTest.test_d783_ext4_fixture_payloads_help_writes_nothing`
+(`scripts/test_tooling.py`).
+
+## D-784. The document check tells a git checkout from a git failure (2026-12-23)
+
+Review (2026-12-23), P14: `markdown_documents` (`tests/no_internal_codes.rs`)
+fell back to the directory listing whenever git's list was empty, so git
+failing in a checkout and a checkout that tracks nothing were treated alike.
+A `.git` entry at the root now decides: in a checkout git's list is used as
+it is and a failing `git ls-files` fails the test with git's message; outside
+one (or with no git binary) the directory is listed. `d574` also asserts the
+list holds `README.md`, so an empty list cannot pass silently. Test:
+`d678_document_list_follows_git_and_falls_back_to_the_directory` (empty
+checkout and broken `.git` cases added).
+
+## D-785. The X18 scenario's second run really auto-detects (2026-12-23)
+
+Review (2026-12-23), P15: the second X18 run of `scripts/review_repro.py`
+sat under an "auto-detect" comment but passed `--mode raw --no-fs`, so it
+repeated the first run; neither run could find the 16x16 PNG, which is below
+the default `--min-size`. The second run (`auto_x18_args`) now passes no
+`--mode`, `--no-fs` or `--input-format`, adds `--min-size 1`, and fails unless
+the report reads the image as raw and lists the PNG. Test:
+`ReviewReproScenarioTest.test_d785_x18_second_run_leaves_detection_to_lazare`.
+
+## D-786. An E01 volume section is read from its declared payload (2026-12-23)
+
+Review (2026-12-23), N20: `Geometry::absorb` read `max(min(size, 1052), 24)`
+bytes, treating the descriptor-inclusive section size as the payload length:
+a section with fewer than 24 payload bytes was read into the next section,
+the 32-bit sector-count branch could never run, so the 94-byte SMART layout
+took bytes 20..24 as the high half of its sector count, and the set-identifier
+test (`size >= 1052`) disagreed with the checksum test (`size >= 76 + 1052`).
+The payload is now `size - 76`; one predicate (payload of at least 1052 bytes)
+selects the EnCase layout for the Adler-32, the 64-bit sector count and the
+set identifier, every other payload is read as the SMART layout with its
+32-bit count, and a payload under 20 bytes is refused. Test fixtures that
+wrote the payload length as the section size now write `76 + payload` as
+libewf and Lazare's own writer do. Tests:
+`regress_e01_safety::d786_a_smart_volume_reads_its_32_bit_sector_count`,
+`regress_e01_safety::d786_a_volume_section_shorter_than_its_geometry_is_refused`.
+
+## D-787. `--map` under a file or a missing directory fails before the copy (2026-12-23)
+
+Review (2026-12-23), N21: `check_map_path` probed the map's directory only
+when it was a directory, so `--map blocker/map.json` (or a missing directory)
+passed the check, the whole image was copied, and only writing the map
+failed. A parent that is not a directory, or cannot be read, is now refused
+up front, and the probe always runs. Test:
+`imaging::d787_a_map_under_a_file_or_a_missing_directory_fails_before_the_copy`.
+
+## D-788. A stored E01 hash stays unusable once two values conflict (2026-12-23)
+
+Review (2026-12-23), N23: `StoredHashes::merge` cleared the slot on a
+conflict, so a third `hash`/`digest` section with one of the two values took
+the empty-slot arm and was kept; `lazare image` then said the stored MD5
+matched while also warning that two different values were stored. Each slot
+now has a conflict flag that later values cannot clear, and `absorb` carries
+a segment's conflict into the set. Test:
+`image::e01::tests::d788_a_hash_repeated_after_a_conflict_is_not_kept`.
+
+## D-789. Three documented defaults match the code (2026-12-23)
+
+Review (2026-12-23), N24, N27, N30: `ContainerLimits::max_bytes` said
+"0 = unlimited", but 0 selects each reader's fixed ceiling (E01 chunk cap,
+VHD/VMDK fallback); the field doc says so. `docs/REPORTS.md` said
+`VOLUME_UNSUPPORTED` means the region was scanned raw, but it is emitted only
+when `--no-gaps` kept the partition out; it now has its own row, and
+`FS_DETECTION_FAILED` keeps the raw-fallback meaning. `docs/examples/lazare.toml`
+showed 256M as the default of `max-work-per-candidate`; the default is
+8 x `--max-size` with a 256 MiB floor (512M at the default 64M), which the
+line now shows. Test: `cli::config::tests::d789_the_example_shows_the_default_work_limit`.
+VMDK's 4096-extent cap (`src/image/vmdk.rs:20`) was re-checked: it is
+documented in `docs/LIMITATIONS.md` and unchanged.

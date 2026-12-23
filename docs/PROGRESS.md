@@ -5381,3 +5381,57 @@ METADATA_UNSUPPORTED and METADATA_VERIFIED_ONLY at exit 0, XFS v4 deleted
 files and sparse-inode fixtures (this kernel refuses V4; sparse chunks
 could not be forced), XFS log record CRCs, and the feature gaps.
 ```
+
+### Review of 2026-12-23: fixes — D-684 to D-688, D-700 to D-704, D-720 to D-725, D-740 to D-747, D-760 to D-768, D-780 to D-789 (2026-12-23, branch `fix/review-2026-12-23`)
+
+```text
+Source: the review.md of 5923014 (first pass of fifteen findings, second
+pass N1-N2, third pass N3-N30, the remaining documented items). Each finding
+was checked on 5923014; the table is kept outside the repository.
+ext4/XFS: D-684 overlapping or backward extent runs dropped (map incomplete)
+and the overwrite check polls the stop, D-685 no zero-filled tail on an
+incomplete block map, D-686 a journal replay ended by its own map or an
+unreadable log block is partial, D-687 XFS groups with an unreadable inode
+tree or AGI count their free inodes as unscanned, D-688 staged tests for a
+freed V4 inode and a sparse inode chunk.
+FAT/exFAT/NTFS/regions: D-700 every FAT copy compared, copies that disagree
+leave allocation unknown, FAT12/16 falls back to copy 2, D-701 too-short
+exFAT bitmap keeps the volume, D-702 exFAT bitmap and directories within
+--max-memory as a whole, D-703 resident bytes and mapped shadow-copy pieces
+charged to the piece budget, D-704 overlapping rows resolved allocated >
+free > gap/unsupported.
+Reassembly/fragments: D-720 SQLite pages with overlapping cells refused and
+index records capped, D-721 sweeps tell cap, deadline, stop and unreadable
+apart and planning honours the stop, D-722 a cut ZIP index marks the stage
+timed out, D-723 a deadline while listing joins is FRAGMENT_TIME_LIMIT,
+D-724 image reassembly shares the fragment deadline, D-725 PNG probe
+allowance documented.
+Scan core: D-740 kept records leave the write buffer free and a failed
+write-buffer reservation is OUTPUT_WRITE_FAILED with the report written,
+D-741 crop repairs rebuilt with their recorded limits, D-742 metadata
+analysis and decode check metered, D-743 repaired row over an unreadable
+region is suspect, D-744 saturating summary sums, D-745 metadata time stop
+is nondeterministic, D-746 CANDIDATE_LIMIT counts files, D-747 HTML preview
+total within --max-memory.
+Validators: D-760 free PDF xref entries are tombstones, D-761 hybrid PDF
+uses its classic trailer, D-762 an indirect reference is not a direct
+integer, D-763 a cut PDF keeps its stream-bounded end, D-764 overflowing RAR
+5 vint refused, D-765 damaged RAR 2.x walk is not an implied end, D-766
+in-page SQLite junction needs the next page, D-767 bounded PNG bad-CRC
+notes, D-768 PDF score doc.
+Imaging, E01, CLI and tooling: D-780 --json escapes control and reordering
+characters the JSON way, D-781 resume checks the unreadable ranges it
+records, D-782 benchmark prerequisites listed, D-783 helper scripts use
+argparse, D-784 document check tells a checkout from a git failure, D-785
+X18 second run auto-detects, D-786 E01 volume section read from its payload,
+D-787 --map parent checked before the copy, D-788 E01 hash conflict flag,
+D-789 three documented defaults.
+Tests: d684_* to d688_*, d700_* to d704_*, d720_* to d724_*, d740_* to
+d747_*, d760_* to d767_*, d780_* to d789_*, d678_* extended and
+scripts/test_tooling.py test_d783_*, test_d785_*.
+Not changed: XFS log record CRCs (D-484), GroupDesc::usable ignoring stale
+(D-582), per-entry cluster counts inside one entry (D-607), the scale
+limits, ScanOptions::default and the metadata notes at exit 0 (D-683), the
+VMDK extent cap, rebuilding a cut ZIP index per head, real-kernel XFS V4
+fixtures (no mkfs.xfs here), and the feature gaps.
+```

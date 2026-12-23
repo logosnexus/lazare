@@ -346,11 +346,7 @@ fn d309_carve_results_are_charged_and_bounded() {
         .iter()
         .find(|w| w.code == "CANDIDATE_LIMIT")
         .expect("the result records must hit the limit");
-    assert!(
-        limit.message.contains("carved file"),
-        "{}",
-        limit.message
-    );
+    assert!(limit.message.contains("carved file"), "{}", limit.message);
     let examined = report.stats.carved
         + report.stats.duplicate_hashes
         + report.stats.suppressed_nested
