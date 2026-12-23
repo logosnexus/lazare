@@ -436,3 +436,52 @@ fn d632_png_crc_tail_buffer_is_charged_and_the_deadline_ends_the_probes() {
         "nothing read past the deadline"
     );
 }
+
+/// D-723 (review P10): a head whose join enumeration the fragment deadline
+/// ends before any join is kept leaves the stage timed out
+/// (`FRAGMENT_TIME_LIMIT`, `nondeterministic_stop`), and so does a JPEG head
+/// that reaches the PNG chain fallback past the deadline. Before, both
+/// returned with the flag unset, and a last head left the run looking
+/// complete.
+#[test]
+fn d723_a_deadline_reached_in_join_enumeration_marks_the_time_limit() {
+    let data = noise(64 * CLUSTER as usize);
+    let footers = vec![40 * CLUSTER + 10, 60 * CLUSTER + 3];
+    let mut fixture = Fixture::new(data, FileType::Jpeg);
+    fixture.opts.frag_time_limit = Duration::from_millis(1);
+    let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+    let found: HashMap<FileType, Vec<u64>> = [(FileType::Jpeg, footers)].into_iter().collect();
+    let declared = HashMap::new();
+    let mut state = FragmentScanState::new(Instant::now(), &[], &fixture.opts, &[]);
+    std::thread::sleep(Duration::from_millis(5));
+    let ctx = FragmentJoinCtx {
+        source: &fixture.source,
+        cand: &fixture.cand,
+        fs: &fixture.fs,
+        found: &found,
+        declared: &declared,
+        extents: &fixture.extents,
+        opts: &fixture.opts,
+        budget: &budget,
+        stop: &fixture.stop,
+        frag_deadline: state.deadline(&fixture.opts),
+        gap_flags: &fixture.gap_flags,
+    };
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    assert!(
+        attempt_head_joins(&ctx, &mut state, &mut warnings, &mut errors)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.time_limit, "join enumeration cut by the deadline");
+
+    let mut state = FragmentScanState::new(Instant::now(), &[], &fixture.opts, &[]);
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(
+        png_chain::attempt_png_chain(&ctx, &mut state, &mut warnings, &mut errors)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.time_limit, "a JPEG head past the deadline");
+}

@@ -219,3 +219,83 @@ fn d156_noise_never_panics() {
         fuzz_index_reassembly(&data);
     }
 }
+
+/// One FAT32 volume of `len` bytes whose every cluster is free.
+fn free_volume(len: u64, cluster_size: u64) -> FsInfo {
+    FsInfo {
+        kind: crate::fs::FsKind::Fat32,
+        offset: 0,
+        length: len,
+        bytes_per_sector: 512,
+        sectors_per_cluster: u32::try_from(cluster_size / 512).unwrap_or(1),
+        cluster_size,
+        data_start: 0,
+        total_clusters: len / cluster_size,
+        free_clusters: len / cluster_size,
+        free_extents: vec![Extent { offset: 0, len }],
+        partition_index: None,
+        partition_type: None,
+        label: None,
+        details: BTreeMap::new(),
+        fat_cache: None,
+        boot_at: None,
+    }
+}
+
+/// D-722 (review P8): a ZIP index whose search the deadline cut short is
+/// reused by the volume's later heads, so a head planned against it marks
+/// the stage timed out (before, it was "with no usable index" and the run
+/// stayed deterministic). A complete index places the same head.
+#[test]
+fn d722_a_head_planned_against_a_cut_zip_index_marks_the_stage_timed_out() {
+    use crate::image::fuzz_support::MemSource;
+
+    let file = fixture("d137_pydocx.docx");
+    let (mut image, head) = scatter(&file, 512, &[0, 14, 29, 45, 61], &[3, 0, 4, 1, 2], 3);
+    image.truncate(image.len() / 512 * 512);
+    let len = image.len() as u64;
+    let source = MemSource::new(image);
+    let fs = free_volume(len, 512);
+    let cand = Candidate {
+        offset: head,
+        extent_end: len,
+        extent_id: 0,
+        kind: FileType::Docx,
+    };
+    let opts = ScanOptions {
+        types: FileType::all().to_vec(),
+        index_reassembly: true,
+        max_size: len,
+        ..ScanOptions::default()
+    };
+    let budget = Arc::new(MemoryBudget::new(64 << 20));
+    let never = Stop::never();
+    let ctx = ReassembleCtx {
+        source: &source,
+        candidates: std::slice::from_ref(&cand),
+        volumes: std::slice::from_ref(&fs),
+        opts: &opts,
+        budget: &budget,
+        stop: &never,
+    };
+    let live = Clock {
+        deadline: Instant::now() + Duration::from_secs(60),
+        stop: &never,
+    };
+    let follow = |zips: Option<zip::ZipIndex>| {
+        let space = Space::new(&source, &fs).unwrap();
+        let mut state = VolumeState { space, zips };
+        let mut tally = Tally::default();
+        let row = follow_head(&ctx, &mut state, &[&cand], live, &mut tally).unwrap();
+        (row.is_some(), tally.timed_out)
+    };
+    assert_eq!(follow(None), (true, false));
+    let space = Space::new(&source, &fs).unwrap();
+    let expired = Clock {
+        deadline: Instant::now(),
+        stop: &never,
+    };
+    let cut = zip::ZipIndex::new(&space, expired, &budget);
+    assert!(matches!(cut.cut(), Some(Miss::Deadline)));
+    assert_eq!(follow(Some(cut)), (false, true));
+}

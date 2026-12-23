@@ -407,7 +407,7 @@ pub(super) struct FragmentScanState {
     pub(super) seen_hashes: HashSet<String>,
     pub(super) work_units: usize,
     candidate_limit: bool,
-    time_limit: bool,
+    pub(super) time_limit: bool,
     /// D-261: image reassembly stopped at its wall-clock deadline, so what it
     /// joined depends on the machine's speed.
     pub(super) image_time_limit: bool,
@@ -478,8 +478,9 @@ impl FragmentScanState {
     }
 
     /// H-39: absolute deadline for the fragment stage. Inner loops consult it
-    /// so one head cannot overshoot the wall-clock safety net.
-    fn deadline(&self, opts: &ScanOptions) -> Instant {
+    /// so one head cannot overshoot the wall-clock safety net. D-724: image
+    /// reassembly shares it.
+    pub(super) fn deadline(&self, opts: &ScanOptions) -> Instant {
         self.started + opts.frag_time_limit
     }
 }
@@ -965,6 +966,10 @@ fn attempt_head_joins(
         },
         footers,
     )?;
+    // D-723 (review P10): the enumeration ends at the fragment deadline
+    // without saying so; when it has passed, the list may be cut short (or
+    // empty, so the join loop below never asks), and the stage is timed out.
+    state.time_exhausted(opts);
     // H-30: a PNG CRC hit is only an oracle, not proof. Keep every distinct
     // deep-validated `(cut, gap)` solution so two good-looking joins cannot be
     // collapsed into a silent first-success `verified` result.

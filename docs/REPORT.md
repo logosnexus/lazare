@@ -529,7 +529,10 @@ probes and join attempts. Reaching it emits `FRAGMENT_CANDIDATE_LIMIT` and exits
 allowance of the same size, counted apart so that clean PNGs do not use up the
 joins' units; reaching it emits the same warning. `--fragment-time-limit` is a wall-clock safety net; reaching
 it emits `FRAGMENT_TIME_LIMIT`, sets `nondeterministic_stop: true`, and also
-exits 3. Both paths write a partial report. Every probe and join is inside the
+exits 3. It is reached as well when it ends the search for a head's joins
+before any join is tried, and it is one limit for fragment recovery and
+`--recover images` together (image reassembly stopped by it also emits
+`IMAGE_REASSEMBLY_LIMIT`). Both paths write a partial report. Every probe and join is inside the
 panic boundary and the validator memory and work budgets.
 
 A cost bound limits the stage without changing a single join. The footer index

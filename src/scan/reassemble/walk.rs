@@ -65,7 +65,7 @@ pub(super) struct Bridge<'s, 'a> {
     pub(super) runs: &'s [Run],
     pub(super) lo: u64,
     pub(super) clusters: u64,
-    pub(super) deadline: Instant,
+    pub(super) clock: Clock<'s>,
 }
 
 /// The placed file.
@@ -95,6 +95,10 @@ pub(super) enum Miss {
     Unplaced,
     /// The stage's deadline passed.
     Deadline,
+    /// D-721: the run's stop (Ctrl-C or `--time-budget`) ended the head.
+    Stopped,
+    /// D-721: free space could not be read where a sweep looked.
+    Unreadable,
 }
 
 impl Miss {
@@ -106,7 +110,42 @@ impl Miss {
             Self::TooMany => "with too many matches for a locator",
             Self::Unplaced => "with an unplaced end",
             Self::Deadline => "out of time",
+            Self::Stopped => "stopped by Ctrl-C or --time-budget",
+            Self::Unreadable => "unreadable",
         }
+    }
+
+    /// D-721: whether the head's deadline or the run's stop ended the work,
+    /// rather than what the bytes say.
+    pub(super) fn is_end(&self) -> bool {
+        matches!(self, Self::Deadline | Self::Stopped)
+    }
+}
+
+/// D-721 (review P7, N1): what ends one head's planning, placing and walk:
+/// its deadline, or the run's stop (Ctrl-C, `--time-budget`). The two are
+/// told apart so that only a deadline marks the stage timed out; a stop is
+/// reported by the run itself.
+#[derive(Clone, Copy)]
+pub(super) struct Clock<'s> {
+    pub(super) deadline: Instant,
+    pub(super) stop: &'s Stop,
+}
+
+impl Clock<'_> {
+    /// How the work ended, if it has: the stop first, then the deadline.
+    pub(super) fn ended(&self) -> Option<Miss> {
+        if self.stop.check() {
+            Some(Miss::Stopped)
+        } else if Instant::now() >= self.deadline {
+            Some(Miss::Deadline)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn over(&self) -> bool {
+        self.ended().is_some()
     }
 }
 
@@ -126,15 +165,15 @@ struct Hypothesis {
 pub(super) struct Walker<'s, 'a, P: Plan> {
     pub(super) space: &'s Space<'a>,
     pub(super) plan: &'s P,
-    pub(super) deadline: Instant,
     /// D-627 (review S7): Ctrl-C and `--time-budget` end the walk too.
-    pub(super) stop: &'s Stop,
+    pub(super) clock: Clock<'s>,
 }
 
 impl<P: Plan> Walker<'_, '_, P> {
-    /// D-627: whether the head's deadline or the run's stop ends the walk.
-    fn out_of_time(&self) -> bool {
-        Instant::now() >= self.deadline || self.stop.check()
+    /// D-627: whether the head's deadline or the run's stop ends the walk,
+    /// and (D-721) which.
+    fn out_of_time(&self) -> Option<Miss> {
+        self.clock.ended()
     }
 
     fn clusters(&self) -> u64 {
@@ -166,8 +205,8 @@ impl<P: Plan> Walker<'_, '_, P> {
         let mut proven = self.plan.head_proven();
         let mut i = 0;
         while i < self.plan.count() {
-            if self.out_of_time() {
-                return Err(Miss::Deadline);
+            if let Some(end) = self.out_of_time() {
+                return Err(end);
             }
             if let Some(end) = self.passes(&runs, i) {
                 proven = proven.max(end);
@@ -177,14 +216,14 @@ impl<P: Plan> Walker<'_, '_, P> {
             }
             let hyp = match self.relocate(&runs, i, proven, &mut placed) {
                 Ok(hyp) => hyp,
-                Err(Miss::Deadline) => return Err(Miss::Deadline),
+                Err(end) if end.is_end() => return Err(end),
                 Err(miss) => {
                     let bridge = Bridge {
                         space: self.space,
                         runs: &runs,
                         lo: proven.div_ceil(cs),
                         clusters: self.clusters(),
-                        deadline: self.deadline,
+                        clock: self.clock,
                     };
                     let Some(bridged) = self.plan.bridge(i, &bridge) else {
                         return Err(miss);
@@ -258,7 +297,7 @@ impl<P: Plan> Walker<'_, '_, P> {
                     return Ok(Self::choose(found, proven, placed));
                 }
                 Ok(_) => last_miss = Miss::NoPlace,
-                Err(Miss::Deadline) => return Err(Miss::Deadline),
+                Err(end) if end.is_end() => return Err(end),
                 Err(miss) => last_miss = miss,
             }
             // Skip the rest of this cluster: its checkpoints share the place.
@@ -324,9 +363,10 @@ impl<P: Plan> Walker<'_, '_, P> {
                     overlaps(&probe, &used, cs)
                 };
                 let hit = |window: &[u8]| self.plan.locate(k, window);
+                // D-721 (review P7): the sweep says whether the deadline, the
+                // stop, a read or the match cap ended it.
                 self.space
-                    .sweep(at % cs, &skip, &hit, self.deadline, MAX_SWEEP_HITS)
-                    .ok_or(Miss::TooMany)?
+                    .sweep(at % cs, &skip, &hit, self.clock, MAX_SWEEP_HITS)?
             }
         };
         let mut found: Vec<Hypothesis> = Vec::new();
@@ -378,8 +418,8 @@ impl<P: Plan> Walker<'_, '_, P> {
             (min_split..=max_split).take(MAX_SPLITS as usize).collect()
         };
         for split in splits {
-            if self.out_of_time() {
-                return Err(Miss::Deadline);
+            if let Some(end) = self.out_of_time() {
+                return Err(end);
             }
             let mut hyp: Vec<Run> = closed.to_vec();
             if split > current.fc {
@@ -427,8 +467,8 @@ impl<P: Plan> Walker<'_, '_, P> {
             // read, and the deadline and the stop are polled before each.
             let mut foreign = 0usize;
             for fc in lo..p {
-                if self.out_of_time() {
-                    return Err(Miss::Deadline);
+                if let Some(end) = self.out_of_time() {
+                    return Err(end);
                 }
                 if read_file(self.space, &hyp, fc * cs, cs as usize)
                     .is_some_and(|c| self.plan.foreign(&c))
@@ -561,12 +601,100 @@ mod tests {
         let walker = Walker {
             space: &space,
             plan: &plan,
-            deadline: Instant::now() + Duration::from_secs(600),
-            stop: &stop,
+            clock: Clock {
+                deadline: Instant::now() + Duration::from_secs(600),
+                stop: &stop,
+            },
         };
         // Unbounded, the count would read about FAR clusters for each of
-        // about FAR break positions.
-        assert!(matches!(walker.walk(0), Err(Miss::Deadline)));
+        // about FAR break positions. D-721: the stop is named as such.
+        assert!(matches!(walker.walk(0), Err(Miss::Stopped)));
         assert_eq!(plan.calls.load(Ordering::SeqCst), 10);
+    }
+
+    /// A plan whose second checkpoint is found by a locator sweep for
+    /// `MARK` at any cluster start.
+    struct SweptPlan;
+
+    impl Plan for SweptPlan {
+        fn len(&self) -> u64 {
+            4 * CS
+        }
+        fn head_proven(&self) -> u64 {
+            0
+        }
+        fn count(&self) -> usize {
+            2
+        }
+        fn span(&self, i: usize) -> (u64, u64) {
+            (i as u64 * 2 * CS, i as u64 * 2 * CS + CS)
+        }
+        fn check(
+            &self,
+            i: usize,
+            read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
+        ) -> Option<u64> {
+            let (start, end) = self.span(i);
+            (i == 0 || read(start, 8)? == MARK).then_some(end)
+        }
+        fn locator(&self, i: usize) -> Option<Locator> {
+            (i == 1).then_some(Locator::At(2 * CS))
+        }
+        fn locate(&self, _i: usize, window: &[u8]) -> bool {
+            window.starts_with(MARK)
+        }
+        fn strong(&self) -> bool {
+            true
+        }
+    }
+
+    /// D-721 (review P7): a locator sweep that the head's deadline or the
+    /// run's stop ends is out of time or stopped, not "too many matches".
+    #[test]
+    fn d721_locator_sweep_at_the_deadline_is_not_too_many() {
+        let source = MemSource::new(vec![0u8; (64 * CS) as usize]);
+        let space = Space {
+            source: &source,
+            cs: CS,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: 64 * CS,
+            }],
+        };
+        let runs = [Run {
+            fc: 0,
+            vol: 0,
+            len: 4,
+        }];
+        let never = Stop::never();
+        let expired = Walker {
+            space: &space,
+            plan: &SweptPlan,
+            clock: Clock {
+                deadline: Instant::now(),
+                stop: &never,
+            },
+        };
+        assert!(matches!(
+            expired.relocate_at(&runs, 1, 1, 1),
+            Err(Miss::Deadline)
+        ));
+        let interrupt = Interrupt::new();
+        let stop = Stop::new(Instant::now(), Duration::ZERO, Some(interrupt.clone()));
+        interrupt.request();
+        let stopped = Walker {
+            space: &space,
+            plan: &SweptPlan,
+            clock: Clock {
+                deadline: Instant::now() + Duration::from_secs(600),
+                stop: &stop,
+            },
+        };
+        assert!(matches!(
+            stopped.relocate_at(&runs, 1, 1, 1),
+            Err(Miss::Stopped)
+        ));
+        assert!(matches!(stopped.walk(0), Err(Miss::Stopped)));
     }
 }
