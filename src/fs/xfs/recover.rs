@@ -77,6 +77,9 @@ struct Slots {
     /// D-581: free slots the group's AGI counts, or the slots its tree
     /// listed when that is more.
     free: u64,
+    /// D-687: the group's inode tree could not be walked; none of its slots
+    /// are listed and every free one its AGI counts is in `left`.
+    unreadable: bool,
 }
 
 /// What one free inode slot held.
@@ -332,7 +335,16 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             true
         });
         self.charge((walk.blocks_read as u64).saturating_mul(sb.block_size));
-        result?;
+        if result.is_err() {
+            // D-687: the AGI was read, so its free count says how many slots
+            // the unreadable tree kept from the scan.
+            return Ok(Slots {
+                numbers: Vec::new(),
+                left: agi_free,
+                free: agi_free,
+                unreadable: true,
+            });
+        }
         let listed = numbers.len() as u64;
         let left = if capped || walk.truncated {
             agi_free.saturating_sub(listed).max(u64::from(capped))
@@ -343,6 +355,7 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             numbers,
             left,
             free: agi_free.max(listed + left),
+            unreadable: false,
         })
     }
 
@@ -387,6 +400,10 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
     /// D-581: the free slots of the groups not reached are the superblock's
     /// free inode count less those of the groups reached, not every block
     /// left counted as inode room.
+    ///
+    /// D-687: a group whose inode tree cannot be walked counts the free
+    /// inodes of its AGI as unscanned; one whose AGI cannot be read leaves
+    /// its share to the superblock count, as an unreached group does.
     fn scan_inodes(&mut self) -> Vec<Candidate> {
         let volume = self.volume;
         let sb = &volume.sb;
@@ -394,6 +411,9 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         let mut found = Vec::new();
         let mut scanned = 0u64;
         let mut free_reached = 0u64;
+        // D-687: a group whose AGI could not be read was passed with no free
+        // count of its own.
+        let mut uncounted = false;
         let mut ag = 0;
         while ag < sb.ag_count {
             if scanned >= budget || self.stop() || found.len() >= self.cap() {
@@ -412,10 +432,14 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             }
             let Ok(slots) = self.free_slots(ag) else {
                 self.stats.mft_skipped += 1;
+                uncounted = true;
                 ag += 1;
                 continue;
             };
             free_reached = free_reached.saturating_add(slots.free);
+            if slots.unreadable {
+                self.stats.mft_skipped += 1;
+            }
             let mut left = slots.left;
             for (index, number) in slots.numbers.iter().copied().enumerate() {
                 if scanned >= budget || self.stop() || found.len() >= self.cap() {
@@ -432,7 +456,7 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             self.stats.mft_unscanned = self.stats.mft_unscanned.saturating_add(left);
             ag += 1;
         }
-        if ag < sb.ag_count {
+        if ag < sb.ag_count || uncounted {
             self.stats.mft_unscanned = self
                 .stats
                 .mft_unscanned
