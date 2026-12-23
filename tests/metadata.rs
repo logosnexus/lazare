@@ -3078,3 +3078,37 @@ fn d703_ntfs_resident_bytes_are_charged_to_the_piece_budget() {
     assert_eq!(first.total_length(), 512, "a resident value is kept whole");
     assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
 }
+
+/// D-742 (review N17): `--max-work-per-candidate` meters the metadata pass's
+/// analysis and its decode check, as it does every carve: an entry that
+/// reaches it is skipped with `WORK_LIMIT`, not examined without a bound.
+#[test]
+fn d742_metadata_analysis_and_validation_are_metered() {
+    let payload = png_1x1();
+    let len = payload.len() as u64;
+    let image = fat_image(&payload, None, true, false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, _) = direct_metadata_pass(&image, dir.path(), |_| {});
+    assert!(!results.is_empty());
+    assert_eq!(stats.work_limited, 0);
+
+    // Too little for the analysis (two passes over the file).
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
+        opts.max_work_per_candidate = len;
+    });
+    assert!(results.is_empty());
+    assert_eq!(stats.work_limited, 1);
+    assert_eq!(stats.parse_failed, 0, "a work stop is not a parse failure");
+    assert!(warnings.iter().any(|w| w.code == "WORK_LIMIT"));
+
+    // Enough for the analysis, not for the decode check after it.
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
+        opts.max_work_per_candidate = 3 * len;
+    });
+    assert!(results.is_empty());
+    assert_eq!(stats.work_limited, 1);
+    assert!(warnings.iter().any(|w| w.code == "WORK_LIMIT"));
+}

@@ -273,7 +273,8 @@ behind it where one exists.
   4 MiB slices of a long metadata read, not inside one step: the runs of one
   `$MFT` record, and the indexing of a USN journal already read into memory,
   finish before the stop is seen. `--max-work-per-candidate` counts the bytes
-  each analyzer and validator reads; the pixels a JPEG or PNG check decodes
+  each analyzer and validator reads, for a carve and for a deleted file that
+  `--recover metadata` examines alike; the pixels a JPEG or PNG check decodes
   are bounded by `--max-validator-memory` instead.
 - **Panic containment.** A panic in one candidate's analysis is contained and
   reported (`CANDIDATE_PANIC`, exit 3). This is defence in depth, not a

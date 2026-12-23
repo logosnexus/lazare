@@ -447,7 +447,7 @@ fn custom_record(offset: u64, len: u64) -> CarvedData {
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        crop_repair: false,
+        crop_repair: None,
         recovered_rows: None,
         total_rows: None,
         validation: Validation::Unverified,
@@ -526,4 +526,228 @@ fn d626_record_charge_counts_custom_names_and_list_capacity() {
         kept_record_bytes(&kept, 0) >= size,
         "never below the length"
     );
+}
+
+/// D-740 (review N5): the kept records never pin the bytes the write stage
+/// needs for its buffer. A growth past them is reported as a limit, the
+/// records are kept, and the buffer still fits.
+#[test]
+fn d740_kept_records_leave_the_write_buffer_free() {
+    let budget = Arc::new(MemoryBudget::new(1 << 20));
+    let mut records = HeldCharge::keeping(&budget, WRITE_BUF_LEN);
+    let mut warnings = Vec::new();
+    let small = vec![custom_record(0, 4096)];
+    recharge_records(&mut records, &small, "a test stage", &mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(records.held(), kept_record_bytes(&small, small.capacity()));
+
+    let mut big = custom_record(0, 4096);
+    if let Some(custom) = big.custom.as_mut() {
+        custom.name = "n".repeat((1 << 20) - 16 * 1024);
+    }
+    let kept = vec![big];
+    recharge_records(&mut records, &kept, "a test stage", &mut warnings).unwrap();
+    assert!(warnings.iter().any(|w| w.code == "CANDIDATE_LIMIT"));
+    assert!(budget.limit() >= WRITE_BUF_LEN);
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    assert!(
+        BudgetGuard::reserve_or_stop(&budget, WRITE_BUF_LEN, "test", &stop)
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// D-740 (review N5): a write buffer that cannot be reserved ends the write
+/// stage with `OUTPUT_WRITE_FAILED`, not the run, so the report of the
+/// finished scan is still built.
+#[test]
+fn d740_write_buffer_failure_is_a_warning_not_a_lost_report() {
+    let budget = Arc::new(MemoryBudget::new(1 << 20));
+    let mut held = HeldCharge::new(&budget);
+    assert!(held.try_grow(1 << 20, "test").unwrap());
+    let source = crate::io::tests::MemSource::new(vec![0u8; 8192]);
+    let out = tempfile::tempdir().unwrap();
+    let kept = vec![custom_record(0, 4096)];
+    let opts = ScanOptions::default();
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let mut stats = ScanStats::default();
+    let mut warnings = Vec::new();
+    let ctx = WriteCtx(
+        &source,
+        out.path(),
+        &kept,
+        &[],
+        ScanMode::Raw,
+        &opts,
+        &budget,
+        &stop,
+        &pool,
+    );
+    let files = publish_scan_outputs(ctx, &mut stats, &mut warnings).unwrap();
+    assert!(files.is_empty());
+    assert!(warnings
+        .iter()
+        .any(|w| w.code == "OUTPUT_WRITE_FAILED" && w.message.contains("write buffer")));
+}
+
+/// D-746 (review N26): a batch that no longer fits lets its carved files go
+/// and keeps its other outcomes for the statistics; the message counts files,
+/// not outcomes, and calls the let-go files discarded.
+#[test]
+fn d746_batch_over_the_cap_counts_files_and_keeps_other_outcomes() {
+    let budget = Arc::new(MemoryBudget::new(1 << 20));
+    let mut records = HeldCharge::new(&budget);
+    let mut outcomes = Vec::new();
+    let mut tally = KeptTally::default();
+    let batch = |offset| {
+        vec![
+            CarveOutcome::Carved(Box::new(custom_record(offset, 4096))),
+            CarveOutcome::Rejected("no footer".into()),
+        ]
+    };
+    assert!(keep_carve_batch(
+        batch(0),
+        (&mut records, u64::MAX),
+        &mut outcomes,
+        &mut tally
+    )
+    .unwrap());
+    let cap = records.held() + 1;
+    assert!(
+        !keep_carve_batch(batch(8192), (&mut records, cap), &mut outcomes, &mut tally).unwrap()
+    );
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, CarveOutcome::Rejected(_)))
+            .count(),
+        2,
+        "the second batch's rejection is kept"
+    );
+    assert_eq!((tally.examined, tally.carved, tally.discarded), (2, 1, 1));
+    let warning = carve_results_limit_warning(&tally, 5);
+    assert_eq!(warning.code, "CANDIDATE_LIMIT");
+    assert!(warning.message.contains("results of 1 carved file(s)"));
+    assert!(warning
+        .message
+        .contains("1 file(s) carved after them were discarded"));
+    assert!(warning.message.contains("5 candidate(s) were not carved"));
+}
+
+/// D-743 (review N18): a repaired row that overlaps an unreadable region
+/// fails that check, so it is `suspect` with that check as its reason, not
+/// `repaired` with `repair_revalidated`.
+#[test]
+fn d743_repaired_row_over_an_unreadable_region_is_not_repaired() {
+    let mut data = custom_record(0, 4096);
+    data.custom = None;
+    data.candidate.kind = FileType::Png;
+    data.repaired = true;
+    data.validation = Validation::Decoded;
+    data.validity = Validity::Repaired;
+    let mut kept = vec![data];
+    let mut stats = ScanStats::default();
+    let mut warnings = Vec::new();
+    apply_unreadable_regions(
+        &mut kept,
+        &[region(100, 10)],
+        false,
+        &mut stats,
+        &mut warnings,
+    );
+    assert_eq!(kept[0].validity, Validity::Suspect);
+    let row = build_carved_file(
+        1,
+        &kept[0],
+        "x.png".into(),
+        &[],
+        ScanMode::Raw,
+        &ScanOptions::default(),
+    );
+    assert_eq!(row.validity, Validity::Suspect);
+    assert_eq!(
+        row.validity_reason,
+        "failed_check:overlaps_unreadable_region"
+    );
+}
+
+/// D-744 (review N19): the results table and the footer add file sizes
+/// without overflowing; a metadata row's size is a declared size the image
+/// controls.
+#[test]
+fn d744_huge_declared_sizes_do_not_overflow_the_summary() {
+    let source = crate::io::tests::MemSource::new(vec![0u8; 4096]);
+    let regions = RegionLog::default();
+    let out = tempfile::tempdir().unwrap();
+    let input = ScanInput {
+        source: &source,
+        image: "mem",
+        image_identity: None,
+        image_len: 4096,
+        volumes: &[],
+        extra_extents: &[],
+        out_dir: out.path(),
+        unreadable_regions: &regions,
+        skip_unreadable: false,
+        interrupt: None,
+    };
+    let opts = ScanOptions::default();
+    let mut report = partial_report(&input, &opts, &ScanContext::default(), Vec::new());
+    let mut data = custom_record(0, 4096);
+    data.custom = None;
+    data.candidate.kind = FileType::Png;
+    let mut row = build_carved_file(1, &data, "x.png".into(), &[], ScanMode::Raw, &opts);
+    row.size = u64::MAX - 1;
+    report.files.push(row.clone());
+    report.files.push(row);
+    assert_eq!(total_size(report.files.iter()), u64::MAX);
+    print_summary(&report);
+}
+
+/// D-741 (review N16): a crop repair is rebuilt at write time under the
+/// validator limit it was built with, not the smaller one the pinned records
+/// leave, so the same bytes come back and the file is not reported as a
+/// changed source.
+#[test]
+fn d741_crop_repair_rebuild_uses_the_recorded_limits() {
+    use crate::signatures::build_plan;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/corpus/png/png_07_small_200x150.png");
+    let original = std::fs::read(path).unwrap();
+    let cut = original[..original.len() * 60 / 100].to_vec();
+    let full = ValidationLimits::default();
+    let replacement = build_plan(FileType::Png, &cut, full, None)
+        .ok()
+        .and_then(|plan| plan.replacement)
+        .expect("a crop repair");
+    let mut data = custom_record(0, cut.len() as u64);
+    data.custom = None;
+    data.candidate.kind = FileType::Png;
+    data.output_len = replacement.len() as u64;
+    data.crop_repair = Some(full);
+    // A pool whose pinned records leave little more than the rebuild needs.
+    let need = cut.len() as u64 + data.output_len;
+    let budget = Arc::new(MemoryBudget::new(64 << 20));
+    let mut held = HeldCharge::new(&budget);
+    assert!(held.try_grow((64 << 20) - need - 1024, "test").unwrap());
+    let small = ValidationLimits::new(full.max_validator_memory.min(budget.limit()));
+    let under_small = build_plan(FileType::Png, &cut, small, None)
+        .ok()
+        .and_then(|plan| plan.replacement);
+    assert_ne!(
+        under_small.as_deref(),
+        Some(replacement.as_slice()),
+        "the smaller limit gives other bytes"
+    );
+    let source = crate::io::tests::MemSource::new(cut);
+    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
+    let (_guard, rebuilt) = rebuild_crop_repair(&source, &data, (full, &stop), &budget)
+        .unwrap()
+        .expect("not stopped");
+    assert_eq!(rebuilt, replacement);
 }

@@ -452,7 +452,7 @@ fn joined_carved_data(spec: JoinedCarvedSpec<'_>) -> CarvedData {
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        crop_repair: false,
+        crop_repair: None,
         recovered_rows: None,
         total_rows: None,
         validation,

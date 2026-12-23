@@ -37,6 +37,9 @@ pub struct MetadataPassStats {
     pub mft_skipped: usize,
     /// H-35: NTFS records beyond the `$MFT` scan bound.
     pub mft_unscanned: u64,
+    /// D-742: entries skipped because their analysis or decode check reached
+    /// `--max-work-per-candidate`.
+    pub work_limited: usize,
 }
 
 /// One metadata result, either a new row or additive fields for an existing one.
@@ -629,12 +632,16 @@ fn push_history_warnings(
     }
 }
 
+/// D-742 (review N17): each type tried for an entry is one candidate for
+/// `--max-work-per-candidate`, as in the carve stage, and its decode check
+/// shares that candidate's counter. The counter of the accepted type is
+/// returned with it.
 fn metadata_analysis_for_entry(
     ctx: &MetadataPassCtx<'_>,
     state: &mut MetadataPassState<'_>,
     entry: &fsx::DeletedEntry,
     data: &[u8],
-) -> Option<(FileType, Analysis)> {
+) -> Option<(FileType, Analysis, WorkCounter)> {
     if data.len() < ctx.limits.min_size as usize {
         state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
         return None;
@@ -659,14 +666,34 @@ fn metadata_analysis_for_entry(
     }
     // A deleted-entry size is authoritative: the reconstructed buffer is exact,
     // so footer parsers must not ask for trailing bytes.
+    let mut work_limited = false;
     let found = selected.into_iter().find_map(|kind| {
-        match analyze_with_limits(kind, data, true, ctx.opts.pdf_eof, ctx.vlimits) {
-            Need::Analyzed(analysis) => Some((kind, analysis)),
-            Need::More | Need::Reject(_) | Need::WorkLimit => None,
+        let mut work = WorkCounter::new(effective_max_work(ctx.opts));
+        let meter = work.meter();
+        let need = analyze_with_limits_meter(
+            kind,
+            data,
+            true,
+            ctx.opts.pdf_eof,
+            ctx.vlimits,
+            Some(&meter),
+        );
+        work.absorb(&meter);
+        match need {
+            Need::Analyzed(analysis) => Some((kind, analysis, work)),
+            Need::WorkLimit => {
+                work_limited = true;
+                None
+            }
+            Need::More | Need::Reject(_) => None,
         }
     });
-    let Some((kind, analysis)) = found else {
-        state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+    let Some((kind, analysis, work)) = found else {
+        if work_limited {
+            state.stats.work_limited = state.stats.work_limited.saturating_add(1);
+        } else {
+            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+        }
         return None;
     };
     let prefix = analysis.end.min(data.len());
@@ -697,7 +724,7 @@ fn metadata_analysis_for_entry(
     if analysis.score < ctx.opts.min_score || (ctx.opts.complete_only && !analysis.complete) {
         return None;
     }
-    Some((kind, analysis))
+    Some((kind, analysis, work))
 }
 
 fn metadata_labels(
@@ -1018,11 +1045,18 @@ fn analyze_entry_contained(
             entry.record_offset.unwrap_or(u64::MAX - 1),
             "metadata_analyze",
         );
-        let (kind, analysis) = metadata_analysis_for_entry(ctx, state, entry, data)?;
+        let (kind, analysis, work) = metadata_analysis_for_entry(ctx, state, entry, data)?;
         let prefix = analysis.end.min(data.len());
         let checked = data.get(..prefix).unwrap_or(data);
-        let detail = validate_deep_detail(kind, checked, &analysis, ctx.vlimits);
-        Some((kind, analysis, detail))
+        // D-742: the decode check is metered with the analysis.
+        let meter = work.meter();
+        match validate_deep_detail_meter(kind, checked, &analysis, ctx.vlimits, Some(&meter)) {
+            Ok(detail) => Some((kind, analysis, detail)),
+            Err(_) => {
+                state.stats.work_limited = state.stats.work_limited.saturating_add(1);
+                None
+            }
+        }
     }));
     match outcome {
         Ok(found) => found,
@@ -1178,7 +1212,11 @@ fn process_metadata_entry(
     Ok(true)
 }
 
-fn append_metadata_pass_warnings(state: &mut MetadataPassState<'_>, max_candidates: u64) {
+fn append_metadata_pass_warnings(
+    state: &mut MetadataPassState<'_>,
+    max_candidates: u64,
+    max_work: u64,
+) {
     if state.stats.interrupted {
         state.warnings.push(Warning::new(
             "METADATA_INTERRUPTED",
@@ -1195,6 +1233,17 @@ fn append_metadata_pass_warnings(state: &mut MetadataPassState<'_>, max_candidat
         state.warnings.push(Warning::new(
             "METADATA_CANDIDATE_LIMIT",
             format!("deleted-metadata pass stopped at its {max_candidates} candidate limit"),
+        ));
+    }
+    if state.stats.work_limited > 0 {
+        // D-742: the same code as a carve candidate that reached the limit.
+        state.warnings.push(Warning::new(
+            "WORK_LIMIT",
+            format!(
+                "deleted-metadata pass skipped {} candidate(s) whose analysis or validation \
+                 reached --max-work-per-candidate ({} bytes); raise it to examine them",
+                state.stats.work_limited, max_work
+            ),
         ));
     }
     if state.stats.parse_failed > 0 {
@@ -1323,6 +1372,6 @@ pub fn run_metadata_pass(
             }
         }
     }
-    append_metadata_pass_warnings(&mut state, limits.max_candidates);
+    append_metadata_pass_warnings(&mut state, limits.max_candidates, effective_max_work(opts));
     Ok(take_metadata_pass(&mut state))
 }

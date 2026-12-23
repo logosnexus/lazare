@@ -830,6 +830,8 @@ fn html_options(args: &ScanArgs) -> crate::html::HtmlOptions {
     crate::html::HtmlOptions {
         max_decode_memory: validator.min(args.max_memory),
         max_source_bytes: within(defaults.max_source_bytes),
+        // D-747 (review N29): and the carved bytes read for previews in all.
+        max_decoded_bytes: within(defaults.max_decoded_bytes),
         max_exif_bytes: within(defaults.max_exif_bytes),
         sync: args.sync,
         ..defaults
@@ -1773,6 +1775,9 @@ fn merge_metadata_report(
     // D-290: a Ctrl-C that stopped the metadata pass makes the run
     // interrupted, as one that stopped the scan does.
     report.interrupted |= stats.interrupted;
+    // D-745 (review N22): a stop at the time budget is a wall-clock stop,
+    // marked as one, as it is when it ends the scan itself.
+    report.nondeterministic_stop |= stats.time_limited;
     report.stats.candidates = report.stats.candidates.saturating_add(stats.candidates);
     report.stats.carved = report.stats.carved.saturating_add(stats.added);
     report.stats.bytes_written = report.stats.bytes_written.saturating_add(added_bytes);
@@ -2456,6 +2461,52 @@ mod display_flag_tests {
         assert_eq!(html.max_source_bytes, 32 << 20);
         assert_eq!(html.max_exif_bytes, 32 << 20);
         assert!(html.max_decode_memory <= 32 << 20);
+    }
+
+    /// D-747 (review N29): the total carved bytes read for previews is a
+    /// bound of the page too, so it is no more than `--max-memory` either.
+    #[test]
+    fn d747_html_preview_total_stays_within_max_memory() {
+        let defaults = crate::html::HtmlOptions::default();
+        let html = html_options(&scan_ok(&[]));
+        assert_eq!(html.max_decoded_bytes, defaults.max_decoded_bytes);
+        let html = html_options(&scan_ok(&["--max-memory", "64M"]));
+        assert_eq!(html.max_decoded_bytes, 64 << 20);
+    }
+
+    /// D-745 (review N22): a `--recover metadata` pass that stopped at the
+    /// time budget makes the report a wall-clock stop.
+    #[test]
+    fn d745_metadata_time_stop_is_nondeterministic() {
+        let source = crate::io::tests::MemSource::new(vec![0u8; 4096]);
+        let regions = crate::io::RegionLog::default();
+        let out = tempfile::tempdir().unwrap();
+        let input = scan::ScanInput {
+            source: &source,
+            image: "mem",
+            image_identity: None,
+            image_len: 4096,
+            volumes: &[],
+            extra_extents: &[],
+            out_dir: out.path(),
+            unreadable_regions: &regions,
+            skip_unreadable: false,
+            interrupt: None,
+        };
+        let opts = ScanOptions::default();
+        let ctx = ScanContext::default();
+        let mut report = scan::partial_report(&input, &opts, &ctx, Vec::new());
+        assert!(!report.nondeterministic_stop);
+        let untimed = MetadataPassStats::default();
+        merge_metadata_report(&mut report, Vec::new(), untimed, Vec::new());
+        assert!(!report.nondeterministic_stop);
+        let timed = MetadataPassStats {
+            time_limited: true,
+            ..MetadataPassStats::default()
+        };
+        merge_metadata_report(&mut report, Vec::new(), timed, Vec::new());
+        assert!(report.nondeterministic_stop);
+        assert!(!report.interrupted);
     }
 
     #[test]

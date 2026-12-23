@@ -20,7 +20,7 @@ pub(super) fn carve_candidates(
     // concurrent buffers. A fixed multiple of the thread count keeps result
     // order deterministic (`par_iter().collect()` preserves input order).
     let batch_size = thread_count.max(1).saturating_mul(4);
-    let mut carved = 0usize;
+    let mut tally = KeptTally::default();
     // Results may pin at most half the pool, so the carve buffers of the
     // candidates still to come keep room to work.
     let records_cap = budget.limit() / 2;
@@ -28,29 +28,88 @@ pub(super) fn carve_candidates(
         if stop.check() {
             break;
         }
-        let mut batch_out = carve_batch(source, batch, opts, &budget, pool, &carve_progress, stop)?;
+        let batch_out = carve_batch(source, batch, opts, &budget, pool, &carve_progress, stop)?;
         // D-309: the results stay until the write stage, so they are charged
         // for the rest of the scan. When they no longer fit, the candidates
         // left are not carved and the run says so.
-        let bytes = batch_out.iter().map(outcome_bytes).sum::<u64>();
-        if records.held().saturating_add(bytes) > records_cap
-            || !records.try_grow(bytes, "keeping carve results")?
-        {
-            warnings.push(Warning::new(
-                "CANDIDATE_LIMIT",
-                format!(
-                    "--max-memory holds the results of {carved} carved candidate(s); the other {} \
-                     were not carved (raise --max-memory to carve them)",
-                    candidates.len() - carved
-                ),
-            ));
+        let left = candidates
+            .len()
+            .saturating_sub(tally.examined.saturating_add(batch.len()));
+        let kept = keep_carve_batch(batch_out, (records, records_cap), &mut outcomes, &mut tally)?;
+        if !kept {
+            warnings.push(carve_results_limit_warning(&tally, left));
             break;
         }
-        carved += batch_out.len();
-        outcomes.append(&mut batch_out);
     }
     drop(carve_phase);
     Ok((outcomes, budget))
+}
+
+/// D-746 (review N26): what the carve stage kept, for its `CANDIDATE_LIMIT`
+/// message.
+#[derive(Debug, Default)]
+pub(super) struct KeptTally {
+    /// Candidates whose outcomes were kept, carved or not.
+    pub(super) examined: usize,
+    /// Kept outcomes that are carved files.
+    pub(super) carved: usize,
+    /// Files carved in the batch that did not fit and were let go.
+    pub(super) discarded: usize,
+}
+
+/// D-309, D-746: charge one batch of carve outcomes to the kept records and
+/// keep it, or, when it does not fit, let its carved files go and keep its
+/// other outcomes (rejections, contained panics, limits), which are small,
+/// so the statistics and warnings still count them. `false` means the batch
+/// did not fit and the stage stops.
+pub(super) fn keep_carve_batch(
+    mut batch_out: Vec<CarveOutcome>,
+    (records, records_cap): (&mut HeldCharge, u64),
+    outcomes: &mut Vec<CarveOutcome>,
+    tally: &mut KeptTally,
+) -> Result<bool> {
+    let bytes = outcomes_bytes(&batch_out);
+    if records.held().saturating_add(bytes) <= records_cap
+        && records.try_grow(bytes, "keeping carve results")?
+    {
+        tally.examined = tally.examined.saturating_add(batch_out.len());
+        tally.carved = tally.carved.saturating_add(carved_count(&batch_out));
+        outcomes.append(&mut batch_out);
+        return Ok(true);
+    }
+    tally.discarded = carved_count(&batch_out);
+    batch_out.retain(|outcome| !matches!(outcome, CarveOutcome::Carved(_)));
+    if records.try_grow(outcomes_bytes(&batch_out), "keeping carve results")? {
+        outcomes.append(&mut batch_out);
+    }
+    Ok(false)
+}
+
+fn carved_count(batch: &[CarveOutcome]) -> usize {
+    batch
+        .iter()
+        .filter(|outcome| matches!(outcome, CarveOutcome::Carved(_)))
+        .count()
+}
+
+fn outcomes_bytes(batch: &[CarveOutcome]) -> u64 {
+    batch.iter().fold(0u64, |sum, outcome| {
+        sum.saturating_add(outcome_bytes(outcome))
+    })
+}
+
+/// D-746 (review N26): the carve stage stopped because its results filled
+/// the share of `--max-memory` they may hold.
+pub(super) fn carve_results_limit_warning(tally: &KeptTally, not_carved: usize) -> Warning {
+    Warning::new(
+        "CANDIDATE_LIMIT",
+        format!(
+            "--max-memory holds the results of {} carved file(s); {} file(s) carved after them \
+             were discarded and {not_carved} candidate(s) were not carved (raise --max-memory \
+             to keep them)",
+            tally.carved, tally.discarded
+        ),
+    )
 }
 
 /// D-309: what one carve outcome keeps on the heap until the write stage.
@@ -239,6 +298,8 @@ struct CarveFinalize<'a> {
     output_len: u64,
     tail_trimmed_bytes: u64,
     opts: &'a ScanOptions,
+    /// D-741: the validator limits the repair was built under.
+    limits: ValidationLimits,
 }
 
 fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
@@ -252,6 +313,7 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         output_len,
         tail_trimmed_bytes,
         opts,
+        limits,
     } = ctx;
     let Some(prefix) = prefix.get(..end) else {
         return Err(CarveOutcome::Rejected("invalid carved length".into()));
@@ -324,7 +386,7 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         sha256_original: repair.sha256_original,
         repaired: repair.repaired,
         repair_suffix: repair.suffix,
-        crop_repair: repair.replacement.is_some(),
+        crop_repair: repair.replacement.is_some().then_some(limits),
         recovered_rows: repair.recovered_rows,
         total_rows: repair.total_rows,
         validation,
@@ -567,6 +629,7 @@ fn finalize_analyzed_candidate<'a, 'b>(
         output_len,
         tail_trimmed_bytes,
         opts,
+        limits,
     }) {
         Ok(data) => Ok(CarveOutcome::Carved(Box::new(data))),
         Err(outcome) => Ok(outcome),

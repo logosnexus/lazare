@@ -347,7 +347,7 @@ fn d309_carve_results_are_charged_and_bounded() {
         .find(|w| w.code == "CANDIDATE_LIMIT")
         .expect("the result records must hit the limit");
     assert!(
-        limit.message.contains("carved candidate"),
+        limit.message.contains("carved file"),
         "{}",
         limit.message
     );
