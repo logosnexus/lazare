@@ -784,3 +784,57 @@ fn sectors_of_other_formats_are_not_taken_for_a_fat_volume() {
         );
     }
 }
+
+/// D-700 (review 2026-12-23, N3): FAT12/16 read only the first FAT copy, so
+/// a first copy that lost a live file's chain reported the file's clusters
+/// as free. The copies are now compared: when they disagree the volume is
+/// kept with allocation unknown, its deleted files are still recovered
+/// with an unknown allocation state, and `--mode unallocated` reads none of
+/// it. A damaged first copy that is no FAT at all falls back to the second.
+#[test]
+fn d700_fat16_copies_that_disagree_leave_allocation_unknown() {
+    let mut volume = Volume::new(Width::Fat16);
+    let cluster = volume.cluster_size();
+    let (png, jpeg) = payloads(cluster);
+    let live = volume.add_file(b"KEEP    PNG", &png, None);
+    let gone = volume.add_file(b"PHOTO   JPG", &jpeg, None);
+    volume.delete(gone);
+    let image = volume.image();
+    let known = detect(&image);
+    assert!(!known.allocation_unknown(), "{:?}", known.details);
+    assert!(deleted(&image).iter().all(|e| !e.allocation_unknown));
+
+    let mut damaged = image.clone();
+    damaged[BPS + live * 2..BPS + live * 2 + 2].fill(0);
+    let info = detect(&damaged);
+    assert_eq!(info.kind, FsKind::Fat16);
+    assert!(info.allocation_unknown(), "{:?}", info.details);
+    assert!(info.free_extents.is_empty());
+    assert_eq!(info.free_clusters, 0);
+    let entries = deleted(&damaged);
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|e| e.allocation_unknown), "{entries:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fat_copies_differ.img");
+    stdfs::write(&path, &damaged).unwrap();
+    let report = scan_json(&path, dir.path(), &["--mode", "unallocated"]);
+    assert_eq!(report["filesystem"]["details"]["allocation"], "unknown");
+    assert!(report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "VOLUME_ALLOCATION_UNKNOWN"));
+    assert!(report["files"].as_array().unwrap().is_empty());
+
+    // A first copy without a media descriptor is no FAT: the second is used.
+    let mut wiped = image;
+    wiped[BPS..BPS + volume.fat_sectors * BPS].fill(0);
+    let info = detect(&wiped);
+    assert!(!info.allocation_unknown(), "{:?}", info.details);
+    assert!(
+        info.details["fat_copy"].contains("copy 2"),
+        "{:?}",
+        info.details
+    );
+}

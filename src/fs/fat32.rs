@@ -85,6 +85,9 @@ struct Fat32Geometry {
     volume_len: u64,
     root_cluster: u64,
     serial: u32,
+    /// D-700: the FAT copy `BPB_ExtFlags` names as the only one kept up to
+    /// date, when mirroring is disabled (FAT32 only).
+    active_fat: Option<u32>,
 }
 
 fn parse_geometry(boot: &[u8], offset: u64, max_len: u64) -> Result<Fat32Geometry> {
@@ -100,6 +103,7 @@ fn parse_geometry(boot: &[u8], offset: u64, max_len: u64) -> Result<Fat32Geometr
     let fat_size = u64::from(le32(boot, 0x24));
     let root_cluster = u64::from(le32(boot, 0x2c));
     let serial = le32(boot, 0x43);
+    let ext_flags = le16(boot, 0x28);
 
     if !(512..=4096).contains(&bps) || !bps.is_power_of_two() {
         bail!("FAT32: invalid bytes/sector {bps}");
@@ -195,6 +199,7 @@ fn parse_geometry(boot: &[u8], offset: u64, max_len: u64) -> Result<Fat32Geometr
         volume_len: total_sectors * u64::from(bps),
         root_cluster,
         serial,
+        active_fat: (ext_flags & 0x80 != 0).then_some(u32::from(ext_flags & 0x0F)),
     })
 }
 
@@ -330,64 +335,277 @@ fn fat32_table_problem(fat: &[u8], root_cluster: u64) -> Option<String> {
     }
 }
 
-/// Read the first FAT copy that passes [`fat32_table_problem`]; a damaged
-/// primary FAT falls back to the next copy and records which one was used.
-fn read_fat32_table(
+/// D-700: the FAT a volume is read through, chosen among its copies.
+struct FatChoice {
+    /// The table as 32-bit little-endian entries, whatever the on-disk width.
+    table: Vec<u8>,
+    /// Which copy was used and why, when it is not the first (`fat_copy`).
+    note: Option<String>,
+    /// Why the table cannot say which clusters are free: two copies that
+    /// both look like a FAT disagree, and nothing tells which one is right.
+    disagree: Option<String>,
+}
+
+/// D-700: how another FAT copy compares with the one in use.
+enum CopyCheck {
+    /// Same value for every cluster.
+    Agrees,
+    /// Unreadable or no FAT (no media descriptor, root cluster free): it can
+    /// neither confirm nor contradict the copy in use.
+    Unusable,
+    /// `entries` cluster entries differ, the first at cluster `first`.
+    Differs { entries: u64, first: u64 },
+}
+
+/// D-700: bytes of a FAT32 copy compared per read, so a second copy never
+/// doubles the memory the table takes.
+const FAT_COMPARE_SLICE: usize = 4 * 1024 * 1024;
+
+fn fat_copy_offset(geom: &Fat32Geometry, copy: u32) -> Result<u64> {
+    geom.fat_offset
+        .checked_add(
+            u64::from(copy).saturating_mul(geom.fat_size.saturating_mul(u64::from(geom.bps))),
+        )
+        .context("FAT: FAT copy offset overflow")
+}
+
+/// Why a FAT12/16 table (on-disk bytes) is no FAT, or `None`. The first FAT
+/// entry carries the media descriptor (0xF0 or more) in its low byte; a
+/// zeroed or foreign area is no FAT table, whatever the boot sector claims.
+fn legacy_table_problem(raw: &[u8]) -> Option<String> {
+    raw.first()
+        .is_none_or(|media| *media < 0xF0)
+        .then(|| "the first FAT entry is not a media descriptor".to_string())
+}
+
+/// Read one copy whole, as 32-bit entries; `Ok(Err(problem))` when it is no FAT.
+fn read_fat_copy(
     ctx: &VolumeCtx<'_>,
-    geom: &Fat32Geometry,
-) -> Result<(Vec<u8>, Option<String>)> {
-    let len = usize::try_from(geom.fat_bytes_needed).context("FAT32: table too large")?;
-    let copy_len = geom.fat_size.saturating_mul(u64::from(geom.bps));
-    let mut first_problem = None;
-    for copy in 0..u64::from(geom.num_fats.max(1)) {
-        let at = geom
-            .fat_offset
-            .checked_add(copy.saturating_mul(copy_len))
-            .context("FAT32: FAT copy offset overflow")?;
-        let fat = ctx
-            .read_vec(at, len)
-            .with_context(|| format!("FAT32: cannot read FAT at byte {at}"))?;
-        match fat32_table_problem(&fat, geom.root_cluster) {
-            None if copy == 0 => return Ok((fat, None)),
-            None => {
-                let note = format!(
-                    "FAT copy {} used: {}",
-                    copy + 1,
-                    first_problem.unwrap_or_default()
-                );
-                return Ok((fat, Some(note)));
+    layout: &FatLayout,
+    copy: u32,
+) -> Result<std::result::Result<Vec<u8>, String>> {
+    let geom = &layout.geom;
+    let len = usize::try_from(geom.fat_bytes_needed).context("FAT: table too large")?;
+    let at = fat_copy_offset(geom, copy)?;
+    let raw = ctx
+        .read_vec(at, len)
+        .with_context(|| format!("FAT: cannot read FAT at byte {at}"))?;
+    Ok(match layout.width {
+        FatWidth::Fat32 => match fat32_table_problem(&raw, geom.root_cluster) {
+            None => Ok(raw),
+            Some(problem) => Err(problem),
+        },
+        width => match legacy_table_problem(&raw) {
+            None => Ok(normalise_legacy_fat(&raw, width, geom.total_clusters)?),
+            Some(problem) => Err(problem),
+        },
+    })
+}
+
+/// D-700: count the data-cluster entries (cluster 2 on; 0 and 1 hold the
+/// media descriptor and the dirty flags) whose 28-bit values differ between
+/// `a` and `b`, two runs of 32-bit entries that start at cluster `base`.
+fn count_differences(a: &[u8], b: &[u8], base: u64, diff: &mut (u64, Option<u64>)) {
+    for (index, (x, y)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let cluster = base.saturating_add(index as u64);
+        if cluster >= 2
+            && u32::from_le_bytes(*x) & 0x0FFF_FFFF != u32::from_le_bytes(*y) & 0x0FFF_FFFF
+        {
+            diff.0 = diff.0.saturating_add(1);
+            diff.1.get_or_insert(cluster);
+        }
+    }
+}
+
+/// D-700: compare copy `copy` with `table`, the copy in use.
+fn check_fat_copy(
+    ctx: &VolumeCtx<'_>,
+    layout: &FatLayout,
+    copy: u32,
+    table: &[u8],
+) -> Result<CopyCheck> {
+    let geom = &layout.geom;
+    let mut diff = (0u64, None);
+    if layout.width == FatWidth::Fat32 {
+        // Read in slices: the copy in use is already held, and up to 512 MiB.
+        let Ok(at) = fat_copy_offset(geom, copy) else {
+            return Ok(CopyCheck::Unusable);
+        };
+        let root_at = usize::try_from(geom.root_cluster.saturating_mul(4)).unwrap_or(usize::MAX);
+        let mut root_used = false;
+        let mut done = 0usize;
+        while done < table.len() {
+            let want = FAT_COMPARE_SLICE.min(table.len() - done);
+            let Some(mine) = table.get(done..done.saturating_add(want)) else {
+                break;
+            };
+            let Ok(theirs) = ctx.read_vec(at.saturating_add(done as u64), want) else {
+                return Ok(CopyCheck::Unusable);
+            };
+            if done == 0 && theirs.first().is_none_or(|media| *media < 0xF0) {
+                return Ok(CopyCheck::Unusable);
             }
-            Some(problem) => {
-                first_problem.get_or_insert(problem);
+            if let Some(entry) = root_at
+                .checked_sub(done)
+                .and_then(|off| theirs.get(off..off.checked_add(4)?))
+            {
+                root_used = <[u8; 4]>::try_from(entry)
+                    .is_ok_and(|raw| u32::from_le_bytes(raw) & 0x0FFF_FFFF != 0);
+            }
+            if mine != theirs.as_slice() {
+                count_differences(mine, &theirs, (done / 4) as u64, &mut diff);
+            }
+            done = done.saturating_add(want);
+        }
+        if !root_used {
+            return Ok(CopyCheck::Unusable);
+        }
+    } else {
+        // FAT12/16 tables are at most 128 KiB: read and expand the copy whole.
+        let Ok(Ok(theirs)) = read_fat_copy(ctx, layout, copy) else {
+            return Ok(CopyCheck::Unusable);
+        };
+        count_differences(table, &theirs, 0, &mut diff);
+    }
+    Ok(match diff {
+        (0, _) | (_, None) => CopyCheck::Agrees,
+        (entries, Some(first)) => CopyCheck::Differs { entries, first },
+    })
+}
+
+/// D-700 (review 2026-12-23, N3): read the FAT through every copy.
+///
+/// The first copy that looks like a FAT ([`fat32_table_problem`], or the
+/// media descriptor for FAT12/16) is used (D-174: a damaged primary falls
+/// back to the next copy); every other copy that looks like a FAT is then
+/// compared with it. A first copy that keeps its first entries but lost the
+/// rest of its chains used to be trusted and report live files as free;
+/// when two copies disagree nothing says which is right, so the choice says
+/// so and the caller marks allocation unknown. With FAT32 mirroring disabled
+/// only the active copy is current, so it is read first and not compared.
+fn choose_fat(ctx: &VolumeCtx<'_>, layout: &FatLayout) -> Result<FatChoice> {
+    let geom = &layout.geom;
+    let copies = geom.num_fats.max(1);
+    let active = geom.active_fat.filter(|&a| a < copies);
+    let mut order: Vec<u32> = active.into_iter().collect();
+    order.extend((0..copies).filter(|&c| Some(c) != active));
+    let mut first_problem: Option<String> = None;
+    let mut chosen = None;
+    for &copy in &order {
+        match read_fat_copy(ctx, layout, copy)? {
+            Ok(table) => {
+                chosen = Some((copy, table));
+                break;
+            }
+            Err(problem) => {
+                first_problem.get_or_insert(format!("copy {}: {problem}", copy + 1));
             }
         }
     }
-    bail!(
-        "FAT32: the FAT at byte {} is not a valid table ({})",
-        geom.fat_offset,
-        first_problem.unwrap_or_default()
-    )
+    let Some((copy, table)) = chosen else {
+        let problem = first_problem.unwrap_or_default();
+        match layout.width {
+            FatWidth::Fat32 => bail!(
+                "FAT32: the FAT at byte {} is not a valid table ({problem})",
+                geom.fat_offset
+            ),
+            _ => bail!(
+                "FAT12/16: the FAT at byte {} is not a valid table: the first FAT entry \
+                 is not a media descriptor ({problem})",
+                geom.fat_offset
+            ),
+        }
+    };
+    let note = if Some(copy) == active && copy != 0 {
+        Some(format!(
+            "FAT copy {} used: mirroring is disabled and it is the active FAT",
+            copy + 1
+        ))
+    } else if Some(copy) == order.first().copied() {
+        None
+    } else {
+        Some(format!(
+            "FAT copy {} used: {}",
+            copy + 1,
+            first_problem.unwrap_or_default()
+        ))
+    };
+    let mut disagree = None;
+    if active.is_none() {
+        for other in (0..copies).filter(|&c| c != copy) {
+            if let CopyCheck::Differs { entries, first } =
+                check_fat_copy(ctx, layout, other, &table)?
+            {
+                let (low, high) = (copy.min(other) + 1, copy.max(other) + 1);
+                disagree = Some(format!(
+                    "FAT copies {low} and {high} disagree on {entries} cluster entries \
+                     (the first at cluster {first})"
+                ));
+                break;
+            }
+        }
+    }
+    Ok(FatChoice {
+        table,
+        note,
+        disagree,
+    })
 }
 
-/// Parse a FAT12/16/32 volume and return filesystem metadata/extents.
-pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
-    let geom = parse_geometry(boot, ctx.offset, ctx.max_len)?;
-    let (fat, fat_note) = read_fat32_table(ctx, &geom)?;
+/// What [`parse`] and [`parse_legacy`] report from the FAT: the table kept
+/// for the metadata pass, the free clusters and extents, and the details.
+/// D-700: when the copies disagree the volume is kept with allocation
+/// unknown, no cluster counted as free, and no table is kept, so the
+/// metadata pass reads the copies again and finds the same disagreement.
+#[allow(clippy::type_complexity)]
+fn allocation_from_fat(
+    ctx: &VolumeCtx<'_>,
+    layout: &FatLayout,
+) -> Result<(
+    Option<std::sync::Arc<[u8]>>,
+    u64,
+    Vec<Extent>,
+    BTreeMap<String, String>,
+)> {
+    let geom = &layout.geom;
+    let choice = choose_fat(ctx, layout)?;
     let (free_clusters, bad_clusters, extents) = fat_free_extents(
-        &fat,
+        &choice.table,
         geom.data_start_byte,
         geom.total_clusters,
         geom.cluster_size,
     )?;
-    let extents = clamp_free_extents(extents, ctx.offset, geom.volume_len);
-    let mut details = fat32_details(&geom, bad_clusters);
-    if let Some(note) = fat_note {
+    let mut details = fat32_details(geom, bad_clusters);
+    if let Some(note) = choice.note {
         details.insert("fat_copy".into(), note);
     }
+    if let Some(why) = &choice.disagree {
+        super::mark_allocation_unknown(&mut details, why);
+        return Ok((None, 0, Vec::new(), details));
+    }
+    let extents = clamp_free_extents(extents, ctx.offset, geom.volume_len);
+    Ok((Some(choice.table.into()), free_clusters, extents, details))
+}
+
+/// Parse a FAT12/16/32 volume and return filesystem metadata/extents.
+pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
+    let layout = FatLayout {
+        geom: parse_geometry(boot, ctx.offset, ctx.max_len)?,
+        width: FatWidth::Fat32,
+        root_dir_offset: 0,
+        root_dir_bytes: 0,
+    };
+    let geom = &layout.geom;
+    let (fat_cache, free_clusters, extents, details) = allocation_from_fat(ctx, &layout)?;
     let label = String::from_utf8_lossy(boot.get(0x47..0x52).unwrap_or(&[]))
         .trim_end_matches([' ', '\0'])
         .to_string();
-    let fat_cache: std::sync::Arc<[u8]> = fat.into();
 
     Ok(FsInfo {
         kind: FsKind::Fat32,
@@ -404,7 +622,7 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         partition_type: ctx.partition_type.clone(),
         label: Some(label),
         details,
-        fat_cache: Some(fat_cache),
+        fat_cache,
         boot_at: None,
     })
 }
@@ -539,6 +757,7 @@ fn parse_geometry_legacy(boot: &[u8], offset: u64, max_len: u64) -> Result<FatLa
             volume_len: total_sectors * bps64,
             root_cluster: 0,
             serial: le32(boot, 0x27),
+            active_fat: None,
         },
     })
 }
@@ -599,43 +818,11 @@ fn normalise_legacy_fat(raw: &[u8], width: FatWidth, total_clusters: u64) -> Res
     Ok(out)
 }
 
-/// The FAT as 32-bit little-endian entries, whatever the on-disk width.
-fn read_fat(ctx: &VolumeCtx<'_>, layout: &FatLayout) -> Result<Vec<u8>> {
-    let geom = &layout.geom;
-    let len = usize::try_from(geom.fat_bytes_needed).context("FAT: table too large")?;
-    let raw = ctx
-        .read_vec(geom.fat_offset, len)
-        .with_context(|| format!("FAT: cannot read FAT at byte {}", geom.fat_offset))?;
-    match layout.width {
-        FatWidth::Fat32 => Ok(raw),
-        width => {
-            // The first FAT entry carries the media descriptor (0xF0 or more) in its
-            // low byte. A zeroed or foreign area is no FAT table, whatever the boot
-            // sector claims; refusing it leaves the image to the raw scan.
-            if raw.first().is_none_or(|media| *media < 0xF0) {
-                bail!(
-                    "FAT12/16: the first FAT entry at byte {} is not a media descriptor",
-                    geom.fat_offset
-                );
-            }
-            normalise_legacy_fat(&raw, width, geom.total_clusters)
-        }
-    }
-}
-
 /// Parse a FAT12 or FAT16 volume.
 pub fn parse_legacy(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
     let layout = parse_geometry_legacy(boot, ctx.offset, ctx.max_len)?;
     let geom = &layout.geom;
-    let fat = read_fat(ctx, &layout)?;
-    let (free_clusters, bad_clusters, extents) = fat_free_extents(
-        &fat,
-        geom.data_start_byte,
-        geom.total_clusters,
-        geom.cluster_size,
-    )?;
-    let extents = clamp_free_extents(extents, ctx.offset, geom.volume_len);
-    let mut details = fat32_details(geom, bad_clusters);
+    let (fat_cache, free_clusters, extents, mut details) = allocation_from_fat(ctx, &layout)?;
     details.insert("fat_width".into(), layout.width.kind().to_string());
     details.insert(
         "root_entries".into(),
@@ -660,7 +847,7 @@ pub fn parse_legacy(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         partition_type: ctx.partition_type.clone(),
         label: Some(label),
         details,
-        fat_cache: Some(fat.into()),
+        fat_cache,
         boot_at: None,
     })
 }
@@ -939,6 +1126,9 @@ struct Fat32DeletedEntryCtx<'a, 'b> {
     ctx: &'a VolumeCtx<'b>,
     geom: &'a Fat32Geometry,
     fat: &'a [u8],
+    /// D-700: the FAT copies disagree, so `fat` cannot say which clusters
+    /// were reused.
+    allocation_unknown: bool,
     limits: &'a MetadataLimits,
     volume_end: u64,
     phys: u64,
@@ -957,6 +1147,7 @@ fn build_fat32_deleted_entry(
         ctx,
         geom,
         fat,
+        allocation_unknown,
         limits,
         volume_end,
         phys,
@@ -985,13 +1176,17 @@ fn build_fat32_deleted_entry(
         return Ok(None);
     }
     // D-151: only the bytes the cap keeps are examined and recovered.
-    let (overwritten, overwritten_runs) = reused_clusters(
-        fat,
-        start,
-        size.min(limits.max_entry_bytes),
-        geom.cluster_size,
-        geom.total_clusters,
-    );
+    let (overwritten, overwritten_runs) = if allocation_unknown {
+        (0, 0)
+    } else {
+        reused_clusters(
+            fat,
+            start,
+            size.min(limits.max_entry_bytes),
+            geom.cluster_size,
+            geom.total_clusters,
+        )
+    };
 
     let (name, mismatch, lfn_recovered) =
         if let Some((name, lfn_sum)) = decode_lfn(lfn_parts, limits.max_name_bytes) {
@@ -1017,6 +1212,10 @@ fn build_fat32_deleted_entry(
     );
     if mismatch {
         entry_out.notes.push("lfn_checksum_mismatch".to_string());
+    }
+    if allocation_unknown {
+        entry_out.allocation_unknown = true;
+        entry_out.notes.push("allocation_state_unknown".to_string());
     }
     if overwritten > 0 {
         entry_out.overwritten_clusters = overwritten;
@@ -1048,6 +1247,8 @@ struct DirScan<'a, 'b> {
     ctx: &'a VolumeCtx<'b>,
     layout: &'a FatLayout,
     fat: &'a [u8],
+    /// D-700: see [`Fat32DeletedEntryCtx::allocation_unknown`].
+    allocation_unknown: bool,
     limits: &'a MetadataLimits,
     volume_end: u64,
 }
@@ -1079,6 +1280,7 @@ fn scan_dir_block(
         ctx,
         layout,
         fat,
+        allocation_unknown,
         limits,
         volume_end,
     } = *scan;
@@ -1146,6 +1348,7 @@ fn scan_dir_block(
             ctx,
             geom,
             fat,
+            allocation_unknown,
             limits,
             volume_end,
             phys: block.phys,
@@ -1172,12 +1375,17 @@ pub fn deleted_entries(
 ) -> Result<Vec<DeletedEntry>> {
     let layout = layout_for(boot, ctx.offset, ctx.max_len)?;
     let geom = &layout.geom;
-    let fat = match ctx.fat {
-        Some(fat) => std::borrow::Cow::Borrowed(fat),
-        None if layout.width == FatWidth::Fat32 => {
-            std::borrow::Cow::Owned(ctx.read_vec(geom.fat_offset, geom.fat_bytes_needed as usize)?)
+    // D-700: a kept table is one whose copies agreed; without one, every
+    // copy is read and compared again, and copies that disagree leave each
+    // entry's allocation unknown (the first usable copy still gives the
+    // directory chains).
+    let (fat, allocation_unknown) = match ctx.fat {
+        Some(fat) => (std::borrow::Cow::Borrowed(fat), false),
+        None => {
+            let choice = choose_fat(ctx, &layout)?;
+            let unknown = choice.disagree.is_some();
+            (std::borrow::Cow::Owned(choice.table), unknown)
         }
-        None => std::borrow::Cow::Owned(read_fat(ctx, &layout)?),
     };
     let cluster_bytes = usize::try_from(geom.cluster_size).context("FAT32: cluster too large")?;
     let volume_end = ctx.offset.saturating_add(ctx.max_len);
@@ -1185,6 +1393,7 @@ pub fn deleted_entries(
         ctx,
         layout: &layout,
         fat: &fat,
+        allocation_unknown,
         limits,
         volume_end,
     };
@@ -1388,6 +1597,7 @@ mod tests {
             volume_len: 2048 * 512,
             root_cluster: 2,
             serial: 0,
+            active_fat: None,
         };
         let fat = vec![0u8; 2048];
         let mut entry = [0u8; 32];
@@ -1401,6 +1611,7 @@ mod tests {
             ctx: &ctx,
             geom: &geom,
             fat: &fat,
+            allocation_unknown: false,
             limits: &DEFAULT_METADATA_LIMITS,
             volume_end: (file_phys + 100) as u64,
             phys: DATA_START as u64,

@@ -237,7 +237,8 @@ behind it where one exists.
   the pixels and tables of one decode check per thread (bounded by
   `--max-validator-memory`), the report itself, thread stacks and allocator
   overhead. Detection reads at most a quarter of `--max-memory` at a time
-  and keeps at most a quarter for free-run maps and FAT tables, so a very
+  (an exFAT allocation bitmap or directory counts as one read, however many
+  runs of clusters it spans) and keeps at most a quarter for free-run maps and FAT tables, so a very
   large or very fragmented volume can need a larger value; it is then
   reported as not parsed. A `--resume` session file may take at most a
   quarter of the pool, and the candidates it keeps another quarter. Files
