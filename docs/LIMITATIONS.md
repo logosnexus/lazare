@@ -29,9 +29,13 @@ behind it where one exists.
   through a backup, since only the group sizes of volumes without clusters
   are looked for. A journal whose replay stops early (a deadline, the
   transaction limit, the read budget, or the memory it may keep for block
-  copies and revoke records, 64 MiB or less under `--max-memory`) is
-  reported as only partly replayed,
-  and block copies whose tag checksum fails are left out. The readers were
+  copies and revoke records, 64 MiB or less under `--max-memory`, or a log
+  block that the journal file's own block map does not reach or that cannot
+  be read) is reported as only partly replayed,
+  and block copies whose tag checksum fails are left out. When the block map
+  of a deleted file stops early (a damaged, unreadable or over-limit part),
+  the file ends where its map does instead of being padded with zeros to
+  its declared size. The readers were
   checked against volumes made by `mke2fs` 1.47 and
   written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
 - **XFS.** The log is never replayed: a volume that was not cleanly unmounted

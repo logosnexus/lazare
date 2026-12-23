@@ -589,7 +589,14 @@ impl Recovery<'_, '_, '_> {
             }
             logical_bytes = start + len;
         }
-        let readable = entry.clip_readable(size, in_volume, self.limits.max_entry_bytes);
+        let mut readable = entry.clip_readable(size, in_volume, self.limits.max_entry_bytes);
+        // D-685: past the last run of a map that stopped early (a node out
+        // of range, unreadable or over a cap) the bytes are unknown, not a
+        // hole: the entry ends with its last run instead of a made-up
+        // zero-filled tail.
+        if map.incomplete {
+            readable = readable.min(logical_bytes);
+        }
         if logical_bytes < readable {
             push_piece(
                 entry,
@@ -621,10 +628,17 @@ impl Recovery<'_, '_, '_> {
         let mut used = 0u64;
         let mut unknown = false;
         let want_blocks = want.div_ceil(sb.block_size);
-        for run in map.runs.iter().filter(|r| !r.unwritten) {
+        // D-684: the runs never overlap, so this visits each of the at most
+        // `want_blocks` blocks once; it still polls the deadline and the
+        // interrupt, and what it did not reach is left unknown.
+        'runs: for run in map.runs.iter().filter(|r| !r.unwritten) {
             for index in 0..run.len {
                 if run.logical + index >= want_blocks {
                     break;
+                }
+                if self.volume.blocks.ctx.reads.stop.reached() {
+                    unknown = true;
+                    break 'runs;
                 }
                 match self.bitmap_used(run.physical + index) {
                     Some(true) => used += 1,
@@ -994,5 +1008,106 @@ mod tests {
         assert_eq!(recovery.work, 2 * sb.block_size);
         assert_eq!(source.reads.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(recovery.bitmaps.order.len(), 2);
+    }
+
+    /// Open `ext4_uninit` under `stop` and run `body` on a fresh recovery.
+    fn with_uninit(
+        stop: crate::fs::MetadataStop<'_>,
+        body: impl FnOnce(&mut Recovery<'_, '_, '_>),
+    ) {
+        let data = fixture("ext4_uninit");
+        let source = crate::fs::fat32::SliceSource { data: &data };
+        let mut ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        ctx.reads.stop = stop;
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        let mut recovery = Recovery {
+            volume: &volume,
+            limits: &limits,
+            names: Names::default(),
+            work: 0,
+            bitmaps: BitmapCache::default(),
+            stats: MetadataScanStats::default(),
+            out: Vec::new(),
+            emitted: BTreeSet::new(),
+        };
+        body(&mut recovery);
+    }
+
+    fn one_run_map(physical: u64, len: u64, incomplete: bool) -> BlockMap {
+        BlockMap {
+            runs: vec![inode::Run {
+                logical: 0,
+                physical,
+                len,
+                unwritten: false,
+            }],
+            incomplete,
+            ..BlockMap::default()
+        }
+    }
+
+    /// D-684: the overwrite check polls the deadline and interrupt; once
+    /// either is reached the blocks it did not look at leave the overwrite
+    /// state unknown instead of "not overwritten".
+    #[test]
+    fn d684_the_overwrite_check_stops_at_the_deadline() {
+        let now = crate::fs::MetadataStop {
+            deadline: Some(std::time::Instant::now()),
+            interrupt: None,
+        };
+        with_uninit(now, |recovery| {
+            let block = recovery.sb().block_size;
+            let map = one_run_map(5200, 4, false);
+            let mut entry = DeletedEntry::new(SOURCE_INODE);
+            recovery.overwritten(&mut entry, &map, 4 * block);
+            assert!(entry.allocation_unknown, "{:?}", entry.notes);
+            assert_eq!(recovery.work, 0, "a bitmap was read past the deadline");
+        });
+        // The control: with no deadline the free blocks are checked.
+        with_uninit(crate::fs::MetadataStop::default(), |recovery| {
+            let block = recovery.sb().block_size;
+            let map = one_run_map(5200, 4, false);
+            let mut entry = DeletedEntry::new(SOURCE_INODE);
+            recovery.overwritten(&mut entry, &map, 4 * block);
+            assert!(!entry.allocation_unknown, "{:?}", entry.notes);
+            assert_eq!(entry.overwritten_clusters, 0);
+        });
+    }
+
+    /// D-685: bytes past the last run of a map that stopped early are not
+    /// known to be a hole, so no zero-filled tail is made up for them; a
+    /// complete map still ends in a sparse tail, as the kernel reads it.
+    #[test]
+    fn d685_an_incomplete_map_gets_no_zero_filled_tail() {
+        with_uninit(crate::fs::MetadataStop::default(), |recovery| {
+            let block = recovery.sb().block_size;
+            let mut entry = DeletedEntry::new(SOURCE_INODE);
+            recovery.pieces(&mut entry, &one_run_map(5200, 2, true), 8 * block);
+            assert!(
+                entry
+                    .pieces
+                    .iter()
+                    .all(|p| p.kind == MetadataPieceKind::Physical),
+                "{:?}",
+                entry.pieces
+            );
+            let covered: u64 = entry.pieces.iter().map(|p| p.length).sum();
+            assert_eq!(covered, 2 * block);
+            let mut entry = DeletedEntry::new(SOURCE_INODE);
+            recovery.pieces(&mut entry, &one_run_map(5200, 2, false), 8 * block);
+            let last = entry.pieces.last().unwrap();
+            assert_eq!(last.kind, MetadataPieceKind::Sparse);
+            assert_eq!(last.volume_offset + last.length, 8 * block);
+        });
     }
 }

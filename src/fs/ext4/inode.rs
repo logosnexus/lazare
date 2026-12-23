@@ -171,6 +171,17 @@ impl<S: NodeSource> Walk<'_, S> {
             self.map.incomplete = true;
             return;
         }
+        // D-684: the kernel keeps extents in ascending, non-overlapping
+        // order. An entry that starts inside or before what the map already
+        // holds is damage: it is dropped and the map called incomplete, so
+        // the runs kept never overlap and the overwrite check visits each
+        // logical block once.
+        if let Some(last) = self.map.runs.last() {
+            if run.logical < last.logical.saturating_add(last.len) {
+                self.map.incomplete = true;
+                return;
+            }
+        }
         let len = run.len.min(self.want_blocks - run.logical);
         if let Some(last) = self.map.runs.last_mut() {
             if !run.unwritten
@@ -473,6 +484,63 @@ mod tests {
         .unwrap();
         assert!(map.runs.is_empty());
         assert!(map.incomplete);
+    }
+
+    fn leaf_root(extents: &[(u32, u16, u32)]) -> Vec<u8> {
+        let mut root = header(u16::try_from(extents.len()).unwrap(), 4, 0);
+        for &(logical, len, start) in extents {
+            root.extend_from_slice(&logical.to_le_bytes());
+            root.extend_from_slice(&len.to_le_bytes());
+            root.extend_from_slice(&0u16.to_le_bytes());
+            root.extend_from_slice(&start.to_le_bytes());
+        }
+        root
+    }
+
+    /// D-684: a leaf entry that starts inside, or before, the blocks an
+    /// earlier entry mapped is dropped and the map called incomplete, so the
+    /// runs a map keeps never overlap and each logical block is checked once.
+    #[test]
+    fn d684_overlapping_or_backward_extents_are_dropped() {
+        for extents in [
+            [(0u32, 8u16, 100u32), (4, 8, 200), (16, 4, 300)],
+            [(8, 8, 100), (0, 8, 200), (16, 4, 300)],
+            [(0, 8, 100), (0, 8, 200), (16, 4, 300)],
+        ] {
+            let map = block_map(
+                &NoNodes,
+                &sb(),
+                &extent_inode(&leaf_root(&extents)),
+                20 * 1024,
+                16,
+                MAX_MAP_NODES,
+            )
+            .unwrap();
+            assert!(map.incomplete, "{extents:?}");
+            let kept: Vec<_> = map.runs.iter().map(|r| (r.logical, r.physical)).collect();
+            assert_eq!(
+                kept,
+                vec![(u64::from(extents[0].0), 100), (16, 300)],
+                "{extents:?}"
+            );
+            let mut end = 0;
+            for run in &map.runs {
+                assert!(run.logical >= end, "{extents:?}: {:?}", map.runs);
+                end = run.logical + run.len;
+            }
+        }
+        // The control: ascending entries with a hole between them.
+        let map = block_map(
+            &NoNodes,
+            &sb(),
+            &extent_inode(&leaf_root(&[(0, 8, 100), (10, 4, 300)])),
+            20 * 1024,
+            16,
+            MAX_MAP_NODES,
+        )
+        .unwrap();
+        assert!(!map.incomplete);
+        assert_eq!(map.runs.len(), 2);
     }
 
     #[test]
