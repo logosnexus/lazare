@@ -9841,3 +9841,16 @@ showed 256M as the default of `max-work-per-candidate`; the default is
 line now shows. Test: `cli::config::tests::d789_the_example_shows_the_default_work_limit`.
 VMDK's 4096-extent cap (`src/image/vmdk.rs:20`) was re-checked: it is
 documented in `docs/LIMITATIONS.md` and unchanged.
+
+## D-790. Re-pin the 10,000-mutation differential after D-275 (2026-12-23)
+
+The nightly `ignored tests` run on 5923014 failed
+`corpus_and_10000_mutations_match_the_pre_h47_oracle`: its pinned hash dated
+from before D-275. The analysis text of 375ca86 (which matches the old hash)
+and of this branch differ in three of the 10,000 mutated cases, all PNG
+chunk lengths and all by D-275: 497525221 and 1318109782 are within 2^31-1,
+so the files are now cut chunks (truncated, repair appends IEND) instead of
+refused, and 2965225718 is refused as longer than 2^31-1. The corpus part
+and every other mutated case are byte-for-byte the same, so the hash is
+re-pinned to the current text. No source change.
+

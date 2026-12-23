@@ -5382,7 +5382,7 @@ files and sparse-inode fixtures (this kernel refuses V4; sparse chunks
 could not be forced), XFS log record CRCs, and the feature gaps.
 ```
 
-### Review of 2026-12-23: fixes — D-684 to D-688, D-700 to D-704, D-720 to D-725, D-740 to D-747, D-760 to D-768, D-780 to D-789 (2026-12-23, branch `fix/review-2026-12-23`)
+### Review of 2026-12-23: fixes — D-684 to D-688, D-700 to D-704, D-720 to D-725, D-740 to D-747, D-760 to D-768, D-780 to D-790 (2026-12-23, branch `fix/review-2026-12-23`)
 
 ```text
 Source: the review.md of 5923014 (first pass of fifteen findings, second
@@ -5425,7 +5425,8 @@ records, D-782 benchmark prerequisites listed, D-783 helper scripts use
 argparse, D-784 document check tells a checkout from a git failure, D-785
 X18 second run auto-detects, D-786 E01 volume section read from its payload,
 D-787 --map parent checked before the copy, D-788 E01 hash conflict flag,
-D-789 three documented defaults.
+D-789 three documented defaults, D-790 the 10,000-mutation PNG/PDF/JPEG
+differential re-pinned after D-275 (three PNG cases, nightly run).
 Tests: d684_* to d688_*, d700_* to d704_*, d720_* to d724_*, d740_* to
 d747_*, d760_* to d767_*, d780_* to d789_*, d678_* extended and
 scripts/test_tooling.py test_d783_*, test_d785_*.
