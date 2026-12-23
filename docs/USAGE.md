@@ -167,7 +167,8 @@ names.
 | `allocated` | The complement of the free extents | Auditing files that still exist |
 
 `--no-fs` skips filesystem detection entirely, so the whole image is scanned
-raw; it cannot be combined with `--mode unallocated` or `--mode allocated`.
+raw; it cannot be combined with `--mode unallocated`, `--mode allocated`,
+`--offset` or `--partition`.
 `--offset BYTES` forces the boot-sector offset of a volume that detection
 misses.
 
@@ -196,6 +197,16 @@ keeps is used instead (FAT32 sector 6, exFAT sector 12, NTFS the last sector)
 and the report says so with `FS_BOOT_BACKUP_USED`. A partition that is
 recognised but cannot be parsed raises `VOLUME_PARSE_FAILED` and is scanned
 raw; its regions carry `may_contain_allocated: true`.
+
+When a volume parses but its allocation map cannot be used (an NTFS `$Bitmap`
+or exFAT allocation bitmap that is too short, or that marks the volume's own
+metadata as free, as a zeroed map does), the volume is kept and no cluster in
+it is counted as free. `info` and `scan` say so with
+`VOLUME_ALLOCATION_UNKNOWN` and exit 3. `--mode auto` then scans the whole
+volume, live files included, and its region carries
+`may_contain_allocated: true`; `--mode unallocated` scans none of it;
+`--mode allocated` scans all of it. `--recover metadata` still reads the
+volume's deleted entries, each with an unknown allocation state.
 
 ### File types
 
@@ -303,6 +314,11 @@ repaired file records, is explained in [Reports and evidence](REPORTS.md).
 | `--max-output` | Cap on bytes written by one scan (default 4 GiB). |
 | `--sync each\|batch\|none` | How often outputs are flushed to disk (default `batch`). |
 
+A report, log or session may sit inside `OUT`, but not under the name of a
+carved file (`NNNNN_<type>_<offset>.<ext>`, also in `OUT/partN/`) or, with
+`--manifest`, as `OUT/SHA256SUMS`: one would replace the other, so the run is
+refused before it starts.
+
 ### Resource limits
 
 Every limit is enforced deterministically where possible; hitting one writes
@@ -310,7 +326,7 @@ a partial report, emits a coded warning and exits 3.
 
 | Option | Default | Bounds |
 |---|---|---|
-| `--threads` | number of CPUs | Worker threads. |
+| `--threads` | number of CPUs | Worker threads (at most 1024). |
 | `--chunk-size` | 4 MiB | Read size per parallel task. |
 | `--max-memory` | 1 GiB | Memory the scan holds: the image index and read buffers, volume maps and scan plan come off it first, and the rest bounds the carve, join, reassembly and write buffers, the candidate list and the carve results. Decode checks are bounded by `--max-validator-memory`. |
 | `--max-candidates` | 1 000 000 | Header candidates evaluated. |
@@ -320,7 +336,9 @@ a partial report, emits a coded warning and exits 3.
 | `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. |
 
 Sizes take `K`, `M`, `G` or `T` (`64M`, `1.5G`); durations take `ms`, `s`,
-`m` or `h`, and a bare number is seconds.
+`m` or `h`, and a bare number is seconds. `--time-budget` must come to a whole
+number of seconds (`2000ms` is accepted, `1500ms` is refused);
+`--fragment-time-limit` takes any value from `1ms` to `10m`.
 
 For `--max-candidates` and `--max-validator-memory`, `0` has always meant the
 default limit, not unlimited. It still works but prints a `DEPRECATED_OPTION`
@@ -342,8 +360,8 @@ lazare scan disk.img -o out --recover ntfs-history --history-sources logfile,usn
 |---|---|---|
 | `metadata` | Deleted directory entries and MFT records: names, sizes, times and exact fragments. | A detected filesystem |
 | `ntfs-history` | `metadata`, plus old MFT records from `$LogFile` and shadow copies and deletions from `$UsnJrnl`. | A detected NTFS volume |
-| `fragments` | Joins a file split around a small gap. | Nothing |
-| `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | Nothing |
+| `fragments` | Joins a file split around a small gap. | A detected filesystem (its cluster boundaries) |
+| `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | A detected filesystem (its cluster boundaries) |
 | `index` | Experimental. MP4, ZIP-based and SQLite files followed through their own index. | A detected filesystem |
 | `free-stream` | A second pass over one volume's free space read as one stream. | Exactly one selected volume |
 
@@ -509,7 +527,8 @@ EWF-E01 segment.
   time is refused. The finished image, its hashes and an E01's sections are
   the same as those of an uninterrupted copy. A run without `--resume` refuses
   to start over an interrupted copy unless `--force` is given, which discards
-  it. A lock file keeps two runs from writing the same output.
+  it. A lock file keeps two runs from writing the same output. The saved
+  state is read only if it fits `--max-memory` (and 256 MiB at most).
 - **Stored hashes.** When the source is an E01 that stores an MD5 or SHA-1,
   the data read from it is checked against them; the summary and the map
   (`source_stored_hashes`) say whether each matches. `--hash-only` reads any
@@ -578,7 +597,8 @@ that match too, and `--json` writes one JSON object per file and a summary
 object. A listed path must stay inside `DIR`: an absolute path, `..` or a
 symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
 so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
-`OK`, and 1 when there is nothing to compare with or a list cannot be read.
+`OK`, and 1 when there is nothing to compare with or a list cannot be read
+(a report that holds one string longer than 1 MiB is refused as unreadable).
 
 ## Shell completions and manual pages
 
@@ -668,8 +688,9 @@ object per finding (NDJSON).
 lazare scan disk.img -o recovered --json -q > findings.ndjson
 ```
 
-In a pipe or a file there is no banner, colour or status line. `--color
-auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
+In a pipe or a file there is no banner, colour or status line, unless
+`--color always` is given: it turns on the colour and the banner there, never
+the status line. `--color auto|always|never`, `--no-color` (and the `NO_COLOR` variable), `--no-banner`,
 `-q`, `-v`/`-vv`, `--debug` and `--log-file PATH` change only what is shown,
 never what is carved, the reports or the exit status. `lazare info` and
 `lazare image` take `-q`, `-v` and `--log-file` too. A log file is refused when
@@ -687,7 +708,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files already written. | Partial, `interrupted: true` |
@@ -758,7 +779,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--allow-external-extents` | `off` | Allow VMDK extents outside the descriptor directory (unsafe) |
 | `--vhd-sector-bitmap <MODE>` | `ignore` | Dynamic VHD sector bitmap |
 | `--max-stdin-bytes <SIZE>` | `0` | Maximum bytes spooled from stdin (0 = unlimited) |
-| `--spool-dir <DIR>` | `off` | Directory for the stdin spool file (default: the system temp directory) |
+| `--spool-dir <DIR>` | `the system temp directory` | Directory for the stdin spool file (default: the system temp directory) |
 | `--on-read-error <POLICY>` | `zero-fill` | What to do when a byte range cannot be read |
 | `--hash-image` | `off` | Hash the complete source image (streaming, can be slow) |
 | `--mode <SPACE>` | `auto` | Space to scan |
@@ -806,10 +827,10 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--time-budget <DURATION>` | `0` | Stop after this long and write a partial report (0 = no limit) |
 | `--max-memory <SIZE>` | `1G` | Memory the scan may hold: the image index and read buffers, volume maps and scan plan first, the rest for carve, join, reassembly and write buffers. Carved files are streamed, not held in RAM; decode checks are bounded by --max-validator-memory instead |
 | `--max-candidates <N>` | `1000000` | Most header candidates evaluated |
-| `--max-work-per-candidate <SIZE>` | `off` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
+| `--max-work-per-candidate <SIZE>` | `8 x --max-size, at least 256 MiB` | Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB) |
 | `--max-validator-memory <SIZE>` | `268435456` | Working memory of one decode validator |
 | `--max-container-sections <N>` | `1048576` | Maximum sections in one container segment (0 = unlimited) |
-| `--threads <N>` | `0` | Worker threads (0 = one per CPU) |
+| `--threads <N>` | `0` | Worker threads (0 = one per CPU; at most 1024) |
 | `--chunk-size <SIZE>` | `4M` | Bytes read per chunk for parallel scanning |
 | `--color <WHEN>` | `auto` | When to use colour (`NO_COLOR` is honoured) |
 | `--quiet` | `off` | Print only findings, warnings and errors |

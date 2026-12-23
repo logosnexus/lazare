@@ -427,3 +427,45 @@ pub fn pillow_python() -> (&'static str, &'static [&'static str]) {
     }
     panic!("no Python interpreter with Pillow found (python3, python, py -3)");
 }
+
+/// D-647: run `lazare` in `dir` and fail (after killing it) if it has not
+/// exited within `limit`, so a test of "does not block" fails with its own
+/// message instead of hanging. Output goes to files, not pipes, so a full
+/// pipe cannot block the child either. Returns (exit code, stdout, stderr).
+pub fn lazare_within(
+    dir: &std::path::Path,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> (i32, String, String) {
+    let capture = tempfile::tempdir().expect("capture directory");
+    let out_path = capture.path().join("stdout");
+    let err_path = capture.path().join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazare"))
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&out_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&err_path).expect("stderr file"))
+        .spawn()
+        .expect("start lazare");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for lazare") {
+            break status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("lazare {args:?} did not exit within {limit:?} (it blocked)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let read = |path: &std::path::Path| {
+        String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+    };
+    (
+        status.code().unwrap_or(-1),
+        read(&out_path),
+        read(&err_path),
+    )
+}

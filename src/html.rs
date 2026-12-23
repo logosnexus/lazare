@@ -90,9 +90,8 @@ pub fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             '\n' | '\t' => out.push(' '),
-            c if c.is_control()
-                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}') =>
-            {
+            // D-655: the same reordering characters as the terminal.
+            c if c.is_control() || crate::ui::term::is_reordering(c) => {
                 out.push('\u{FFFD}');
             }
             c => out.push(c),
@@ -622,6 +621,9 @@ mod tests {
             !safe.contains('\u{202E}') && !safe.contains('\u{0007}') && !safe.contains('\u{0000}')
         );
         assert!(!safe.contains('\n'));
+        // D-655: the marks the terminal neutralises are replaced here too.
+        let marks = escape("a\u{200E}b\u{200F}c\u{061C}d");
+        assert_eq!(marks, "a\u{FFFD}b\u{FFFD}c\u{FFFD}d");
     }
 
     #[test]

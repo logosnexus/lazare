@@ -525,7 +525,9 @@ fixtures. At most 32 joins per head and 16 validated alternatives are examined.
 
 `--fragment-max-candidates` is the authoritative work-unit budget for both head
 probes and join attempts. Reaching it emits `FRAGMENT_CANDIDATE_LIMIT` and exits
-3 deterministically. `--fragment-time-limit` is a wall-clock safety net; reaching
+3 deterministically. The PNG chunk-CRC check of heads that look complete has an
+allowance of the same size, counted apart so that clean PNGs do not use up the
+joins' units; reaching it emits the same warning. `--fragment-time-limit` is a wall-clock safety net; reaching
 it emits `FRAGMENT_TIME_LIMIT`, sets `nondeterministic_stop: true`, and also
 exits 3. Both paths write a partial report. Every probe and join is inside the
 panic boundary and the validator memory and work budgets.

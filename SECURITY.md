@@ -58,7 +58,7 @@ whether you have already disclosed it publicly.
   bounded by `--max-memory` / `--max-size` / `--max-truncated-size`, except
   the FAT tables kept from volume detection for the metadata pass, which have
   a cap of their own of 1 GiB across all volumes.
-- Fuzzing: every parser has a cargo-fuzz target (30 targets, the `[[bin]]`
+- Fuzzing: every parser has a cargo-fuzz target (32 targets, the `[[bin]]`
   entries of `fuzz/Cargo.toml`). CI fuzzes each
   for 60 s on every push and pull request and for 10 minutes nightly, keeping
   the corpus it grows (`.github/workflows/fuzz.yml`). This is not exhaustive

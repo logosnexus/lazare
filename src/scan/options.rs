@@ -37,6 +37,10 @@ pub fn default_max_work_per_candidate(max_size: u64) -> u64 {
 pub const DEFAULT_MAX_OUTPUT: u64 = 4 * 1024 * 1024 * 1024;
 /// Default overall scan wall-clock budget in seconds (0 = unlimited).
 pub const DEFAULT_TIME_BUDGET_SECS: u64 = 0;
+/// D-652: the most worker threads one scan starts; the pool creates every
+/// thread at once, so a typo such as `--threads 1000000` would try to start a
+/// million before failing.
+pub const MAX_THREADS: usize = 1024;
 /// Default cap on detailed `regions[]` rows (0 = unlimited; H-27).
 pub const DEFAULT_MAX_REGIONS: u64 = 4096;
 
@@ -68,8 +72,10 @@ pub(super) fn effective_max_output(opts: &ScanOptions) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScanMode {
-    /// Detect volumes and scan every allocated and unallocated region (default).
-    #[value(help = "detect volumes and scan all regions")]
+    /// Detect volumes and scan their unallocated space and the gaps between
+    /// them, or the whole image when no supported volume is found (default).
+    /// D-653: it used to say "every allocated and unallocated region".
+    #[value(help = "free space of the detected volumes, or the whole image if none is found")]
     Auto,
     /// Scan only unallocated space of the detected volumes.
     #[value(help = "scan only unallocated space")]

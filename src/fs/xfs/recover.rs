@@ -74,6 +74,9 @@ struct Slots {
     numbers: Vec<u64>,
     /// Free slots past the candidate cap, not listed (D-480).
     left: u64,
+    /// D-581: free slots the group's AGI counts, or the slots its tree
+    /// listed when that is more.
+    free: u64,
 }
 
 /// What one free inode slot held.
@@ -255,8 +258,9 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         }
     }
 
-    /// The root and depth of group `ag`'s inode tree.
-    fn inode_tree(&self, ag: u64) -> Result<(u64, u16)> {
+    /// The root and depth of group `ag`'s inode tree, and the free inodes
+    /// its AGI counts.
+    fn inode_tree(&self, ag: u64) -> Result<(u64, u16, u64)> {
         let sb = &self.volume.sb;
         let raw = self.volume.read_ag_sector(ag, 2)?;
         if raw.get(..4) != Some(AGI_MAGIC.as_slice())
@@ -278,16 +282,20 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         Ok((
             u64::from(be32(&raw, 20)),
             u16::try_from(levels - 1).unwrap_or(0),
+            u64::from(be32(&raw, 28)),
         ))
     }
 
     /// Free inode slots of group `ag`, from its inode tree. A record whose
-    /// chunk does not fit the group is skipped (D-480); slots past the cap
-    /// are counted, not listed.
+    /// chunk does not fit the group is skipped (D-480).
+    ///
+    /// D-581: the walk ends at the first free slot past the cap, and before
+    /// a block read once the work budget is spent; the free slots it did not
+    /// list are then taken from the AGI's free count.
     fn free_slots(&mut self, ag: u64) -> Result<Slots> {
         let volume = self.volume;
         let sb = &volume.sb;
-        let (root, level) = self.inode_tree(ag)?;
+        let (root, level, agi_free) = self.inode_tree(ag)?;
         let shape = Shape {
             magic: (b"IABT", b"IAB3"),
             long: false,
@@ -299,11 +307,11 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         let sparse = sb.has(super::superblock::INCOMPAT_SPINODES);
         let budget = usize::try_from(sb.ag_len(ag) / 8 + 16).unwrap_or(usize::MAX);
         let mut walk = Walk::new(volume, shape, budget);
+        let work_left = self.limits.max_work_bytes.saturating_sub(self.work) / sb.block_size.max(1);
+        walk.stop_at = usize::try_from(work_left).unwrap_or(usize::MAX);
         let cap = self.cap();
-        let mut slots = Slots {
-            numbers: Vec::new(),
-            left: 0,
-        };
+        let mut numbers = Vec::new();
+        let mut capped = false;
         let result = walk.leaves(root, level, &mut |record| {
             let start = u64::from(be32(record, 0));
             if !sb.chunk_fits(ag, start) {
@@ -315,17 +323,27 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
                 if holes & (1 << (i / 4)) != 0 || free & (1 << i) == 0 {
                     continue;
                 }
-                if slots.numbers.len() >= cap {
-                    slots.left += 1;
-                } else {
-                    slots.numbers.push(sb.inode_number(ag, start + i));
+                if numbers.len() >= cap {
+                    capped = true;
+                    return false;
                 }
+                numbers.push(sb.inode_number(ag, start + i));
             }
             true
         });
         self.charge((walk.blocks_read as u64).saturating_mul(sb.block_size));
         result?;
-        Ok(slots)
+        let listed = numbers.len() as u64;
+        let left = if capped || walk.truncated {
+            agi_free.saturating_sub(listed).max(u64::from(capped))
+        } else {
+            0
+        };
+        Ok(Slots {
+            numbers,
+            left,
+            free: agi_free.max(listed + left),
+        })
     }
 
     /// What free slot `number` holds.
@@ -365,12 +383,17 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
     /// or the cap is spent the scan ends, and every free slot it did not
     /// read, and every slot of the groups it did not reach, counts as
     /// unscanned (D-480).
+    ///
+    /// D-581: the free slots of the groups not reached are the superblock's
+    /// free inode count less those of the groups reached, not every block
+    /// left counted as inode room.
     fn scan_inodes(&mut self) -> Vec<Candidate> {
         let volume = self.volume;
         let sb = &volume.sb;
         let budget = self.limits.max_mft_scan_bytes / sb.inode_size.max(1);
         let mut found = Vec::new();
         let mut scanned = 0u64;
+        let mut free_reached = 0u64;
         let mut ag = 0;
         while ag < sb.ag_count {
             if scanned >= budget || self.stop() || found.len() >= self.cap() {
@@ -392,6 +415,7 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
                 ag += 1;
                 continue;
             };
+            free_reached = free_reached.saturating_add(slots.free);
             let mut left = slots.left;
             for (index, number) in slots.numbers.iter().copied().enumerate() {
                 if scanned >= budget || self.stop() || found.len() >= self.cap() {
@@ -409,11 +433,10 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             ag += 1;
         }
         if ag < sb.ag_count {
-            let blocks = sb.blocks.saturating_sub(ag.saturating_mul(sb.ag_blocks));
             self.stats.mft_unscanned = self
                 .stats
                 .mft_unscanned
-                .saturating_add(blocks << sb.inodes_per_block_log);
+                .saturating_add(sb.free_inodes.saturating_sub(free_reached));
         }
         self.stats.mft_scanned = usize::try_from(scanned).unwrap_or(usize::MAX);
         found

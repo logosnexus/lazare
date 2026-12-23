@@ -150,7 +150,8 @@ cargo build --release --locked
 # 2. Create the corpus (no root required)
 python3 bench/make_corpus.py
 
-# 3. Create the FAT32 and NTFS images (root required for loop mounts)
+# 3. Create the FAT32 and NTFS images (root required for the NTFS loop
+#    mount; `--fs fat32` alone runs without root)
 sudo python3 bench/make_images.py --lazare target/release/lazare --force
 
 # 4. Run 5 configurations x 4 images x 3 repetitions into a new directory.
@@ -159,5 +160,9 @@ python3 bench/run_benchmark.py --reps 3 --out bench/results/new-run
 ```
 
 Required tools: `foremost`, `scalpel`, `photorec` (from `testdisk`), `parted`,
-`mkfs.vfat`, `mkntfs`, and optionally `7z` for CFReDS. A no-root smoke variant,
+`mkfs.vfat`, `mtools`, `mkntfs` and `ntfs-3g`, and optionally `7z` for CFReDS.
+The images are not byte-for-byte reproducible (volume serial numbers and
+timestamps differ per build); the benchmark and the release gate compare the
+recovered files with the corpus hashes, which are. The release gate in CI
+builds the images and runs every image scenario. A no-root smoke variant,
 `python3 bench/run_benchmark.py --smoke`, runs in the release gate.

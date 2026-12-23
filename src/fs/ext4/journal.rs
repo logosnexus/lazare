@@ -41,6 +41,27 @@ const TAG_LAST: u32 = 0x8;
 pub const MAX_TRANSACTIONS: usize = 1 << 16;
 pub const MAX_COPIES: usize = 1 << 20;
 
+/// D-578: the most bytes a replay keeps for its block copies and revoke
+/// records, when `--max-memory` leaves it more. A revoke block of 4 KiB holds
+/// up to 1022 records, so a log read to its byte budget could otherwise
+/// keep tens of millions of them.
+pub const MAX_REPLAY_MEMORY: u64 = 64 << 20;
+/// D-578: bytes one kept revoke record costs: its place in the
+/// transaction's list and its entry in the replay's revoke map.
+const REVOKE_RECORD_BYTES: u64 = 48;
+/// D-578: bytes one kept block copy costs: its place in the transaction's
+/// list and its entry in the overlay.
+const COPY_RECORD_BYTES: u64 = 80;
+
+/// What one replay may read and keep (D-578).
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayBudget {
+    /// Bytes of log read.
+    pub read_bytes: u64,
+    /// Bytes kept for copies and revoke records.
+    pub memory: u64,
+}
+
 /// The decoded journal superblock and the map of the journal inode.
 pub struct Journal {
     pub block_size: u64,
@@ -205,6 +226,14 @@ struct Reader<'a, 'b, 'c> {
     budget: u64,
     /// D-476: a read was refused at the budget, the deadline or an interrupt.
     stopped: bool,
+    /// D-578: revoke records are kept only for a replay; the scan for
+    /// deleted files never applies them.
+    keep_revokes: bool,
+    /// D-578: bytes the kept copies and revoke records take, and the most
+    /// they may take. Past it the transaction being read is dropped and
+    /// the walk stops, as at the read budget.
+    held: u64,
+    memory: u64,
 }
 
 impl Reader<'_, '_, '_> {
@@ -278,7 +307,12 @@ impl Reader<'_, '_, '_> {
         tags
     }
 
-    fn revokes(&self, block: &[u8], out: &mut Vec<u64>) {
+    /// D-578: keep the revoke records of `block`, charging each one;
+    /// `false` once the replay's memory is spent.
+    fn revokes(&mut self, block: &[u8], out: &mut Vec<u64>) -> bool {
+        if !self.keep_revokes {
+            return true;
+        }
         let wide = self.journal.incompat & INCOMPAT_64BIT != 0;
         let width = if wide { 8 } else { 4 };
         let used = usize::try_from(be32(block, 12))
@@ -288,9 +322,24 @@ impl Reader<'_, '_, '_> {
         while at + width <= used {
             let low = u64::from(be32(block, at + width - 4));
             let high = if wide { u64::from(be32(block, at)) } else { 0 };
+            if !self.hold(REVOKE_RECORD_BYTES) {
+                return false;
+            }
             out.push(high << 32 | low);
             at += width;
         }
+        true
+    }
+
+    /// D-578: charge `bytes` kept; `false` (and the walk stops) once that
+    /// would pass the memory budget.
+    fn hold(&mut self, bytes: u64) -> bool {
+        if self.held.saturating_add(bytes) > self.memory {
+            self.stopped = true;
+            return false;
+        }
+        self.held += bytes;
+        true
     }
 
     fn tag_ok(&self, tag: &Tag, sequence: u32, data: &[u8]) -> bool {
@@ -339,7 +388,7 @@ impl Reader<'_, '_, '_> {
                         }
                         let at = self.blocks.offset_of(fs)?;
                         if self.tag_ok(&tag, sequence, &data) {
-                            if txn.copies.len() >= MAX_COPIES {
+                            if txn.copies.len() >= MAX_COPIES || !self.hold(COPY_RECORD_BYTES) {
                                 return None;
                             }
                             txn.copies.push((
@@ -357,7 +406,9 @@ impl Reader<'_, '_, '_> {
                     }
                 }
                 BLOCK_REVOKE if self.journal.incompat & INCOMPAT_REVOKE != 0 => {
-                    self.revokes(&block, &mut txn.revoked);
+                    if !self.revokes(&block, &mut txn.revoked) {
+                        return None;
+                    }
                 }
                 BLOCK_COMMIT => {
                     txn.after = pos;
@@ -376,12 +427,17 @@ impl Reader<'_, '_, '_> {
 /// descriptor or revoke block whose previous header (around the ring) is of
 /// another sequence, so a transaction that wraps is still read from its start.
 pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
+    // D-578: the copies kept here cost a few dozen bytes per block read, so
+    // the read budget bounds them; revoke records are not kept at all.
     let mut reader = Reader {
         blocks,
         journal,
         read_bytes: 0,
         budget,
         stopped: false,
+        keep_revokes: false,
+        held: 0,
+        memory: u64::MAX,
     };
     let mut out = Scan::default();
     let mut headers: Vec<(u64, u32, u32)> = Vec::new();
@@ -440,13 +496,20 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
 /// D-476: the replay polls the pass's deadline and interrupt through every
 /// read, and the overlay says when it stopped before the end of the log or
 /// left out copies whose tag checksum failed.
-pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Overlay {
+///
+/// D-578: the copies and revoke records kept are charged against
+/// `budget.memory`; a transaction that would pass it is not applied and the
+/// replay ends there, reported as stopped early.
+pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: ReplayBudget) -> Overlay {
     let mut reader = Reader {
         blocks,
         journal,
         read_bytes: 0,
-        budget,
+        budget: budget.read_bytes,
         stopped: false,
+        keep_revokes: true,
+        held: 0,
+        memory: budget.memory,
     };
     let mut txns = Vec::new();
     let mut pos = journal.start;
@@ -462,8 +525,8 @@ pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -
         }
     }
     let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
-    for txn in &txns {
-        for &block in &txn.revoked {
+    for txn in &mut txns {
+        for block in std::mem::take(&mut txn.revoked) {
             let entry = revoked.entry(block).or_insert(txn.sequence);
             *entry = (*entry).max(txn.sequence);
         }

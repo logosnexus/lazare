@@ -439,14 +439,20 @@ fn d505_png_crc_probes_are_bounded() {
     let stop = Stop::new(Instant::now(), Duration::ZERO, None);
     let budget = MemoryBudget::new(64 * 1024 * 1024);
     let later = Instant::now() + Duration::from_secs(60);
+    // D-621: only the heads the pass would otherwise skip are probed.
     let probe = |source: &CountingSource, cands: &[Candidate], opts: &ScanOptions, deadline| {
+        let skipped = cands
+            .iter()
+            .map(|cand| ((cand.offset, cand.kind), false))
+            .collect();
         png_crc_join_heads(
             source,
-            (cands, std::slice::from_ref(&fs)),
+            (cands, std::slice::from_ref(&fs), &skipped),
             (opts, &stop, deadline),
             &budget,
             &mut Vec::new(),
         )
+        .0
     };
 
     let source = CountingSource::new(data.clone());
@@ -470,6 +476,91 @@ fn d505_png_crc_probes_are_bounded() {
     let source = CountingSource::new(data);
     assert_eq!(probe(&source, &candidates, &one, later).len(), 1);
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-621 (review R15): a PNG chunk-CRC probe is a unit of work. A head the
+/// pass visits anyway is not probed, and the probes stop at
+/// `--max-frag-candidates` whether or not they found a head, saying so.
+#[test]
+fn d621_png_crc_probes_are_counted_work() {
+    const CLUSTER: u64 = 4096;
+    let photo = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/d155_photo.png"),
+    )
+    .unwrap();
+    // Two candidates whose bytes hold no PNG, then a PNG cut short.
+    let len = 4 * 64 * 1024u64;
+    let mut data = vec![0u8; len as usize];
+    data[128 * 1024..128 * 1024 + 8192].copy_from_slice(&photo[..8192]);
+    let fs = FsInfo {
+        kind: crate::fs::FsKind::Fat32,
+        offset: 0,
+        length: len,
+        bytes_per_sector: 512,
+        sectors_per_cluster: 8,
+        cluster_size: CLUSTER,
+        data_start: 0,
+        total_clusters: len / CLUSTER,
+        free_clusters: len / CLUSTER,
+        free_extents: vec![Extent { offset: 0, len }],
+        partition_index: None,
+        partition_type: None,
+        label: None,
+        details: std::collections::BTreeMap::new(),
+        fat_cache: None,
+        boot_at: None,
+    };
+    let candidate = |offset: u64| Candidate {
+        offset,
+        extent_end: len,
+        extent_id: 0,
+        kind: FileType::Png,
+    };
+    let candidates = [candidate(0), candidate(64 * 1024), candidate(128 * 1024)];
+    let stop = Stop::never();
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let later = Instant::now() + Duration::from_secs(60);
+    let probe = |source: &CountingSource, required: bool, max: usize| {
+        let required = candidates
+            .iter()
+            .map(|cand| ((cand.offset, cand.kind), required))
+            .collect();
+        let opts = ScanOptions {
+            fragment_recovery: true,
+            validate: crate::signatures::ValidationMode::Decode,
+            max_frag_candidates: max,
+            ..ScanOptions::default()
+        };
+        png_crc_join_heads(
+            source,
+            (&candidates, std::slice::from_ref(&fs), &required),
+            (&opts, &stop, later),
+            &budget,
+            &mut Vec::new(),
+        )
+    };
+
+    // Every probe allowed: the third head is found, the limit is not hit.
+    let source = CountingSource::new(data.clone());
+    let (found, limit) = probe(&source, false, 3);
+    assert_eq!(found.len(), 1);
+    assert!(!limit);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+
+    // Two probes allowed: two empty probes use them up, and the limit says so.
+    let source = CountingSource::new(data.clone());
+    let (found, limit) = probe(&source, false, 2);
+    assert!(found.is_empty());
+    assert!(limit);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+
+    // Heads the pass visits anyway are never probed.
+    let source = CountingSource::new(data);
+    let (found, limit) = probe(&source, true, 3);
+    assert!(found.is_empty());
+    assert!(!limit);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     assert_eq!(*budget.used.lock().unwrap(), 0);
 }
 

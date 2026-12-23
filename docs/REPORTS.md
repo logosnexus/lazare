@@ -100,7 +100,7 @@ The JSON report (schema 2, the default) is described by the published
 | `unreadable_regions[]` | `{offset, len, reason}` for every source range that could not be read. The list holds at most 1,048,577 entries; past that, further ranges are folded into the last entry, whose reason becomes `many_unreadable_ranges`, which spans them all (and may take in readable bytes between them) and whose detail counts them. |
 | `internal_errors[]` | A contained panic in one candidate's analysis, with its offset and type. |
 | `interrupted`, `nondeterministic_stop` | Whether Ctrl-C or a wall-clock limit ended the run. |
-| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. A fragment join has `source: joined`, two `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is `png_chunk_crc`, `sqlite_page_walk` or `mp4_nal_walk`. A custom-signature carve has `type: custom` and the definition's name in `signature`; `options.custom_signatures` records the definition file, its SHA-256 and every definition. |
+| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. A fragment join has `source: joined`, its `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is one of `png_chunk_crc`, `sqlite_page_walk`, `mp4_nal_walk` (fragment recovery), `jpeg_boundary_match`, `png_boundary_match` (image reassembly) or `index_mp4_sample_table`, `index_zip_central_directory`, `index_sqlite_btree` (index-guided reassembly). A custom-signature carve has `type: custom` and the definition's name in `signature`; `options.custom_signatures` records the definition file, its SHA-256 and every definition. |
 
 `--report-schema 1` writes the older schema-1 shape and omits every schema-2
 field. Published fields are never renamed or retyped; new information is only
@@ -155,7 +155,10 @@ image escaped. Photos are grouped by EXIF camera and capture day. JPEG and PNG
 files get previews; CMYK JPEGs, interlaced PNGs and every other type (PDF,
 Office, ZIP, SQLite, MP4, RAR) get a placeholder.
 The page is a viewer for triage, not a selection tool, and it is not a
-substitute for the JSON report.
+substitute for the JSON report. Building it reads at most 64 MiB of one file
+for its preview, 256 MiB of carved files for previews in all and 256 MiB for
+camera details in all, each no more than `--max-memory`; a file past a bound
+gets a placeholder or no camera line, and the page says how many.
 
 ## Repaired files
 
@@ -194,6 +197,7 @@ Common warning codes:
 | `VOLUME_UNSUPPORTED`, `FS_DETECTION_FAILED` | A filesystem Lazare does not parse (or a damaged one) was found; the region was scanned raw, live files included. |
 | `NO_FILESYSTEM_FOUND` (note) | The image has no filesystem signature and no partition table; it was scanned whole as raw data. Not a reason for exit code 3. |
 | `VOLUME_PARSE_FAILED` | A recognised partition could not be parsed; it was scanned raw. |
+| `VOLUME_ALLOCATION_UNKNOWN` | A volume's allocation map could not be used, so no space in it is known to be free. `auto` scanned the whole volume (live files included), `unallocated` none of it, `allocated` all of it. |
 | `FS_BOOT_BACKUP_USED` | Sector 0 was unusable and the backup boot sector was used. |
 | `IMAGE_MODIFIED` | The source changed while it was being scanned. |
 | `FRAGMENT_CANDIDATE_LIMIT`, `FRAGMENT_TIME_LIMIT` | Fragment recovery stopped at its budget. |

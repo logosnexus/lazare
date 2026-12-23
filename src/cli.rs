@@ -81,6 +81,14 @@ pub fn run() -> Result<i32> {
     }
 }
 
+/// D-657: fuzz entry for the `verify_lists` target (see
+/// `tools_cmd::verify_lists_fuzz`).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn verify_lists_fuzz(data: &[u8]) -> bool {
+    tools_cmd::verify_lists_fuzz(data)
+}
+
 /// Fuzz entry: check `text` as a config file for `scan` (the `config_file`
 /// target). Returns whether it was accepted.
 #[cfg(feature = "fuzzing")]
@@ -406,8 +414,10 @@ fn info(args: InfoArgs) -> Result<i32> {
     };
     if args.offset.is_some() || wanted.is_some() {
         let fs = fs::detect_guarded(source, len, args.offset, wanted.flatten())?;
+        let unknown = warn_allocation_unknown(std::slice::from_ref(&fs));
         let volumes = vec![VolumeSummary::from_fs(1, &fs, true)];
-        return print_info(&args, len, &fs, volumes, Vec::new());
+        let code = print_info(&args, len, &fs, volumes, Vec::new())?;
+        return Ok(if unknown { code.max(3) } else { code });
     }
 
     let set = fs::detect_all_guarded(source, len)?;
@@ -438,14 +448,40 @@ fn info(args: InfoArgs) -> Result<i32> {
             VolumeSummary::from_fs(i + 1, v, chosen)
         })
         .collect();
+    let unknown = warn_allocation_unknown(&set.volumes);
     let (whole, free, alloc, gaps) = default_scan_flags();
-    let regions = set.regions(&selected, whole, free, alloc, gaps);
+    let regions = set.regions_with_plan(fs::RegionPlanSpec {
+        selected: &selected,
+        whole_image_scanned: whole,
+        scans_free: free,
+        scans_allocated: alloc,
+        include_gaps: gaps,
+        // The default scan is `--mode auto`.
+        scans_unknown: true,
+        plan: &[],
+        max_regions: 0,
+    });
     let code = print_info(&args, len, primary, volumes, regions)?;
-    Ok(if set.errors.is_empty() {
+    Ok(if set.errors.is_empty() && !unknown {
         code
     } else {
         code.max(3)
     })
+}
+
+/// D-600: `info` names each volume whose allocation map could not be used,
+/// as `scan` does, and exits 3. Returns true when there was one.
+fn warn_allocation_unknown(volumes: &[FsInfo]) -> bool {
+    let mut any = false;
+    for volume in volumes.iter().filter(|v| v.allocation_unknown()) {
+        ui::warn(format_args!(
+            "warning[VOLUME_ALLOCATION_UNKNOWN]: {}; the default scan reads the whole volume, \
+             live files included",
+            allocation_unknown_cause(volume)
+        ));
+        any = true;
+    }
+    any
 }
 
 fn announce_fs(f: &FsInfo) {
@@ -544,6 +580,7 @@ fn refuse_scan_outputs_over(args: &ScanArgs, inputs: &[PathBuf]) -> Result<()> {
         if *flag == "--resume" {
             continue;
         }
+        refuse_carved_name(args, flag, path)?;
         imaging::refuse_same_file(inputs, path, "image")
             .with_context(|| format!("{flag} would overwrite the input image"))?;
     }
@@ -553,6 +590,90 @@ fn refuse_scan_outputs_over(args: &ScanArgs, inputs: &[PathBuf]) -> Result<()> {
             imaging::refuse_same_file(&[first.to_path_buf()], path, &label)
                 .with_context(|| format!("{first_flag} and {flag} name the same file"))?;
         }
+    }
+    Ok(())
+}
+
+/// D-650: whether `name` has the shape of a carved file's name,
+/// `NNNNN_<tag>_<16 hex digits>.<ext>` (see `scan::output`); a custom
+/// signature's tag may hold `_` and its extension `.`.
+fn looks_carved(name: &str) -> bool {
+    let Some((seq, rest)) = name.split_once('_') else {
+        return false;
+    };
+    if seq.len() < 5 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    (1..bytes.len()).any(|at| {
+        bytes.get(at) == Some(&b'_')
+            && bytes
+                .get(at + 1..at + 17)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            && bytes.get(at + 17) == Some(&b'.')
+            && at + 18 < bytes.len()
+    })
+}
+
+/// D-650: refuse a report, session or log path where the run writes a
+/// carved file (`OUT/NNNNN_..._<offset>.<ext>`, also under `OUT/partN/`) or
+/// the manifest (`OUT/SHA256SUMS` with `--manifest`): each is published by a
+/// rename, so one would silently replace the other. Other names inside the
+/// output directory stay allowed.
+fn refuse_carved_name(args: &ScanArgs, flag: &str, path: &Path) -> Result<()> {
+    let out = imaging::resolve_for_compare(&args.output);
+    let target = imaging::resolve_for_compare(path);
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let in_part = parent.parent() == Some(out.as_path())
+        && parent
+            .file_name()
+            .and_then(|dir| dir.to_str())
+            .and_then(|dir| dir.strip_prefix("part"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let in_out = parent == out.as_path();
+    if (in_out || in_part) && looks_carved(name) {
+        bail!(
+            "{flag} '{}' has the name of a carved file in the output directory '{}' and could \
+             replace one; choose another name",
+            path.display(),
+            args.output.display()
+        );
+    }
+    if in_out && args.manifest && name == "SHA256SUMS" {
+        bail!(
+            "{flag} '{}' is the manifest that --manifest writes; choose another name",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// D-650: the exact check, once the carved files are known: a report is
+/// never published over one of them.
+fn refuse_report_over_carved(
+    report: &scan::ScanReport,
+    out_dir: &Path,
+    flag: &str,
+    path: &Path,
+) -> Result<()> {
+    let target = imaging::resolve_for_compare(path);
+    // `files[].path` is relative to the output directory.
+    let carved = report
+        .files
+        .iter()
+        .find(|file| imaging::resolve_for_compare(&out_dir.join(&file.path)) == target);
+    if let Some(file) = carved {
+        bail!(
+            "{flag} '{}' is the carved file '{}'; it was not replaced and the report was not \
+             written; choose another name",
+            path.display(),
+            file.path
+        );
     }
     Ok(())
 }
@@ -625,21 +746,30 @@ pub(super) fn refuse_outputs_as_segments(
         .iter()
         .map(|path| imaging::resolve_for_compare(path))
         .collect();
-    for &(flag, path) in written {
+    let offending = |path: &Path| {
         let target = imaging::resolve_for_compare(path);
-        let Some(ext) = target.extension().and_then(|ext| ext.to_str()) else {
-            continue;
-        };
+        let ext = target.extension().and_then(|ext| ext.to_str())?;
         if !extends_segment_set(format, backing, ext) {
-            continue;
+            return None;
         }
-        let beside = segments.iter().find(|segment| {
-            segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
-        });
-        if let Some(segment) = beside {
-            if flag == "--log-file" {
-                ui::refuse_held_log();
-            }
+        segments
+            .iter()
+            .find(|segment| {
+                segment.parent() == target.parent() && segment.file_stem() == target.file_stem()
+            })
+            .cloned()
+    };
+    // D-644: the held log is refused whenever it is an offender, not only
+    // when it is the first one; otherwise refusing an earlier path would
+    // still publish the log as the next segment.
+    if written
+        .iter()
+        .any(|&(flag, path)| flag == "--log-file" && offending(path).is_some())
+    {
+        ui::refuse_held_log();
+    }
+    for &(flag, path) in written {
+        if let Some(segment) = offending(path) {
             bail!(
                 "{flag} '{}' would be read as a segment of the image '{}' the next time it \
                  is opened; choose another name",
@@ -652,6 +782,15 @@ pub(super) fn refuse_outputs_as_segments(
 }
 
 fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
+    for (flag, path) in [
+        ("--json-report", &args.json_report),
+        ("--csv-report", &args.csv_report),
+        ("--html-report", &args.html_report),
+    ] {
+        if let Some(path) = path {
+            refuse_report_over_carved(report, &args.output, flag, path)?;
+        }
+    }
     if let Some(path) = &args.json_report {
         report::write_json_with_sync(report, path, args.report_schema, args.sync)?;
         ui::info(format_args!("JSON report: {}", path.display()));
@@ -661,19 +800,7 @@ fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
         ui::info(format_args!("CSV report : {}", path.display()));
     }
     if let Some(path) = &args.html_report {
-        // D-135 (review bug 3): one preview decode is bounded like one
-        // decode validator, and never by more than `--max-memory`.
-        let validator = if args.max_validator_memory == 0 {
-            DEFAULT_MAX_VALIDATOR_MEMORY
-        } else {
-            args.max_validator_memory
-        };
-        let html = crate::html::HtmlOptions {
-            max_decode_memory: validator.min(args.max_memory),
-            sync: args.sync,
-            ..crate::html::HtmlOptions::default()
-        };
-        let summary = crate::html::write_html_report(report, path, &html)?;
+        let summary = crate::html::write_html_report(report, path, &html_options(args))?;
         ui::info(format_args!(
             "HTML report: {} ({} file(s), {} preview(s))",
             path.display(),
@@ -682,6 +809,31 @@ fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The HTML page's bounds for this run.
+fn html_options(args: &ScanArgs) -> crate::html::HtmlOptions {
+    // D-135 (review bug 3): one preview decode is bounded like one decode
+    // validator, and never by more than `--max-memory`.
+    let validator = if args.max_validator_memory == 0 {
+        DEFAULT_MAX_VALIDATOR_MEMORY
+    } else {
+        args.max_validator_memory
+    };
+    // D-646: so are the carved bytes one preview reads and the bytes read in
+    // total for camera lines, which had fixed bounds of their own.
+    let within = |bound: u64| match args.max_memory {
+        0 => bound,
+        limit => bound.min(limit),
+    };
+    let defaults = crate::html::HtmlOptions::default();
+    crate::html::HtmlOptions {
+        max_decode_memory: validator.min(args.max_memory),
+        max_source_bytes: within(defaults.max_source_bytes),
+        max_exif_bytes: within(defaults.max_exif_bytes),
+        sync: args.sync,
+        ..defaults
+    }
 }
 
 #[derive(Default)]
@@ -729,6 +881,7 @@ fn forced_offset_selection(
         scans_free,
         scans_allocated: scans_alloc,
         include_gaps: false,
+        scans_unknown: args.mode == ScanMode::Auto,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -756,6 +909,7 @@ fn detection_failure_selection(
         scans_free: false,
         scans_allocated: false,
         include_gaps,
+        scans_unknown: false,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -863,6 +1017,7 @@ fn selected_volumes_selection(
         scans_free,
         scans_allocated: scans_alloc,
         include_gaps,
+        scans_unknown: args.mode == ScanMode::Auto,
         plan: &planned,
         max_regions: args.max_regions,
     });
@@ -942,6 +1097,33 @@ fn detect_all_selection(
     }
 }
 
+/// D-600: a selected volume whose allocation map could not be used, and
+/// what this mode did with it.
+fn allocation_unknown_warning(volume: &FsInfo, mode: ScanMode) -> Warning {
+    let done = match mode {
+        ScanMode::Auto => "the whole volume was scanned, live files included",
+        ScanMode::Unallocated => {
+            "none of it was scanned; use --mode auto or raw to scan the whole volume"
+        }
+        ScanMode::Allocated | ScanMode::Raw => {
+            "the whole volume was scanned, its free space included"
+        }
+    };
+    Warning::new(
+        "VOLUME_ALLOCATION_UNKNOWN",
+        format!("{}; {done}", allocation_unknown_cause(volume)),
+    )
+}
+
+/// D-600: which volume, and why its allocation map could not be used.
+fn allocation_unknown_cause(volume: &FsInfo) -> String {
+    let why = volume
+        .details
+        .get("warning")
+        .map_or("its allocation map could not be used", String::as_str);
+    format!("{} volume at byte {}: {why}", volume.kind, volume.offset)
+}
+
 fn select_scan_regions(
     args: &ScanArgs,
     source: &dyn crate::io::ImageSource,
@@ -976,6 +1158,16 @@ fn select_scan_regions(
                 ),
             ));
         }
+    }
+    let raw = args.mode == ScanMode::Raw;
+    for volume in selection
+        .volumes
+        .iter()
+        .filter(|v| !raw && v.allocation_unknown())
+    {
+        selection
+            .warnings
+            .push(allocation_unknown_warning(volume, args.mode));
     }
     if args.mode == ScanMode::Raw && !selection.volumes.is_empty() {
         selection.warnings.push(Warning::new(
@@ -2229,6 +2421,41 @@ mod display_flag_tests {
             Ok((scan, _)) => scan,
             Err(err) => panic!("{extra:?} did not parse: {err}"),
         }
+    }
+
+    /// D-646: the HTML page's preview source and camera-line reads stay
+    /// within `--max-memory`, and keep their own bounds below it.
+    #[test]
+    fn d650_carved_names_are_recognised() {
+        for name in [
+            "00001_jpg_0000000000001000.jpg",
+            "123456_png_00000000deadbeef.png",
+            "00002_my_sig_0000000000000000.tar.gz",
+        ] {
+            assert!(looks_carved(name), "{name}");
+        }
+        for name in [
+            "report.json",
+            "0001_jpg_0000000000001000.jpg",
+            "00001_jpg_000000000000100.jpg",
+            "00001_0000000000001000.jpg",
+            "00001_jpg_0000000000001000.",
+            "00001_jpg_000000000000100g.jpg",
+        ] {
+            assert!(!looks_carved(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn d646_html_reads_stay_within_max_memory() {
+        let defaults = crate::html::HtmlOptions::default();
+        let html = html_options(&scan_ok(&[]));
+        assert_eq!(html.max_source_bytes, defaults.max_source_bytes);
+        assert_eq!(html.max_exif_bytes, defaults.max_exif_bytes);
+        let html = html_options(&scan_ok(&["--max-memory", "32M"]));
+        assert_eq!(html.max_source_bytes, 32 << 20);
+        assert_eq!(html.max_exif_bytes, 32 << 20);
+        assert!(html.max_decode_memory <= 32 << 20);
     }
 
     #[test]

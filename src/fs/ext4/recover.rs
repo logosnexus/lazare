@@ -178,9 +178,15 @@ impl Recovery<'_, '_, '_> {
     /// budget, the queue and the visited set hold at most `max_candidates`
     /// directories, and a volume without file types in its entries (classic
     /// ext2) is descended through each live child's own inode.
+    ///
+    /// D-579: the budget and the stop are checked before each child's inode
+    /// is read, not only per directory, and a child found not to be a
+    /// directory is remembered (up to `max_candidates`), so a directory that
+    /// names one inode many times reads it once.
     fn walk_directories(&mut self) {
         let mut queue = VecDeque::from([(2u64, 0usize)]);
         let mut visited = BTreeSet::from([2u64]);
+        let mut not_dirs = BTreeSet::new();
         let cap = self.limits.max_candidates_usize();
         while let Some((number, depth)) = queue.pop_front() {
             if self.stop() {
@@ -193,14 +199,27 @@ impl Recovery<'_, '_, '_> {
                 continue;
             }
             for (child, name) in self.directory_names(&dir_inode) {
-                let descend = depth < self.limits.max_depth
-                    && visited.len() < cap
-                    && !visited.contains(&child)
-                    && match name {
-                        ChildKind::Dir => true,
-                        ChildKind::Unknown => self.read_inode(child).is_some_and(|i| i.is_dir()),
-                        ChildKind::Other => false,
-                    };
+                if depth >= self.limits.max_depth
+                    || visited.len() >= cap
+                    || visited.contains(&child)
+                    || not_dirs.contains(&child)
+                {
+                    continue;
+                }
+                let descend = match name {
+                    ChildKind::Dir => true,
+                    ChildKind::Unknown => {
+                        if self.stop() {
+                            return;
+                        }
+                        let is_dir = self.read_inode(child).is_some_and(|i| i.is_dir());
+                        if !is_dir && not_dirs.len() < cap {
+                            not_dirs.insert(child);
+                        }
+                        is_dir
+                    }
+                    ChildKind::Other => false,
+                };
                 if descend && visited.insert(child) {
                     queue.push_back((child, depth + 1));
                 }
@@ -264,8 +283,10 @@ impl Recovery<'_, '_, '_> {
     }
 
     /// True when inode `number` with `generation` is a live file now.
-    fn live_now(&self, number: u64, generation: u32) -> bool {
-        self.volume.inode(number).is_some_and(|(now, _)| {
+    ///
+    /// D-579: the inode read is charged to the work budget like every other.
+    fn live_now(&mut self, number: u64, generation: u32) -> bool {
+        self.read_inode(number).is_some_and(|now| {
             now.generation == generation && now.links > 0 && now.dtime == 0 && now.mode != 0
         })
     }
@@ -276,31 +297,52 @@ impl Recovery<'_, '_, '_> {
     /// the used part of its table, or has no usable descriptor) skips the
     /// rest of its group at once, so the loop costs one step per group plus
     /// one per inode read, whatever the declared inode count.
+    ///
+    /// D-580: the table is read a block at a time, and `max_mft_scan_bytes`
+    /// counts the bytes of those block reads, so each block is read once
+    /// for all the inodes it holds instead of once per inode.
     fn scan_current(&mut self) -> Vec<Candidate> {
         let sb = self.volume.blocks.sb;
-        let per_inode = sb.inode_size;
-        let budget = self.limits.max_mft_scan_bytes / per_inode.max(1);
+        let base = self.volume.blocks.ctx.offset;
         let mut found = Vec::new();
         let mut scanned = 0u64;
+        let mut read_bytes = 0u64;
+        let mut cached: Option<(u64, Option<Vec<u8>>)> = None;
         let mut number = FIRST_INO;
         while number <= sb.inodes_count {
-            if scanned >= budget || self.stop() {
+            if self.stop() {
                 self.stats.mft_unscanned = sb.inodes_count + 1 - number;
                 break;
             }
-            if self.volume.inode_offset(number).is_none() {
+            let Some(at) = self.volume.inode_offset(number) else {
                 let group = (number - 1) / sb.inodes_per_group;
                 number = (group + 1)
                     .saturating_mul(sb.inodes_per_group)
                     .saturating_add(1)
                     .max(number + 1);
                 continue;
+            };
+            let block = (at - base) / sb.block_size;
+            if cached.as_ref().is_none_or(|(b, _)| *b != block) {
+                // The table scan has its own budget, `max_mft_scan_bytes`.
+                if read_bytes.saturating_add(sb.block_size) > self.limits.max_mft_scan_bytes {
+                    self.stats.mft_unscanned = sb.inodes_count + 1 - number;
+                    break;
+                }
+                read_bytes += sb.block_size;
+                cached = Some((block, self.volume.blocks.read(block).ok()));
             }
             scanned += 1;
             let current = number;
             number += 1;
-            // The table scan has its own budget, `max_mft_scan_bytes`.
-            let Some((inode, _)) = self.volume.inode(current) else {
+            let within = usize::try_from((at - base) % sb.block_size).unwrap_or(usize::MAX);
+            let len = usize::try_from(sb.inode_size).unwrap_or(usize::MAX);
+            let inode = cached
+                .as_ref()
+                .and_then(|(_, bytes)| bytes.as_deref())
+                .and_then(|bytes| bytes.get(within..within.saturating_add(len)))
+                .and_then(|raw| inode::parse(sb, current, raw));
+            let Some(inode) = inode else {
                 self.stats.mft_skipped += 1;
                 continue;
             };
@@ -393,9 +435,17 @@ impl Recovery<'_, '_, '_> {
                 }
             }
         }
-        best.into_values()
-            .filter(|c| !self.live_now(c.inode.number, c.inode.generation))
-            .collect()
+        // D-579: once the budget or the stop is reached no inode is read to
+        // check a candidate; the candidates left are kept unchecked, and the
+        // candidate loop, which stops at the same point, reports them as not
+        // examined without emitting any of them.
+        let mut out = Vec::new();
+        for cand in best.into_values() {
+            if self.stop() || !self.live_now(cand.inode.number, cand.inode.generation) {
+                out.push(cand);
+            }
+        }
+        out
     }
 
     /// D-475: each bitmap read is charged to the work budget, and a full
@@ -815,5 +865,134 @@ mod tests {
             sequence: 9,
         };
         assert_eq!(as_of.node(10).unwrap()[0], 0xBB);
+    }
+
+    /// An image source that counts its reads.
+    struct Counting {
+        data: Vec<u8>,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::io::ImageSource for Counting {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(self.data.len());
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        use std::io::Read;
+        let path = format!(
+            "{}/tests/fixtures/ext4/{name}.img.gz",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn d579_journal_candidates_are_not_checked_past_the_work_budget() {
+        // Reading every journal copy spends the budget exactly; checking
+        // whether each candidate is live now would read its inode past it.
+        let source = Counting {
+            data: fixture("ext4_kernel"),
+            reads: Default::default(),
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let journal = volume.journal().unwrap();
+        let scan = journal::scan(&volume.blocks, &journal, 1 << 30);
+        let copies = journal::committed_copies(&scan);
+        let n_copies: u64 = copies.values().map(|list| list.len() as u64).sum();
+        let run = |limits: &MetadataLimits, work: u64| {
+            let mut recovery = Recovery {
+                volume: &volume,
+                limits,
+                names: Names::default(),
+                work,
+                bitmaps: BitmapCache::default(),
+                stats: MetadataScanStats::default(),
+                out: Vec::new(),
+                emitted: BTreeSet::new(),
+            };
+            source.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+            let found = recovery.scan_journal(&journal, &copies);
+            let reads = source.reads.load(std::sync::atomic::Ordering::Relaxed);
+            (found.len(), reads, recovery.work)
+        };
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        let (found, reads, _) = run(&limits, 0);
+        assert!(found > 0, "ext4_kernel has journal candidates");
+        assert!(reads > n_copies, "{reads} reads for {n_copies} copies");
+        let spent = limits.max_work_bytes - n_copies * sb.block_size;
+        let (_, reads, work) = run(&limits, spent);
+        assert_eq!(work, limits.max_work_bytes);
+        assert_eq!(reads, n_copies);
+    }
+
+    #[test]
+    fn d585_each_block_bitmap_is_read_and_charged_once() {
+        // D-475: ext4_uninit has four groups of 2048 blocks. Looking up blocks
+        // of groups 0 and 2 again and again reads and charges each bitmap
+        // once.
+        let source = Counting {
+            data: fixture("ext4_uninit"),
+            reads: Default::default(),
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let limits = crate::fs::DEFAULT_METADATA_LIMITS;
+        let mut recovery = Recovery {
+            volume: &volume,
+            limits: &limits,
+            names: Names::default(),
+            work: 0,
+            bitmaps: BitmapCache::default(),
+            stats: MetadataScanStats::default(),
+            out: Vec::new(),
+            emitted: BTreeSet::new(),
+        };
+        source.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Block 100 is the inode table (in use); 5000 is used by the
+        // journal in group 2, 5200 is free there.
+        for _ in 0..10 {
+            assert_eq!(recovery.bitmap_used(100), Some(true));
+            assert_eq!(recovery.bitmap_used(5000), Some(true));
+            assert_eq!(recovery.bitmap_used(5200), Some(false));
+        }
+        assert_eq!(recovery.work, 2 * sb.block_size);
+        assert_eq!(source.reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(recovery.bitmaps.order.len(), 2);
     }
 }

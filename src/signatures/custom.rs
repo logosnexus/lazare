@@ -245,13 +245,16 @@ pub fn print_custom(sigs: &CustomSignatures) {
 /// Read and check a definition file.
 pub fn load(path: &Path) -> Result<CustomSignatures, String> {
     let shown = path.display().to_string();
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read signature file '{shown}': {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("signature file '{shown}' is not a regular file"));
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open signature file '{shown}': {e}"))?;
+    // D-654: opened first and checked through the handle, like the session,
+    // config, verify and resume-state loaders, so a FIFO or another file
+    // swapped in between a check and the open is never read (or blocks).
+    let file = crate::util::open_regular_file(path, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            format!("signature file '{shown}' is not a regular file")
+        } else {
+            format!("cannot read signature file '{shown}': {e}")
+        }
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_SIGNATURE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -640,6 +643,30 @@ fn parse_pattern(text: &str, wildcards: bool) -> Result<Vec<Option<u8>>, String>
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-654: the loader opens first and checks the handle: a directory or a
+    /// FIFO is refused as not a regular file (a FIFO without blocking), and
+    /// a missing file says it cannot be read. The race the change closes (a
+    /// swap between a check and the open) cannot be staged deterministically.
+    #[test]
+    fn d654_the_signature_loader_checks_the_opened_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = load(dir.path()).err().unwrap();
+        assert!(error.contains("not a regular file"), "{error}");
+        let error = load(&dir.path().join("missing.toml")).err().unwrap();
+        assert!(error.contains("cannot read signature file"), "{error}");
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("sigs.fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let error = load(&fifo).err().unwrap();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
 
     const GOOD: &str = r#"
 [[signature]]

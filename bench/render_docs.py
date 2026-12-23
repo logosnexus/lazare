@@ -29,6 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 OPTION_RE = re.compile(r"^\s{2,6}(?:-(\w),\s+)?(--[\w-]+)(?:\s+<([^>]+)>)?(?:\.\.\.)?\s*$")
 DEFAULT_RE = re.compile(r"\[default:\s*([^\]]+)\]")
 ALIAS_RE = re.compile(r"\[alias:\s*([^\]]+)\]")
+# D-679: an option whose default is computed (no clap default) states it in
+# its help as "(...; default: TEXT)"; without this the table showed `off`.
+PROSE_DEFAULT_RE = re.compile(r"\((?:[^()]*;\s*)?default:\s*([^()]+)\)")
 ANSI_RE = re.compile(r"\x1B\[[0-9;]*[A-Za-z]")
 
 
@@ -89,6 +92,9 @@ def parse_scan_help(text: str) -> list[dict[str, str]]:
             implied = re.search(r"'([^']+)'\s+\(default\)", stripped)
             if implied:
                 current["default"] = implied.group(1)
+            prose = PROSE_DEFAULT_RE.search(stripped)
+            if prose and not current["default"]:
+                current["default"] = prose.group(1).strip()
             collecting_description = False
 
     return records

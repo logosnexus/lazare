@@ -128,8 +128,9 @@ impl RawFile {
     /// length and logical sector size come from the device itself, and every
     /// later read is aligned to that sector size.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file =
-            File::open(path).with_context(|| format!("cannot open image '{}'", path.display()))?;
+        // D-648: a FIFO is refused instead of blocking the open forever.
+        let mut file = crate::util::open_image_file(path)
+            .with_context(|| format!("cannot open image '{}'", path.display()))?;
         let stat = file.metadata();
         #[cfg(windows)]
         if !stat.as_ref().is_ok_and(std::fs::Metadata::is_file) {

@@ -331,6 +331,25 @@ impl Lists {
     }
 }
 
+/// D-657: fuzz entry for the `verify_lists` target: the first byte picks
+/// the reader (even: `SHA256SUMS`, odd: a JSON report), the rest is the
+/// list. Returns whether it was read.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn verify_lists_fuzz(data: &[u8]) -> bool {
+    let Some((&pick, list)) = data.split_first() else {
+        return false;
+    };
+    let mut lists = Lists::default();
+    let read = if pick % 2 == 0 {
+        read_manifest_from(list, Path::new("SHA256SUMS"), &mut lists)
+    } else {
+        read_report_from(list, Path::new("report.json"), &mut lists)
+    };
+    // What a run does next with the lists, without opening any file.
+    let _ = (lists.entries.len(), lists.problems.len(), lists.recorded);
+    read.is_ok()
+}
+
 pub(super) fn verify(args: &VerifyArgs) -> Result<i32> {
     // F5: the directory the user names may be a link to one; the paths
     // listed inside it may not (see `open_listed`).
@@ -441,7 +460,11 @@ fn open_list(path: &Path, follow_link: bool) -> Result<File> {
 
 fn read_manifest(path: &Path, lists: &mut Lists) -> Result<()> {
     let file = open_list(path, false)?;
-    let mut reader = BufReader::new(file);
+    read_manifest_from(BufReader::new(file), path, lists)
+}
+
+/// The manifest lines of `reader`; `path` names it in messages.
+fn read_manifest_from(mut reader: impl BufRead, path: &Path, lists: &mut Lists) -> Result<()> {
     let mut raw = Vec::new();
     let mut number = 0usize;
     loop {
@@ -531,10 +554,83 @@ fn unescape_name(name: &[u8]) -> Option<Vec<u8>> {
 
 fn read_report(path: &Path, lists: &mut Lists) -> Result<()> {
     let file = open_list(path, true)?;
-    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(file));
+    read_report_from(file, path, lists)
+}
+
+/// The `files[]` entries of the report `reader` holds; `path` names it in
+/// messages.
+fn read_report_from(file: impl Read, path: &Path, lists: &mut Lists) -> Result<()> {
+    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(StringCap::new(
+        file,
+        MAX_REPORT_STRING_BYTES,
+    )));
     serde::de::DeserializeSeed::deserialize(ReportSink { lists }, &mut reader)
         .and_then(|()| reader.end())
         .with_context(|| format!("'{}' is not a Lazare JSON report", path.display()))
+}
+
+/// D-645: the longest string a report may hold, as it stands in the JSON
+/// text (escapes included). The JSON reader keeps each key and kept value
+/// whole before [`Lists`] can charge it, so without this one multi-GiB
+/// string would be held before the lists' bound could refuse it. A report
+/// path is a carved file's relative name, far shorter.
+const MAX_REPORT_STRING_BYTES: usize = 1 << 20;
+
+/// D-645: a reader that fails as soon as one JSON string in what it passes on
+/// is longer than `limit` bytes. It follows only quotes and backslashes, which
+/// is enough: outside a string a quote can only open one.
+struct StringCap<R> {
+    inner: R,
+    limit: usize,
+    in_string: bool,
+    escaped: bool,
+    run: usize,
+}
+
+impl<R> StringCap<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            in_string: false,
+            escaped: false,
+            run: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for StringCap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        for &byte in buf.get(..n).unwrap_or_default() {
+            if !self.in_string {
+                if byte == b'"' {
+                    self.in_string = true;
+                    self.run = 0;
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+                continue;
+            }
+            self.run += 1;
+            if self.run > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "a string in the report is longer than {}",
+                        crate::util::human_size(self.limit as u64)
+                    ),
+                ));
+            }
+        }
+        Ok(n)
+    }
 }
 
 /// D-520: the report's `files[]` entries go into the lists one at a time,
@@ -1031,6 +1127,37 @@ fn shown_path(path: &[u8]) -> String {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-657: the `verify_lists` fuzz entry reads both kinds of list.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn d657_the_verify_lists_fuzz_entry_reads_both_lists() {
+        let digest = "0".repeat(64);
+        let manifest = format!("\0{digest}  a.jpg\n# comment\nbad line\n");
+        assert!(verify_lists_fuzz(manifest.as_bytes()));
+        let report = format!("\u{1}{{\"files\":[{{\"path\":\"a.jpg\",\"sha256\":\"{digest}\"}}]}}");
+        assert!(verify_lists_fuzz(report.as_bytes()));
+        assert!(!verify_lists_fuzz(b"\x01{\"files\":"));
+        assert!(!verify_lists_fuzz(b""));
+    }
+
+    /// D-645: a string longer than the cap fails the read; escaped quotes
+    /// stay inside the string, and strings within the cap pass whole.
+    #[test]
+    fn d645_the_report_reader_refuses_an_overlong_string() {
+        let read = |text: &str, limit: usize| {
+            let mut out = Vec::new();
+            StringCap::new(text.as_bytes(), limit)
+                .read_to_end(&mut out)
+                .map(|_| out)
+        };
+        let ok = r#"{"files":[{"path":"abcd","sha256":"0123"}],"x":"a\"b"}"#;
+        assert_eq!(read(ok, 6).unwrap(), ok.as_bytes());
+        assert!(read(r#"{"path":"abcde"}"#, 4).is_err());
+        // The escaped quote does not end the string, so it is 6 bytes long.
+        assert!(read(r#"{"k":"ab\"cd"}"#, 5).is_err());
+        assert!(read(r#"{"k":"ab\"cd"}"#, 6).is_ok());
+    }
 
     #[test]
     fn d521_listed_form_is_relative_and_normal() {

@@ -2,7 +2,7 @@
   "image": "mixed_fat32.img",
   "image_path": "mixed_fat32.img",
   "image_size": 67108864,
-  "image_sha256": "1429183b52a8c588dd7be0258a7bb079ea63693b6ae64fe9ba61aa6fd4bcf498",
+  "image_sha256": "39ff513adf719026991e3af73bd7d9cb499e2a433c5b6059c1eef85c44490447",
   "scenario": "mixed",
   "filesystem": "fat32",
   "partition_offset": 1048576,
@@ -255,7 +255,7 @@
   "deleted_bytes": 6327552,
   "kept_bytes": 7932438,
   "corpus_manifest": "bench/corpus/manifest.json",
-  "created_at": "2026-11-18T03:15:36.797012+00:00",
+  "created_at": "2026-12-22T19:08:44.351539+00:00",
   "fs_info": {
     "kind": "fat32",
     "offset": 1048576,
@@ -263,6 +263,7 @@
     "bytes_per_sector": 512,
     "sectors_per_cluster": 1,
     "cluster_size": 512,
+    "data_start": 2065408,
     "total_clusters": 124990,
     "free_clusters": 109484,
     "free_extents": [
@@ -276,11 +277,7 @@
       },
       {
         "offset": 4264960,
-        "len": 398336
-      },
-      {
-        "offset": 4663808,
-        "len": 40448
+        "len": 438784
       },
       {
         "offset": 5058560,
@@ -292,11 +289,7 @@
       },
       {
         "offset": 10690048,
-        "len": 96256
-      },
-      {
-        "offset": 10786816,
-        "len": 1025024
+        "len": 1121280
       },
       {
         "offset": 14417408,
@@ -330,7 +323,7 @@
       "reserved_sectors": "32",
       "root_cluster": "2",
       "total_sectors": "126976",
-      "volume_serial": "8585AF3C"
+      "volume_serial": "ABC2455D"
     }
   }
 }

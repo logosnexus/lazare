@@ -655,17 +655,36 @@ impl Placer<'_, '_, '_> {
         }
         let db = self.db;
         let hit = |window: &[u8]| db.btree_ok(window, false);
+        // D-629: a sweep the deadline ended is out of time, not too many.
         let found = self
             .space
             .sweep(rel, &|_| false, &hit, self.deadline, MAX_HEADERS)
-            .ok_or(Miss::TooMany)?;
+            .ok_or_else(|| self.miss_at_end(Miss::TooMany))?;
         self.headers.insert(rel, found.clone());
         Ok(found)
+    }
+
+    /// D-629 (review S9): `miss`, or [`Miss::Deadline`] once the deadline
+    /// has passed.
+    fn miss_at_end(&self, miss: Miss) -> Miss {
+        if Instant::now() >= self.deadline {
+            Miss::Deadline
+        } else {
+            miss
+        }
+    }
+
+    /// D-629: whether the placer's deadline has passed.
+    fn out_of_time(&self) -> bool {
+        Instant::now() >= self.deadline
     }
 
     /// How well a cluster at `image` for file cluster `fc` agrees with the
     /// pages around it: fixed neighbours at the matching place, and pages
     /// whose role is known that check at the matching place.
+    ///
+    /// D-629: a cluster holds up to `cs / page_size` pages, so the count
+    /// stops at the deadline (the caller then reports it).
     fn agreement(&self, fc: u64, image: u64) -> usize {
         let cs = self.space.cs;
         let Some(extent) = self.space.extent_of(image) else {
@@ -692,6 +711,9 @@ impl Placer<'_, '_, '_> {
             if self.used.contains(&at) {
                 continue;
             }
+            if self.out_of_time() {
+                break;
+            }
             for j in 0..per {
                 let number = nfc * per + j + 1;
                 let Some(&role) = self.expected.get(&number) else {
@@ -711,10 +733,16 @@ impl Placer<'_, '_, '_> {
 
     /// The best place in free space for page `number`, its agreement, and
     /// how many places share that agreement.
+    ///
+    /// D-629 (review S9): up to `MAX_HEADERS` places are read and scored, so
+    /// the deadline is asked before each.
     fn search(&mut self, number: u64, role: Role) -> Result<Option<(u64, usize, usize)>, Miss> {
         let (fc, rel) = self.cluster_of(number);
         let mut best: Option<(u64, usize, usize)> = None;
         for at in self.headers_at(rel)? {
+            if self.out_of_time() {
+                return Err(Miss::Deadline);
+            }
             if self.used.contains(&at)
                 || !self
                     .read_page(at, rel)
@@ -793,6 +821,21 @@ impl Placer<'_, '_, '_> {
         }
     }
 
+    /// The deferred pages that new anchors now predict. D-629 (review S9):
+    /// each prediction reads pages, so the deadline is asked before each.
+    fn retry(&self, deferred: &BTreeMap<u64, Role>) -> Result<Vec<(u64, Role)>, Miss> {
+        let mut retry = Vec::new();
+        for (&number, &role) in deferred {
+            if self.out_of_time() {
+                return Err(Miss::Deadline);
+            }
+            if !self.done.contains(&number) && self.predicted(number, role).is_some() {
+                retry.push((number, role));
+            }
+        }
+        Ok(retry)
+    }
+
     fn run(&mut self) -> Result<(), Miss> {
         let mut stack: Vec<(u64, Role)> = Vec::new();
         if self.db.freelist_trunk != 0 {
@@ -838,12 +881,7 @@ impl Placer<'_, '_, '_> {
             if deferred.is_empty() {
                 return Ok(());
             }
-            // New anchors may now predict a deferred page.
-            let retry: Vec<(u64, Role)> = deferred
-                .iter()
-                .filter(|(n, r)| !self.done.contains(*n) && self.predicted(**n, **r).is_some())
-                .map(|(n, r)| (*n, *r))
-                .collect();
+            let retry = self.retry(&deferred)?;
             if !retry.is_empty() {
                 stack.extend(retry);
                 continue;
@@ -1147,6 +1185,96 @@ mod tests {
 
     use super::*;
     use crate::image::fuzz_support::MemSource;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CountingSource {
+        data: Vec<u8>,
+        reads: AtomicU64,
+    }
+
+    impl ImageSource for CountingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    /// D-629 (review S9): the placer's per-page loops, the search over the
+    /// header places and the retry of deferred pages, end at the deadline
+    /// before reading a page.
+    #[test]
+    fn d629_sqlite_page_loops_end_at_the_deadline() {
+        let file = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/d152_btree.sqlite"),
+        )
+        .unwrap();
+        let db = SqlitePlan::new(&file[..100]).unwrap();
+        let cs = 4096u64;
+        let clusters = 256u64;
+        let source = CountingSource {
+            data: vec![0u8; (clusters * cs) as usize],
+            reads: AtomicU64::new(0),
+        };
+        let space = Space {
+            source: &source,
+            cs,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: clusters * cs,
+            }],
+        };
+        let placer = |deadline: Instant| {
+            let mut placer = Placer {
+                db: &db,
+                space: &space,
+                fixed: BTreeMap::new(),
+                used: HashSet::new(),
+                done: HashSet::new(),
+                ambiguous: Vec::new(),
+                weak: HashMap::new(),
+                expected: HashMap::new(),
+                headers: HashMap::new(),
+                pages: RefCell::new(HashMap::new()),
+                keys: Vec::new(),
+                deadline,
+            };
+            placer.fix(0, 0);
+            placer
+        };
+        let role = Role::Btree(None, None, Tree::Any);
+        let number = cs / db.page_size + 1;
+        let (_, rel) = placer(Instant::now()).cluster_of(number);
+        let places: Vec<u64> = (8..clusters).map(|c| c * cs).collect();
+        let deferred: BTreeMap<u64, Role> = (2..200).map(|n| (n, role)).collect();
+        let reads = || source.reads.load(Ordering::SeqCst);
+        let later = Instant::now() + Duration::from_secs(600);
+
+        let mut live = placer(later);
+        live.headers.insert(rel, places.clone());
+        live.search(number, role).unwrap();
+        live.retry(&deferred).unwrap();
+        assert!(reads() > 0, "both loops read pages");
+
+        let before = reads();
+        let mut ended = placer(Instant::now());
+        ended.headers.insert(rel, places);
+        assert!(matches!(ended.search(number, role), Err(Miss::Deadline)));
+        assert!(matches!(ended.retry(&deferred), Err(Miss::Deadline)));
+        assert!(matches!(ended.headers_at(rel + 1), Err(Miss::Deadline)));
+        assert_eq!(reads(), before, "nothing is read past the deadline");
+    }
 
     /// D-259: the read cache holds at most 64 MiB whatever the page size.
     #[test]

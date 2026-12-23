@@ -409,3 +409,34 @@ fn d521_sha256sum_escaped_and_raw_byte_names() {
     );
     assert!(text.contains("OK: line\\nbreak.txt"), "{text}");
 }
+
+/// D-645: a report string longer than the reader's cap is refused while it
+/// is read, before it is held whole.
+#[test]
+fn d645_a_report_with_an_overlong_string_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, _) = scan_dir(dir.path());
+    let report = dir.path().join("huge.json");
+    let long = "a".repeat(2 << 20);
+    fs::write(
+        &report,
+        format!(
+            r#"{{"files":[{{"path":"{long}","sha256":"{}"}}]}}"#,
+            sha256(b"x")
+        ),
+    )
+    .unwrap();
+    let result = run(&[
+        "verify",
+        out.to_str().unwrap(),
+        "--report",
+        report.to_str().unwrap(),
+        "--no-manifest",
+    ]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("a string in the report is longer than"),
+        "{stderr}"
+    );
+}

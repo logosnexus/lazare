@@ -79,6 +79,9 @@ pub struct Superblock {
     pub log_blocks: u64,
     pub realtime_blocks: u64,
     pub inode_count: u64,
+    /// `sb_ifree`: free inodes in allocated chunks, as last written (a
+    /// lazy counter; an estimate on a volume not cleanly unmounted).
+    pub free_inodes: u64,
     pub uuid: [u8; 16],
     /// The UUID version 5 metadata blocks carry (`sb_meta_uuid` when the
     /// volume's UUID was changed after mkfs).
@@ -215,6 +218,7 @@ impl Superblock {
             log_blocks: u64::from(be32(raw, 96)),
             realtime_blocks: be64(raw, 16),
             inode_count: be64(raw, 128),
+            free_inodes: be64(raw, 136),
             uuid,
             meta_uuid,
             label,

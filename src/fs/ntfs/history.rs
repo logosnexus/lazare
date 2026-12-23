@@ -45,35 +45,44 @@ const MAX_CATALOG_BLOCKS: usize = 64;
 
 /// The pieces of an entry, as compared to drop duplicates. D-251: a resident
 /// piece has no place on disk, so its bytes tell two files of one length
-/// apart.
-type PieceKey = Vec<(u8, u64, u64, u64, Option<Vec<u8>>)>;
+/// apart. D-605: the key is a SHA-256 of the piece list, not a copy of it,
+/// so the set of keys does not hold every entry's pieces a second time.
+/// `None` for an entry with no pieces.
+type PieceKey = Option<[u8; 32]>;
 
 fn piece_key(entry: &DeletedEntry) -> PieceKey {
-    entry
-        .pieces
-        .iter()
-        .map(|p| {
-            let kind = match p.kind {
-                MetadataPieceKind::Physical => 0,
-                MetadataPieceKind::Sparse => 1,
-                MetadataPieceKind::Resident => 2,
-            };
-            (
-                kind,
-                p.physical_start.unwrap_or(u64::MAX),
-                p.volume_offset,
-                p.length,
-                p.resident_bytes.clone(),
-            )
-        })
-        .collect()
+    use sha2::Digest as _;
+    if entry.pieces.is_empty() {
+        return None;
+    }
+    let mut hash = sha2::Sha256::new();
+    for p in &entry.pieces {
+        let kind: u8 = match p.kind {
+            MetadataPieceKind::Physical => 0,
+            MetadataPieceKind::Sparse => 1,
+            MetadataPieceKind::Resident => 2,
+        };
+        hash.update([kind]);
+        hash.update(p.physical_start.unwrap_or(u64::MAX).to_le_bytes());
+        hash.update(p.volume_offset.to_le_bytes());
+        hash.update(p.length.to_le_bytes());
+        match &p.resident_bytes {
+            Some(bytes) => {
+                hash.update([1]);
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+            None => hash.update([0]),
+        }
+    }
+    Some(hash.finalize().into())
 }
 
 /// What the history pass has collected so far.
 struct Found {
     entries: Vec<DeletedEntry>,
     /// Piece lists already reported, by the plain scan or here.
-    seen: BTreeSet<PieceKey>,
+    seen: BTreeSet<[u8; 32]>,
     /// (record, sequence while the file was live) of every file reported.
     versions: Vec<(usize, (u64, u16))>,
     /// Deletions any source located, as (record, live sequence).
@@ -92,7 +101,7 @@ impl Found {
             return false;
         }
         let key = piece_key(&entry);
-        if !key.is_empty() && !self.seen.insert(key) {
+        if key.is_some_and(|key| !self.seen.insert(key)) {
             // Same file, already reported: the deletion is located all the same.
             self.located.insert(version);
             return false;
@@ -119,11 +128,7 @@ pub(super) fn history_entries(
     let sources = scan.limits.history;
     let mut found = Found {
         entries: Vec::new(),
-        seen: base
-            .iter()
-            .map(piece_key)
-            .filter(|k| !k.is_empty())
-            .collect(),
+        seen: base.iter().filter_map(piece_key).collect(),
         versions: Vec::new(),
         located: BTreeSet::new(),
         room,
@@ -206,7 +211,12 @@ fn logfile_entries(
     let want = size.min(work / 2);
     stats.limited |= want < size;
     let Ok(mut log) = scan.ntfs.read_logical(&runs, 0, want) else {
-        stats.unreadable += 1;
+        // D-601: a read cut short by the stop is a limit, not damage.
+        if scan.ctx.reads.stop.reached() {
+            stats.limited = true;
+        } else {
+            stats.unreadable += 1;
+        }
         return Ok(());
     };
     let record_size = scan.geom.record_size;
@@ -357,19 +367,26 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
             stats.unreadable += 1;
             continue;
         };
-        let Ok((mut snap, records)) = open_mft_scan(&snapshot_ctx, &boot, limits, VSS_SOURCE)
+        let Ok((mut snap, records)) =
+            open_mft_scan(&snapshot_ctx, &boot, limits, VSS_SOURCE, false)
         else {
             stats.unreadable += 1;
             continue;
         };
         // Records in use in the snapshot are files that may be gone now; its
-        // `$Bitmap` says nothing about today's clusters, and the bytes are
-        // read as the snapshot kept them, so no overwrite check applies.
+        // `$Bitmap` says nothing about today's clusters (so it is not read,
+        // D-606), and the bytes are read as the snapshot kept them, so no
+        // overwrite check applies.
         snap.include_in_use = true;
-        snap.bitmap = None;
+        // D-605: the snapshots draw on the live scan's piece budget.
+        snap.pieces_left.set(scan.pieces_left.get());
         stats.limited |= records < snap.total_records;
         for record in FIRST_USER_RECORD..records {
-            if found.full() || (record % 256 == 0 && scan.ctx.reads.stop.reached()) {
+            if found.full()
+                || snap.pieces_left.get() == 0
+                // D-601: every record, as the live walk does (D-496).
+                || scan.ctx.reads.stop.reached()
+            {
                 stats.limited = true;
                 break;
             }
@@ -400,6 +417,7 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
             };
             found.push(entry, (record, live));
         }
+        scan.pieces_left.set(snap.pieces_left.get());
     }
     Ok(())
 }
@@ -535,7 +553,10 @@ fn read_usn_journal(scan: &MftScan<'_, '_>, stats: &mut HistoryStats) -> Option<
 
 fn usn_pass(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistoryStats) {
     let Some(journal) = read_usn_journal(scan, stats) else {
-        if !stats.usn_absent {
+        if scan.ctx.reads.stop.reached() {
+            // D-601: stopped, not unreadable.
+            stats.limited = true;
+        } else if !stats.usn_absent {
             stats.unreadable += 1;
         }
         return;

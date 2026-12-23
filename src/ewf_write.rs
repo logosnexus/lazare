@@ -182,6 +182,13 @@ pub struct EwfSummary {
 /// D-531: chunks compressed per thread before they are written.
 const CHUNKS_PER_THREAD: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    /// D-656: the most compressed chunks one batch held on this thread, so a
+    /// test can check the D-531 bound.
+    static PEAK_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The source rounded up to whole sectors: the media length an E01 holds.
 pub fn media_len(len: u64) -> u64 {
     len.div_ceil(BYTES_PER_SECTOR)
@@ -590,6 +597,8 @@ impl<W: Write + Seek> EwfWriter<W> {
                 .par_iter()
                 .map(|chunk| encode_chunk(chunk, level, zero))
                 .collect();
+            #[cfg(test)]
+            PEAK_BATCH.with(|peak| peak.set(peak.get().max(stored.len())));
             for item in stored {
                 let (bytes, compressed) = item?;
                 self.put_chunk(&bytes, compressed)?;
@@ -796,10 +805,12 @@ fn read_descriptor<R: Read + Seek>(file: &mut R, at: u64, name: &str) -> Result<
 /// were checked.
 fn read_closed_group<R: Read + Seek>(file: &mut R, group: &ClosedGroup) -> Result<Vec<u32>> {
     let (next, size) = read_descriptor(file, group.descriptor, "sectors")?;
+    // D-641: every field here comes from the untrusted state or the partial
+    // file, so the arithmetic is checked and a mismatch is a clean refusal.
     ensure!(
         next == group.table
-            && size == group.table - group.descriptor
-            && group.base == group.descriptor + DESCRIPTOR_LEN,
+            && group.table.checked_sub(group.descriptor) == Some(size)
+            && group.descriptor.checked_add(DESCRIPTOR_LEN) == Some(group.base),
         "the E01 sectors section at byte {} does not match its resume state",
         group.descriptor
     );
@@ -815,7 +826,11 @@ fn read_closed_group<R: Read + Seek>(file: &mut R, group: &ClosedGroup) -> Resul
         "the E01 table at byte {} has the wrong size",
         group.table
     );
-    let payload = read_bytes(file, group.table + DESCRIPTOR_LEN, expected as u64)?;
+    let payload_at = group
+        .table
+        .checked_add(DESCRIPTOR_LEN)
+        .context("the E01 table lies past the largest file offset")?;
+    let payload = read_bytes(file, payload_at, expected as u64)?;
     let count = u32::try_from(group.chunks).context("E01 table entry count")?;
     let mut entries = Vec::with_capacity(group.chunks);
     for raw in payload
@@ -846,12 +861,12 @@ fn table_payload_entries(group: &ClosedGroup) -> Result<usize> {
 fn after_tables<R: Read + Seek>(file: &mut R, table: u64) -> Result<u64> {
     let (next, size) = read_descriptor(file, table, "table")?;
     ensure!(
-        next == table + size,
+        table.checked_add(size) == Some(next),
         "the E01 table at byte {table} is linked wrongly"
     );
     let (after, size2) = read_descriptor(file, next, "table2")?;
     ensure!(
-        size2 == size && after == next + size2,
+        size2 == size && next.checked_add(size2) == Some(after),
         "the E01 table2 at byte {next} does not mirror its table"
     );
     Ok(after)
@@ -868,9 +883,13 @@ fn replay_chunks<R: Read + Seek>(
 ) -> Result<()> {
     let mut chunk = vec![0u8; CHUNK_SIZE];
     for (index, entry) in entries.iter().enumerate() {
-        let start = base + u64::from(entry & 0x7fff_ffff);
+        let offset = |entry: &u32| {
+            base.checked_add(u64::from(entry & 0x7fff_ffff))
+                .context("an E01 chunk lies past the largest file offset")
+        };
+        let start = offset(entry)?;
         let stop = match entries.get(index + 1) {
-            Some(next) => base + u64::from(next & 0x7fff_ffff),
+            Some(next) => offset(next)?,
             None => end,
         };
         ensure!(
@@ -1360,6 +1379,95 @@ mod tests {
         assert!(file[at..at + DESCRIPTOR_LEN as usize]
             .iter()
             .all(|&b| b == 0));
+    }
+
+    /// D-641: a crafted state whose closed group's table lies before its
+    /// `sectors` descriptor, with a partial file whose descriptor links there,
+    /// underflowed `table - descriptor` (a panic with overflow checks on); it
+    /// is a clean refusal, and so are offsets past the largest file offset.
+    #[test]
+    fn d641_a_crafted_closed_group_is_refused_without_a_panic() {
+        let (mut file, point, _) = partial(2);
+        let group = point.open.clone().unwrap();
+        let at = usize::try_from(group.descriptor).unwrap();
+        file[at..at + DESCRIPTOR_LEN as usize].copy_from_slice(&descriptor("sectors", 5, 5));
+        let closed = |descriptor: u64, base: u64, table: u64| {
+            let mut bad = point.clone();
+            bad.open = None;
+            bad.closed = vec![ClosedGroup {
+                descriptor,
+                base,
+                table,
+                chunks: 2,
+            }];
+            bad
+        };
+        let cases = [
+            closed(group.descriptor, group.base, 5),
+            closed(group.descriptor, u64::MAX, 5),
+        ];
+        for bad in cases {
+            let result = std::panic::catch_unwind(|| {
+                replay(&mut Cursor::new(file.clone()), &bad, &mut |_: &[u8]| Ok(()))
+            });
+            assert!(result.expect("no panic").is_err());
+        }
+        // An entry that lands past u64::MAX from its base.
+        let result = std::panic::catch_unwind(|| {
+            replay_chunks(
+                &mut Cursor::new(file.clone()),
+                u64::MAX - 1,
+                &[0x7fff_ffff, 0x7fff_ffff],
+                u64::MAX,
+                &mut |_: &[u8]| Ok(()),
+            )
+        });
+        assert!(result.expect("no panic").is_err());
+        // A table descriptor whose size runs past u64::MAX.
+        let mut linked = file.clone();
+        linked[at..at + DESCRIPTOR_LEN as usize].copy_from_slice(&descriptor("table", 5, u64::MAX));
+        let result =
+            std::panic::catch_unwind(|| after_tables(&mut Cursor::new(linked), group.descriptor));
+        assert!(result.expect("no panic").is_err());
+    }
+
+    /// D-656 (for D-531): one large write holds the compressed copies of at
+    /// most a few chunks per thread before writing them, not of every chunk
+    /// of the write, and the image is the same as one written chunk by chunk.
+    #[test]
+    fn d656_one_large_write_compresses_in_bounded_batches() {
+        const CHUNKS: usize = 64;
+        let data: Vec<u8> = (0..CHUNK_SIZE * CHUNKS).map(|i| (i % 251) as u8).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (whole, peak) = pool.install(|| {
+            PEAK_BATCH.with(|peak| peak.set(0));
+            let mut writer = EwfWriter::new(
+                Cursor::new(Vec::new()),
+                spec(data.len() as u64, EwfCompression::Fast),
+            )
+            .unwrap();
+            writer.write(&data).unwrap();
+            let (out, _) = writer.finish(&[]).unwrap();
+            (out.into_inner(), PEAK_BATCH.with(std::cell::Cell::get))
+        });
+        assert!(peak > 0, "nothing was compressed");
+        assert!(
+            peak <= 2 * CHUNKS_PER_THREAD,
+            "{peak} compressed chunks held at once for {CHUNKS}"
+        );
+        let mut writer = EwfWriter::new(
+            Cursor::new(Vec::new()),
+            spec(data.len() as u64, EwfCompression::Fast),
+        )
+        .unwrap();
+        for chunk in data.chunks(CHUNK_SIZE) {
+            writer.write(chunk).unwrap();
+        }
+        let (out, _) = writer.finish(&[]).unwrap();
+        assert_eq!(whole, out.into_inner());
     }
 
     #[test]

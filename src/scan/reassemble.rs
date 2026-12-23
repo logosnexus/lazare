@@ -73,18 +73,25 @@ enum AnyPlan {
 }
 
 impl AnyPlan {
-    fn walk(&self, space: &Space<'_>, head: u64, deadline: Instant) -> Result<Placed, Miss> {
+    fn walk(
+        &self,
+        space: &Space<'_>,
+        head: u64,
+        (deadline, stop): (Instant, &Stop),
+    ) -> Result<Placed, Miss> {
         match self {
             Self::Mp4(p) => Walker {
                 space,
                 plan: p,
                 deadline,
+                stop,
             }
             .walk(head),
             Self::Zip(p) => Walker {
                 space,
                 plan: p,
                 deadline,
+                stop,
             }
             .walk(head),
             Self::Sqlite(p) => p.place(space, head, deadline),
@@ -375,7 +382,14 @@ fn follow_head(
     }
     let mut window_guard = BudgetGuard::assume(ctx.budget, window);
     let Some(plan) = plan_for(ctx, state, cands, (deadline, caps)) else {
-        tally.miss("with no usable index");
+        // D-628: a plan cut short by the head's deadline is out of time,
+        // as a walk that the deadline ends is.
+        if Instant::now() >= deadline {
+            tally.timed_out = true;
+            tally.miss(Miss::Deadline.reason());
+        } else {
+            tally.miss("with no usable index");
+        }
         return Ok(None);
     };
     let len = plan.len();
@@ -397,7 +411,7 @@ fn follow_head(
         return Ok(None);
     }
     let _guard = BudgetGuard::assume(ctx.budget, len);
-    let placed = match plan.walk(&state.space, first.offset, deadline) {
+    let placed = match plan.walk(&state.space, first.offset, (deadline, ctx.stop)) {
         Ok(placed) => placed,
         Err(miss) => {
             tally.timed_out |= matches!(miss, Miss::Deadline);

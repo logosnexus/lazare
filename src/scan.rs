@@ -405,6 +405,23 @@ impl UnreadableIndex {
     }
 }
 
+/// D-625 (review R19): [`apply_unreadable_regions`] adds a check and a note
+/// to every output it flags, so the kept records' charge follows it, as it
+/// follows every earlier stage that changes them.
+fn flag_unreadable_outputs(
+    (kept, records): (&mut Vec<CarvedData>, &mut HeldCharge),
+    unreadable_snapshot: &[UnreadableRegion],
+    skip_unreadable: bool,
+    stats: &mut ScanStats,
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
+    if unreadable_snapshot.is_empty() {
+        return Ok(());
+    }
+    apply_unreadable_regions(kept, unreadable_snapshot, skip_unreadable, stats, warnings);
+    recharge_records(records, kept, "the unreadable-region check", warnings)
+}
+
 fn apply_unreadable_regions(
     kept: &mut Vec<CarvedData>,
     unreadable_snapshot: &[UnreadableRegion],
@@ -681,13 +698,16 @@ fn rejoin_split_files(
 /// that replaces or adds records the charge follows what is kept. A growth
 /// that no longer fits is reported: the records exist already, and the run
 /// held more than `--max-memory` allows.
+///
+/// D-626: the list's capacity is charged too, so it takes the `Vec`.
+#[allow(clippy::ptr_arg)]
 fn recharge_records(
     records: &mut HeldCharge,
-    kept: &[CarvedData],
+    kept: &Vec<CarvedData>,
     stage: &str,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
-    let want = kept_record_bytes(kept);
+    let want = kept_record_bytes(kept, kept.capacity());
     let held = records.held();
     if want <= held {
         records.shrink_to(want);
@@ -774,7 +794,7 @@ pub fn run_scan(
         &mut internal_errors,
     );
     // D-309: only the kept records stay charged until the write stage.
-    records.shrink_to(kept_record_bytes(&kept));
+    records.shrink_to(kept_record_bytes(&kept, kept.capacity()));
     let fragment_ctx = FragmentRecoveryCtx {
         source,
         candidates: &candidates,
@@ -792,13 +812,13 @@ pub fn run_scan(
         &mut internal_errors,
     )?;
     let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);
-    apply_unreadable_regions(
-        &mut kept,
+    flag_unreadable_outputs(
+        (&mut kept, &mut records),
         &unreadable_snapshot,
         skip_unreadable,
         &mut stats,
         &mut warnings,
-    );
+    )?;
     let write_ctx = WriteCtx(
         source, out_dir, &kept, volumes, plan.mode, opts, &budget, &stop, &pool,
     );

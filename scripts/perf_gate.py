@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse, json, os, shutil, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
+from child_wait import wait4_deadline
+
 # D-236: the thresholds file is the gate; without tomllib (Python < 3.11)
 # every absolute limit would be skipped, so the gate refuses to run instead.
 try:
@@ -17,25 +19,41 @@ except ImportError:
     tomllib = None
 
 
-def run(cmd, cwd=None):
+# D-675: one scan that runs past this is killed and fails its scenario, so a
+# hang fails the gate instead of hanging it.
+RUN_TIMEOUT_SECONDS = 300.0
+
+
+def run(cmd, cwd=None, timeout=None):
     """Run `cmd`; return (seconds, exit code, stderr, peak RSS MiB or None).
 
     D-567: the peak RSS comes from wait4 (KiB on Linux, bytes on macOS) so
     `max_rss_mib` can be checked; it is None where wait4 does not exist.
+    D-675: the child is killed after `timeout` seconds (default
+    RUN_TIMEOUT_SECONDS); the exit code is then None and stderr says so.
     """
+    limit = RUN_TIMEOUT_SECONDS if timeout is None else timeout
     t0 = time.monotonic()
+    timed_out = False
     with tempfile.TemporaryFile() as err:
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, cwd=cwd)
         peak = None
         if hasattr(os, 'wait4'):
-            _, status, usage = os.wait4(p.pid, 0)
+            status, usage, timed_out = wait4_deadline(p.pid, limit)
             p.returncode = os.waitstatus_to_exitcode(status)
             scale = 1024 * 1024 if sys.platform == 'darwin' else 1024
             peak = usage.ru_maxrss / scale
         else:
-            p.wait()
+            try:
+                p.wait(timeout=limit)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                timed_out = True
         err.seek(0)
         stderr = err.read().decode(errors='replace')
+    if timed_out:
+        return time.monotonic() - t0, None, f'killed after {limit:.0f} s (timeout)\n' + stderr, peak
     return time.monotonic() - t0, p.returncode, stderr, peak
 
 
@@ -81,15 +99,58 @@ SCENARIOS = {
 # not evaluate is an error, so a threshold cannot sit in the file unchecked.
 SCENARIO_KEYS = {'max_seconds', 'max_rss_mib', 'max_regression_ratio', 'xfail'}
 
+# D-672: the limits each implemented scenario must carry. Deleting a table or
+# one of these keys used to drop its check while the gate stayed green.
+REQUIRED_KEYS = {
+    's9_4m': {'max_seconds', 'max_rss_mib'},
+    'rand64m': {'max_regression_ratio'},
+}
+
+
+def _positive_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
 
 def threshold_errors(cfg: dict) -> list[str]:
     errors = [f'unknown top-level key {key!r}' for key in cfg if key != 'scenarios']
-    for name, scfg in cfg.get('scenarios', {}).items():
+    scenarios = cfg.get('scenarios', {})
+    if not isinstance(scenarios, dict):
+        return errors + ['[scenarios] is not a table']
+    for name, scfg in scenarios.items():
         if name not in SCENARIOS:
             errors.append(f'scenario {name!r} has no implementation in perf_gate.py')
             continue
+        if not isinstance(scfg, dict):
+            errors.append(f'scenarios.{name} is not a table')
+            continue
         for key in sorted(set(scfg) - SCENARIO_KEYS):
             errors.append(f'scenarios.{name}.{key} is not evaluated')
+        for key in sorted(set(scfg) & SCENARIO_KEYS):
+            value = scfg[key]
+            if key == 'xfail':
+                if not isinstance(value, bool):
+                    errors.append(f'scenarios.{name}.xfail must be true or false')
+            elif not _positive_number(value):
+                errors.append(f'scenarios.{name}.{key} must be a positive number')
+    for name in SCENARIOS:
+        scfg = scenarios.get(name)
+        if not isinstance(scfg, dict):
+            if scfg is None:
+                errors.append(f'scenario {name!r} has no [scenarios.{name}] table')
+            continue
+        for key in sorted(REQUIRED_KEYS.get(name, set()) - set(scfg)):
+            errors.append(f'scenarios.{name}.{key} is missing')
+    return errors
+
+
+def baseline_errors(cfg: dict, baseline: dict) -> list[str]:
+    """D-672: a relative limit needs its committed baseline median."""
+    errors = []
+    for name, scfg in cfg.get('scenarios', {}).items():
+        if isinstance(scfg, dict) and 'max_regression_ratio' in scfg:
+            median = baseline.get(name, {}).get('median_seconds')
+            if not _positive_number(median):
+                errors.append(f'scenario {name!r} has max_regression_ratio but no baseline median_seconds')
     return errors
 
 
@@ -130,6 +191,11 @@ def main():
         return 2
     scenarios_cfg = cfg.get('scenarios', {})
     baseline = load_baseline(args.baseline)
+    errors = baseline_errors(cfg, baseline)
+    if errors:
+        for error in errors:
+            print(f'ERROR perf: {args.baseline}: {error}')
+        return 2
 
     temp = None
     if args.workdir:

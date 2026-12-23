@@ -10,7 +10,12 @@
 //! - `NAME.deleted` lists `sha256 size name` for each file the script wrote
 //!   and then deleted (through the kernel, or with `debugfs` for the
 //!   `*_debugfs`, `ext2_nofiletype` and `ext4_64k` volumes, which keep the
-//!   removed file's block map).
+//!   removed file's block map; `ext4_1k_metabg4` is such a volume too,
+//!   with `meta_bg` and four groups, so it has backup superblocks, and so is
+//!   `ext4_1k_bigalloc`, with 1 KiB blocks in 16 KiB clusters);
+//! - `ext4_jcsum2` holds one unreplayed transaction with jbd2 checksum v2,
+//!   written by debugfs, and `ext4_extjournal` has its journal on another
+//!   device, as mke2fs makes such a volume.
 
 mod common;
 
@@ -74,7 +79,7 @@ fn deleted_oracle(name: &str) -> Vec<(String, u64, String)> {
         .collect()
 }
 
-const FIXTURES: [(&str, FsKind, u64); 11] = [
+const FIXTURES: [(&str, FsKind, u64); 15] = [
     ("ext2_kernel", FsKind::Ext2, 1024),
     ("ext3_kernel", FsKind::Ext3, 1024),
     ("ext4_kernel", FsKind::Ext4, 4096),
@@ -86,6 +91,10 @@ const FIXTURES: [(&str, FsKind, u64); 11] = [
     ("ext4_debugfs", FsKind::Ext4, 4096),
     ("ext2_nofiletype", FsKind::Ext2, 1024),
     ("ext4_64k", FsKind::Ext4, 65536),
+    ("ext4_1k_metabg4", FsKind::Ext4, 1024),
+    ("ext4_1k_bigalloc", FsKind::Ext4, 1024),
+    ("ext4_jcsum2", FsKind::Ext4, 4096),
+    ("ext4_extjournal", FsKind::Ext4, 4096),
 ];
 
 #[test]
@@ -139,7 +148,11 @@ fn file_bytes(src: &dyn ImageSource, entry: &fs::DeletedEntry) -> Vec<u8> {
 }
 
 fn recovered(name: &str) -> Vec<(String, u64, Option<String>, &'static str)> {
-    let src = MemSource::new(image(name));
+    recovered_from(image(name))
+}
+
+fn recovered_from(bytes: Vec<u8>) -> Vec<(String, u64, Option<String>, &'static str)> {
+    let src = MemSource::new(bytes);
     let info = fs::detect(&src, src.len(), None, None).unwrap();
     let ctx = fs::VolumeCtx {
         source: &src,
@@ -210,6 +223,8 @@ fn d381_a_deleted_inode_that_kept_its_map_is_read_from_the_inode_table() {
         "ext4_debugfs",
         "ext2_nofiletype",
         "ext4_64k",
+        "ext4_1k_metabg4",
+        "ext4_1k_bigalloc",
     ] {
         let found = recovered(name);
         assert_eq!(found.len(), 2, "{name}: {found:?}");
@@ -542,6 +557,21 @@ fn d470_a_truncated_volume_counts_only_the_free_space_it_holds() {
         info.details
     );
     assert_within_oracle(&info, "ext4_uninit", 4096);
+    // D-584: and no less: groups 0 and 1 are read whole, so their free runs
+    // are all there; group 2 has none below the cut.
+    let cut = 5000 * 4096;
+    let readable: Vec<(u64, u64)> = oracle_free("ext4_uninit", 4096, info.cluster_size)
+        .into_iter()
+        .filter(|&(a, _)| a < cut)
+        .map(|(a, b)| (a, b.min(cut)))
+        .collect();
+    assert!(!readable.is_empty());
+    let ours: Vec<(u64, u64)> = info
+        .free_extents
+        .iter()
+        .map(|e| (e.offset, e.offset + e.len))
+        .collect();
+    assert_eq!(ours, readable);
 }
 
 #[test]
@@ -708,4 +738,315 @@ fn d478_an_external_journal_is_reported_and_not_read() {
     );
     assert_within_oracle(&info, "ext4_kernel", 4096);
     survives(&bytes, "external journal");
+}
+
+/// `ext4_dirty`'s journal: log block `pos` lives at this file-system block
+/// (the journal inode's extents, as `debugfs` prints them).
+fn dirty_journal_block(pos: u64) -> u64 {
+    match pos {
+        0..=9 => 8 + pos,
+        10..=24 => 19 + pos - 10,
+        _ => 163 + pos - 25,
+    }
+}
+
+#[test]
+fn d578_journal_revoke_records_stay_inside_the_replay_memory() {
+    // The transaction the replay starts at (sequence 2, log block 1) is
+    // replaced by 60 full revoke blocks (510 64-bit records each, about
+    // 30 000 in all) and a commit block. Under a 1 MiB memory allowance the
+    // replay stops at them and says so; with the default allowance it reads
+    // the whole transaction.
+    let mut bytes = image("ext4_dirty");
+    let block = 4096usize;
+    let at = |pos: u64| dirty_journal_block(pos) as usize * block;
+    let jsb = at(0);
+    assert_eq!(&bytes[jsb..jsb + 4], &0xC03B_3998u32.to_be_bytes());
+    assert_eq!(&bytes[jsb + 0x18..jsb + 0x20], &[0, 0, 0, 2, 0, 0, 0, 1]);
+    assert_eq!(&bytes[at(1)..at(1) + 4], &0xC03B_3998u32.to_be_bytes());
+    // The kernel sets the revoke feature with the first revoke it logs.
+    bytes[jsb + 0x2B] |= 0x1;
+    let header = |buf: &mut [u8], kind: u32| {
+        buf[..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+        buf[4..8].copy_from_slice(&kind.to_be_bytes());
+        buf[8..12].copy_from_slice(&2u32.to_be_bytes());
+    };
+    let mut next = 1_000_000u64;
+    for pos in 1..=60u64 {
+        let buf = &mut bytes[at(pos)..at(pos) + block];
+        buf.fill(0);
+        header(buf, 5);
+        buf[12..16].copy_from_slice(&(block as u32).to_be_bytes());
+        for record in buf[16..].as_chunks_mut::<8>().0 {
+            record.copy_from_slice(&next.to_be_bytes());
+            next += 1;
+        }
+    }
+    let commit = &mut bytes[at(61)..at(61) + block];
+    commit.fill(0);
+    header(commit, 2);
+    let src = MemSource::new(bytes);
+    let journal = |max_read_bytes: u64| {
+        let mut ctx = ctx_for(&src);
+        ctx.reads.max_read_bytes = max_read_bytes;
+        fs::ext4::parse(&ctx).unwrap().details
+    };
+    let limited = journal(1 << 20);
+    assert!(
+        limited["journal"].contains("replay stopped before the end of the log"),
+        "{limited:?}"
+    );
+    let full = journal(0);
+    assert!(!full["journal"].contains("replay stopped"), "{full:?}");
+}
+
+/// An image source that counts its reads.
+struct CountingSource {
+    inner: MemSource,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl CountingSource {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: MemSource::new(bytes),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self) -> u64 {
+        self.reads.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl ImageSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+fn counting_ctx(src: &CountingSource) -> fs::VolumeCtx<'_> {
+    fs::VolumeCtx {
+        source: src,
+        offset: 0,
+        max_len: src.len(),
+        partition_index: None,
+        partition_type: None,
+        reads: fs::MetadataReads::default(),
+        fat: None,
+    }
+}
+
+/// `ext2_nofiletype` with its root directory (block 76, 1 KiB) rewritten to
+/// `.`, `..` and 83 more names, the inode of each from `inode(i)`.
+fn ext2_root_naming(inode: impl Fn(u32) -> u32) -> Vec<u8> {
+    let mut bytes = image("ext2_nofiletype");
+    let root = &mut bytes[76 * 1024..77 * 1024];
+    assert_eq!(&root[..4], &2u32.to_le_bytes());
+    root.fill(0);
+    let mut at = 0usize;
+    let mut put = |root: &mut [u8], ino: u32, name: &[u8], len: usize| {
+        root[at..at + 4].copy_from_slice(&ino.to_le_bytes());
+        root[at + 4..at + 6].copy_from_slice(&(len as u16).to_le_bytes());
+        root[at + 6..at + 8].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        root[at + 8..at + 8 + name.len()].copy_from_slice(name);
+        at += len;
+    };
+    put(root, 2, b".", 12);
+    put(root, 2, b"..", 12);
+    for i in 0..83u32 {
+        let len = if i == 82 { 1024 - 24 - 82 * 12 } else { 12 };
+        put(root, inode(i), format!("f{i:03}").as_bytes(), len);
+    }
+    bytes
+}
+
+#[test]
+fn d579_the_directory_walk_reads_no_child_inode_past_the_work_budget() {
+    // No file types, so each live name's inode is read to see whether it
+    // is a directory. The inode-table scan is turned off, so the walk is all
+    // that reads.
+    let limits = |work: u64| fs::MetadataLimits {
+        max_work_bytes: work,
+        max_mft_scan_bytes: 0,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    // 83 names of 83 different inodes: with three blocks of budget (the
+    // root inode, its block and one child) the walk stops there.
+    let src = CountingSource::new(ext2_root_naming(|i| 20 + i));
+    let ctx = counting_ctx(&src);
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
+    let unbounded = src.take();
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(3 * 1024)).unwrap();
+    let bounded = src.take();
+    assert!(unbounded >= 83, "{unbounded}");
+    assert!(bounded + 75 < unbounded, "{bounded} vs {unbounded}");
+    // 83 names of one file: its inode is read once.
+    let src = CountingSource::new(ext2_root_naming(|_| 12));
+    let ctx = counting_ctx(&src);
+    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
+    let once = src.take();
+    assert!(once + 75 < unbounded, "{once} vs {unbounded}");
+}
+
+#[test]
+fn d580_the_inode_table_scan_reads_each_block_once() {
+    // ext2_kernel has no group checksums, so every slot is scanned; its
+    // 1 KiB table blocks hold four 256-byte inodes each. A 64 KiB scan
+    // budget reads 64 table blocks for 256 inodes, not one block per inode.
+    let src = CountingSource::new(image("ext2_kernel"));
+    let ctx = counting_ctx(&src);
+    let run = |scan: u64| {
+        let limits = fs::MetadataLimits {
+            max_mft_scan_bytes: scan,
+            ..fs::DEFAULT_METADATA_LIMITS
+        };
+        let found = fs::ext4::deleted_entries(&ctx, None, &limits).unwrap();
+        (found.scan, src.take())
+    };
+    let (_, base) = run(0);
+    let (scan, reads) = run(64 * 1024);
+    assert!(scan.mft_scanned >= 250, "{scan:?}");
+    assert!(scan.mft_unscanned > 0, "{scan:?}");
+    assert!(reads - base <= 64, "{} reads for 256 inodes", reads - base);
+}
+
+#[test]
+fn d582_a_metadata_range_running_into_the_next_group_must_be_marked_there() {
+    // ext4_uninit (flex_bg, metadata_csum, 64-byte descriptors, groups of
+    // 2048 blocks): group 3's inode table (128 blocks) is moved to blocks
+    // 2000-2127, which run from the end of group 0 into group 1. Group 0's
+    // bitmap is made to mark its part; group 1's does not mark 2113-2127,
+    // so group 1's bitmap is no longer trusted and those blocks are not
+    // called free.
+    let mut bytes = image("ext4_uninit");
+    let block = 4096usize;
+    let uuid = bytes[1024 + 0x68..1024 + 0x78].to_vec();
+    let seed = crc32c_raw(!0, &uuid);
+    let desc_at = |group: usize| block + group * 64;
+    let reseal_desc = |bytes: &mut [u8], group: usize| {
+        let at = desc_at(group);
+        let d = &bytes[at..at + 64];
+        let crc = crc32c_raw(seed, &(group as u32).to_le_bytes());
+        let crc = crc32c_raw(crc32c_raw(crc32c_raw(crc, &d[..0x1E]), &[0, 0]), &d[0x20..]);
+        bytes[at + 0x1E..at + 0x20].copy_from_slice(&((crc & 0xFFFF) as u16).to_le_bytes());
+    };
+    // The descriptors' checksums are computed as the test expects.
+    for group in 0..4 {
+        let before = bytes[desc_at(group) + 0x1E..desc_at(group) + 0x20].to_vec();
+        reseal_desc(&mut bytes, group);
+        assert_eq!(
+            bytes[desc_at(group) + 0x1E..desc_at(group) + 0x20],
+            before[..]
+        );
+    }
+    // Group 0's block bitmap (block 65) marks blocks 2000-2047 in use.
+    let bitmap = 65 * block;
+    bytes[bitmap + 250..bitmap + 256].fill(0xFF);
+    let sum = crc32c_raw(seed, &bytes[bitmap..bitmap + 2048 / 8]);
+    let d0 = desc_at(0);
+    bytes[d0 + 0x18..d0 + 0x1A].copy_from_slice(&((sum & 0xFFFF) as u16).to_le_bytes());
+    bytes[d0 + 0x38..d0 + 0x3A].copy_from_slice(&((sum >> 16) as u16).to_le_bytes());
+    reseal_desc(&mut bytes, 0);
+    let d3 = desc_at(3);
+    assert_eq!(&bytes[d3 + 0x08..d3 + 0x0C], &457u32.to_le_bytes());
+    bytes[d3 + 0x08..d3 + 0x0C].copy_from_slice(&2000u32.to_le_bytes());
+    reseal_desc(&mut bytes, 3);
+    let src = MemSource::new(bytes);
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    let table = 2000 * 4096..2128 * 4096u64;
+    for e in &info.free_extents {
+        assert!(
+            e.offset + e.len <= table.start || e.offset >= table.end,
+            "{e:?} overlaps the moved inode table"
+        );
+    }
+    assert!(
+        info.details["warning"]
+            .contains("1 group(s) whose block bitmap does not mark its own metadata"),
+        "{:?}",
+        info.details
+    );
+}
+
+#[test]
+fn d583_a_meta_bg_volume_is_read_through_its_backup_superblock() {
+    // ext4_1k_metabg4: meta_bg, 1 KiB blocks, four groups of 2048. The
+    // backup superblock of group 1 is at block 2049, and its descriptor copy
+    // is the meta_bg one in the same group (block 2050), not the copy right
+    // after the superblock that a volume without meta_bg would have.
+    let mut bytes = image("ext4_1k_metabg4");
+    bytes[1024..2048].fill(0);
+    let src = MemSource::new(bytes.clone());
+    let info = fs::detect(&src, src.len(), None, None).unwrap();
+    assert_eq!(info.kind, FsKind::Ext4);
+    assert_eq!(
+        info.details["superblock"],
+        format!("backup in group 1 at byte {}", 2049 * 1024),
+        "{:?}",
+        info.details
+    );
+    let ours: Vec<(u64, u64)> = info
+        .free_extents
+        .iter()
+        .map(|e| (e.offset, e.offset + e.len))
+        .collect();
+    assert_eq!(
+        ours,
+        oracle_free("ext4_1k_metabg4", 1024, info.cluster_size)
+    );
+    let found = recovered_from(bytes);
+    let oracle = deleted_oracle("ext4_1k_metabg4");
+    assert_eq!(found.len(), oracle.len(), "{found:?}");
+    for (sha, _, file) in oracle {
+        let hit = found.iter().find(|f| f.0 == sha);
+        let hit = hit.unwrap_or_else(|| panic!("{file} not recovered"));
+        assert_eq!(hit.2.as_deref(), Some(file.as_str()));
+    }
+}
+
+#[test]
+fn d583_a_checksum_v2_journal_is_replayed_and_its_bad_copies_left_out() {
+    // ext4_jcsum2's one transaction copies a pattern into block 1500. Its
+    // journal (inode 8) starts at block 8; log block 2, the copy, is block 10.
+    let bytes = image("ext4_jcsum2");
+    let info = fs::ext4::parse_fuzz(&bytes).unwrap();
+    assert!(
+        info.details["features"].contains("metadata_csum"),
+        "{:?}",
+        info.details
+    );
+    assert_eq!(
+        info.details["journal"], "internal, 1 block(s) replayed from it",
+        "{:?}",
+        info.details
+    );
+    assert_eq!(&bytes[10 * 4096..10 * 4096 + 4], &[0, 1, 2, 3]);
+    let mut bad = bytes;
+    bad[10 * 4096 + 100] ^= 0xFF;
+    let info = fs::ext4::parse_fuzz(&bad).unwrap();
+    assert!(
+        info.details["journal"].contains("1 block copy(ies) with a bad checksum left out"),
+        "{:?}",
+        info.details
+    );
+}
+
+#[test]
+fn d583_a_volume_made_with_an_external_journal_is_reported_and_not_read() {
+    let bytes = image("ext4_extjournal");
+    let info = fs::ext4::parse_fuzz(&bytes).unwrap();
+    assert!(
+        info.details["journal"].starts_with("external device"),
+        "{:?}",
+        info.details
+    );
+    survives(&bytes, "ext4_extjournal");
+    assert!(fs::ext4::deleted_entries_fuzz(&bytes, &fs::DEFAULT_METADATA_LIMITS).is_empty());
 }

@@ -30,11 +30,13 @@ import ab_bench  # noqa: E402
 import bench_o  # noqa: E402
 import check_status  # noqa: E402
 import golden  # noqa: E402
+import make_corpus  # noqa: E402
 import make_images  # noqa: E402
 import perf_gate  # noqa: E402
 import perf_gate_o  # noqa: E402
 import render_docs  # noqa: E402
 import repro_x26  # noqa: E402
+import review_repro  # noqa: E402
 import sbom  # noqa: E402
 
 BASH = shutil.which("bash") or "/bin/bash"
@@ -234,6 +236,45 @@ class PerfGateTest(TempDirTest):
         self.assertGreater(peak, 0)
 
 
+    @unittest.skipIf(perf_gate.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_or_mistyped_limit_is_an_error(self) -> None:
+        text = (ROOT / "bench/perf/thresholds.toml").read_text()
+        cfg = perf_gate.tomllib.loads(text)
+        del cfg["scenarios"]["s9_4m"]
+        self.assertIn("scenario 's9_4m' has no [scenarios.s9_4m] table", perf_gate.threshold_errors(cfg))
+        cfg = perf_gate.tomllib.loads(text)
+        del cfg["scenarios"]["s9_4m"]["max_rss_mib"]
+        cfg["scenarios"]["rand64m"]["max_regression_ratio"] = "1.1"
+        errors = perf_gate.threshold_errors(cfg)
+        self.assertIn("scenarios.s9_4m.max_rss_mib is missing", errors)
+        self.assertIn("scenarios.rand64m.max_regression_ratio must be a positive number", errors)
+        self.assertEqual(perf_gate.threshold_errors({"scenarios": {}})[:1], ["scenario 's9_4m' has no [scenarios.s9_4m] table"])
+
+    @unittest.skipIf(perf_gate.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_deleted_scenario_stops_the_gate(self) -> None:
+        lazare = write_stub(self.root / "lazare", "exit 0")
+        thresholds = self.root / "t.toml"
+        thresholds.write_text("[scenarios.rand64m]\nmax_regression_ratio = 1.10\n")
+        code, out = run_main(perf_gate, ["--lazare", str(lazare), "--thresholds", str(thresholds)])
+        self.assertEqual(code, 2, out)
+        self.assertIn("s9_4m", out)
+        self.assertNotIn("PERF GREEN", out)
+
+    def test_d672_relative_limit_needs_a_baseline(self) -> None:
+        cfg = {"scenarios": {"rand64m": {"max_regression_ratio": 1.1}}}
+        self.assertEqual(perf_gate.baseline_errors(cfg, {"rand64m": {"median_seconds": 0.03}}), [])
+        self.assertEqual(len(perf_gate.baseline_errors(cfg, {})), 1)
+
+    def test_d675_a_hung_scan_is_killed_at_the_deadline(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("no os.wait4")
+        with time_limit(30):
+            seconds, rc, err, _peak = perf_gate.run(["sleep", "60"], timeout=0.5)
+        self.assertIsNone(rc)
+        self.assertIn("timeout", err)
+        self.assertLess(seconds, 20)
+
+
 class PerfGateOTest(unittest.TestCase):
     """D-562: Part O compares only what it measured."""
 
@@ -279,6 +320,52 @@ class PerfGateOTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_or_mistyped_key_is_an_error(self) -> None:
+        th = perf_gate_o.load_thresholds()
+        del th["synthetic"]["max_read_ratio"]
+        del th["wall"]
+        th["e01"]["max_vmhwm_mib_t2"] = "64"
+        th["synthetic"]["candidates"] = 40.5
+        errors = perf_gate_o.threshold_errors(th)
+        self.assertIn("[synthetic] max_read_ratio is missing", errors)
+        self.assertIn("table [wall] is missing", errors)
+        self.assertIn("[e01] max_vmhwm_mib_t2 must be a number", errors)
+        self.assertIn("[synthetic] candidates must be a whole number", errors)
+
+    @unittest.skipIf(perf_gate_o.tomllib is None, "tomllib needs Python 3.11")
+    def test_d672_missing_key_exits_2_not_a_traceback(self) -> None:
+        th = perf_gate_o.load_thresholds()
+        del th["synthetic"]["max_read_ratio"]
+        with mock.patch.object(perf_gate_o, "load_thresholds", return_value=th):
+            code, out = run_main(perf_gate_o, ["--lazare", "/nonexistent/lazare"])
+        self.assertEqual(code, 2, out)
+        self.assertIn("max_read_ratio is missing", out)
+
+    def test_d673_measured_zero_peak_is_a_measurement(self) -> None:
+        failures: list[str] = []
+        notes: list[str] = []
+        perf_gate_o.check_vmhwm("O-SYNTH", {"rss_peak_mib": 0.0}, 64, failures, notes)
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, [])
+
+    def test_d671_self_check_fails_when_a_count_is_missing(self) -> None:
+        cases = [
+            # (first, second, require_counter, failures expected)
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK"}, False, 1),
+            ({"status": "OK", "read_bytes": 5}, {"status": "SKIP"}, False, 1),
+            ({"status": "SKIP"}, {"status": "SKIP"}, True, 1),
+            ({"status": "SKIP"}, {"status": "SKIP"}, False, 0),
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK", "read_bytes": 5}, True, 0),
+            ({"status": "OK", "read_bytes": 5}, {"status": "OK", "read_bytes": 6}, False, 1),
+        ]
+        for first, second, require, expected in cases:
+            with self.subTest(first=first, second=second, require=require):
+                failures: list[str] = []
+                perf_gate_o.self_check_reads(first, second, require, failures)
+                self.assertEqual(len(failures), expected, failures)
+
+
 class ReproX26Test(unittest.TestCase):
     """D-563: exit 1 passes only with the refusal it is meant to show."""
 
@@ -292,6 +379,75 @@ class ReproX26Test(unittest.TestCase):
         self.assertFalse(repro_x26.outcome_ok(1, False, f"{refusal} ... panicked at", refusal))
         self.assertFalse(repro_x26.outcome_ok(2, True, refusal, refusal))
         self.assertFalse(repro_x26.outcome_ok(-9, True, refusal, refusal))
+
+
+class ChildDeadlineTest(TempDirTest):
+    """D-675: the gate helpers kill a scan that does not finish."""
+
+    def test_d675_x26_child_is_killed_at_the_deadline(self) -> None:
+        if not hasattr(os, "wait4") or not hasattr(os, "fork"):
+            self.skipTest("needs os.fork and os.wait4")
+        import argparse
+
+        stub = write_stub(self.root / "lazare", "exec sleep 60")
+        image = self.root / "x.img"
+        image.write_bytes(b"\0" * 512)
+        args = argparse.Namespace(
+            lazare=stub, time_budget=5, rlimit_mib=1024, max_seconds=7.0, kill_after=0.5
+        )
+        with time_limit(30), contextlib.redirect_stderr(io.StringIO()):
+            code, elapsed, _rss, _log = repro_x26.run_case(args, image, "raw")
+        self.assertEqual(code, -signal.SIGKILL)
+        self.assertLess(elapsed, 20)
+
+    def test_d675_default_deadline_is_past_the_checked_limit(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(max_seconds=7.0, kill_after=None)
+        self.assertGreater(repro_x26.child_timeout(args), args.max_seconds)
+        self.assertEqual(repro_x26.child_timeout(argparse.Namespace(max_seconds=7.0, kill_after=2.0)), 2.0)
+
+    def test_d675_no_helper_waits_without_a_deadline(self) -> None:
+        for script in ("perf_gate.py", "repro_x08b.py", "repro_x26.py"):
+            with self.subTest(script=script):
+                text = (ROOT / "scripts" / script).read_text()
+                self.assertNotRegex(text, r"os\.wait4\([^)]*,\s*0\)")
+                self.assertIn("wait4_deadline", text)
+
+
+class ReviewReproScenarioTest(TempDirTest):
+    """D-674 and D-676: two review scenarios test what they name."""
+
+    def test_d674_x15_checks_the_median_pair(self) -> None:
+        times = [1.0] * 9
+        # Five slow pairs of nine: the median is slow, the second-smallest is not.
+        self.assertIn("exceeds", review_repro.x15_slow_median([1.0] * 4 + [1.2] * 5, times, times))
+        self.assertEqual(review_repro.x15_slow_median([1.0] * 5 + [1.2] * 4, times, times), "")
+        self.assertNotEqual(review_repro.x15_slow_median([], [], []), "")
+
+    def test_d676_x08_fixture_has_its_descriptor_where_the_header_says(self) -> None:
+        if not hasattr(os, "wait4"):
+            self.skipTest("X08 needs os.wait4")
+        stub = write_stub(
+            self.root / "lazare",
+            "echo 'error: no FAT32/NTFS filesystem found at offset 0' >&2; exit 1",
+        )
+        error = review_repro.case_x08(stub, self.root, self.root, None)
+        self.assertEqual(error, "")
+        data = (self.root / "x08.vmdk").read_bytes()
+        offset = int.from_bytes(data[28:36], "little")
+        size = int.from_bytes(data[36:44], "little")
+        self.assertEqual((offset, size), (1, 1))
+        self.assertTrue(data[offset * 512:].startswith(b"# Disk DescriptorFile"))
+
+    def test_d676_x08_fails_when_the_vmdk_is_refused(self) -> None:
+        refused = "error: VMDK sparse extent has no embedded descriptor"
+        self.assertNotEqual(review_repro.x08_reader_reached(1, refused), "")
+        self.assertNotEqual(review_repro.x08_reader_reached(2, "usage"), "")
+        self.assertEqual(review_repro.x08_reader_reached(0, ""), "")
+        self.assertEqual(
+            review_repro.x08_reader_reached(1, "error: no FAT32/NTFS filesystem found at offset 0"), ""
+        )
 
 
 class RenderDocsTest(TempDirTest):
@@ -314,6 +470,28 @@ class RenderDocsTest(TempDirTest):
         self.assertEqual(records["--partition"]["default"], "all")
         self.assertEqual(records["--types"]["description"], "File types to look for, comma-separated")
         self.assertEqual(records["--types"]["alias"], "--type")
+
+    def test_d679_computed_default_is_read_from_the_help(self) -> None:
+        text = (
+            "Limits:\n"
+            "      --max-work-per-candidate <SIZE>\n"
+            "          Bytes analysed and validated for one candidate (0 = unlimited; default: 8 x --max-size, at least 256 MiB)\n"
+            "\n"
+            "      --max-memory <SIZE>\n"
+            "          Memory the scan may hold (default: half of it)\n"
+            "\n"
+            "          [default: 1G]\n"
+            "\n"
+            "      --verify\n"
+            "          Check every file again\n"
+        )
+        records = {r["long"]: r for r in render_docs.parse_scan_help(text)}
+        self.assertEqual(records["--max-work-per-candidate"]["default"], "8 x --max-size, at least 256 MiB")
+        # clap's own default wins over a prose one.
+        self.assertEqual(records["--max-memory"]["default"], "1G")
+        table = render_docs.render_table(list(records.values()))
+        self.assertIn("| `--max-work-per-candidate <SIZE>` | `8 x --max-size, at least 256 MiB` |", table)
+        self.assertIn("| `--verify` | `off` |", table)
 
     def test_d571_binary_older_than_sources_is_stale(self) -> None:
         binary = write_stub(self.root / "lazare", "exit 0")
@@ -396,6 +574,59 @@ class MakeImagesTest(TempDirTest):
         self.assertEqual(meta, str(self.root / "mixed_fat32.json"))
 
 
+    def test_d670_fat32_images_need_no_root(self) -> None:
+        with mock.patch.object(make_images.shutil, "which", return_value="/usr/bin/tool"), mock.patch.object(
+            make_images.os, "geteuid", return_value=1000
+        ):
+            make_images.check_tools(["fat32"])
+            with self.assertRaises(SystemExit) as raised:
+                make_images.check_tools(["fat32", "ntfs"])
+        self.assertIn("root", str(raised.exception))
+
+    @unittest.skipUnless(
+        all(shutil.which(t) for t in make_images.TOOLS["fat32"]), "parted, dosfstools or mtools missing"
+    )
+    def test_d670_fat32_image_is_written_without_a_mount(self) -> None:
+        image = str(self.root / "t.img")
+        payload = self.root / "a.jpg"
+        payload.write_bytes(b"\xff\xd8\xff" + bytes(range(256)) * 40)
+        with contextlib.redirect_stdout(io.StringIO()):
+            volume = make_images.make_image(image, 64, "fat32")
+            self.assertEqual(make_images.partition_extent(image)[0], 1024 * 1024)
+            volume.copy(str(payload), "photos/a.jpg")
+            volume.copy(str(payload), "photos/b.jpg")
+            volume.delete("photos/a.jpg")
+            listing = volume.listing()
+            volume.close()
+        self.assertTrue(any(line.endswith("b.jpg") for line in listing), listing)
+        self.assertFalse(any(line.endswith("a.jpg") for line in listing), listing)
+        # The deleted file's bytes stay in the image for the carver.
+        self.assertIn(payload.read_bytes()[:1024], Path(image).read_bytes())
+
+
+class MakeCorpusTest(TempDirTest):
+    """D-677: an edge-case sample is never silently written without its property."""
+
+    def test_d677_missing_tool_stops_the_corpus(self) -> None:
+        missing = {"exiftool": None, "convert": "/usr/bin/convert"}
+        with mock.patch.object(make_corpus, "found_tools", return_value=missing), mock.patch.object(
+            make_corpus, "MISSING_DEPENDENCY", None
+        ):
+            code, out = run_main(make_corpus, ["--out", str(self.root / "corpus")])
+        self.assertNotEqual(code, 0)
+        self.assertIn("exiftool (EXIF thumbnail sample)", out)
+        self.assertIn("--allow-missing-tools", out)
+        self.assertFalse((self.root / "corpus").exists())
+
+    def test_d677_properties_are_read_from_the_bytes(self) -> None:
+        corpus = ROOT / "bench/corpus"
+        self.assertTrue(make_corpus.has_exif_thumbnail(corpus / "jpeg/jpeg_08_exif_thumb_900x700.jpg"))
+        self.assertFalse(make_corpus.has_exif_thumbnail(corpus / "jpeg/jpeg_01_baseline_640x480.jpg"))
+        self.assertTrue(make_corpus.png_interlaced(corpus / "png/png_08_interlaced_700x500.png"))
+        self.assertFalse(make_corpus.png_interlaced(corpus / "png/png_02_rgb_800x600.png"))
+        self.assertIsNone(make_corpus.missing_tool_error({"exiftool": "/x", "convert": "/y"}))
+
+
 class GateSkipsTest(TempDirTest):
     """D-560: a gate skip passes only when it is allowed, and is named."""
 
@@ -465,11 +696,59 @@ class GateSkipsTest(TempDirTest):
                 else:
                     self.assertRegex(gate, rf"skip {re.escape(key)}\b")
 
+    def test_d670_ci_builds_and_requires_the_bench_images(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        gate_job = ci[ci.index("  release-gate:"):ci.index("  musl-smoke:")]
+        allowed = re.search(r'LAZARE_GATE_ALLOW_SKIPS:\s*"([^"]*)"', gate_job).group(1).split()
+        self.assertEqual(allowed, ["perf-o-images"])
+        self.assertRegex(gate_job, r'LAZARE_REQUIRE_IMAGES:\s*"1"')
+        self.assertIn("sudo python3 bench/make_images.py", gate_job)
+        self.assertIn("qemu-utils", gate_job)
+        self.assertLess(gate_job.index("bench/make_images.py"), gate_job.index("bash scripts/gate.sh --ci"))
+
+    def test_d670_image_tool_check_lists_what_make_images_runs(self) -> None:
+        skips = (ROOT / "scripts/gate_skips.sh").read_text()
+        line = re.search(r"for tool in ([^;]+); do", skips[skips.index("bench_image_tools_present()"):]).group(1)
+        listed = set(line.split())
+        needed = {t for tools in make_images.TOOLS.values() for t in tools} - {"sync"}
+        self.assertEqual(needed - listed, set())
+
     def test_d560_gate_script_parses(self) -> None:
         for script in ("scripts/gate.sh", "scripts/gate_skips.sh", "scripts/fuzz.sh", "scripts/check-msrv.sh"):
             with self.subTest(script=script):
                 result = subprocess.run([BASH, "-n", script], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class MkntfsTestsTest(unittest.TestCase):
+    """D-680: the mkntfs tests run on every push, not in the nightly."""
+
+    def test_d680_mkntfs_tests_run_in_the_push_jobs(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        test_job = ci[ci.index("  test:"):ci.index("  msrv:")]
+        self.assertIn("LAZARE_REQUIRE_MKNTFS: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}", test_job)
+        self.assertIn("cargo test --all-features --locked", test_job)
+        self.assertNotIn("--ignored", test_job)
+        # With the variable set, build.rs enables the cfg that un-ignores
+        # them; a plain #[ignore] would hide them from every push.
+        self.assertIn("lazare_has_mkntfs", (ROOT / "build.rs").read_text())
+        metadata = (ROOT / "tests/metadata.rs").read_text()
+        gated = re.findall(r"#\[cfg_attr\(\s*not\(lazare_has_mkntfs\),\s*ignore", metadata)
+        self.assertGreaterEqual(len(gated), 7)
+        self.assertNotRegex(metadata, r'#\[ignore = "[^"]*mkntfs')
+
+
+class DocsMatchCodeTest(unittest.TestCase):
+    """D-682: the user documents name what the schema and the parser allow."""
+
+    def test_d682_reports_names_every_join_method(self) -> None:
+        schema = json.loads((ROOT / "docs/report.schema.json").read_text())
+        methods = schema["$defs"]["join_evidence"]["properties"]["method"]["enum"]
+        reports = (ROOT / "docs/REPORTS.md").read_text()
+        self.assertGreaterEqual(len(methods), 8)
+        for method in methods:
+            with self.subTest(method=method):
+                self.assertIn(f"`{method}`", reports)
 
 
 class FuzzTargetsTest(unittest.TestCase):

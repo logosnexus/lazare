@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Generate a deterministic JPEG/PNG/PDF corpus for Lazare benchmarks.
 
-Requirements: Python 3, Pillow, numpy. exiftool/ImageMagick are optional and
-used for the EXIF-thumbnail and interlaced-PNG edge cases.
+Requirements: Python 3, Pillow, numpy, exiftool (the EXIF-thumbnail sample)
+and ImageMagick's `convert` (the interlaced PNG sample).
+
+D-677: without exiftool or `convert`, or when either fails, the script stops
+instead of writing a sample whose name and description promise a property
+it does not have. `--allow-missing-tools` writes the corpus anyway; each
+affected entry then says so in its description, and every entry of the
+manifest records the property as checked in the written bytes
+(`properties`), with the tools that were found (`tools`).
 """
 import argparse
 import hashlib
@@ -17,8 +24,53 @@ from datetime import datetime, timezone
 try:
     import numpy as np
     from PIL import Image, ImageDraw
-except ImportError as exc:
-    sys.exit(f"missing dependency: {exc} (pip install pillow numpy)")
+except ImportError as exc:  # main() refuses to run; the checks below import
+    np = Image = ImageDraw = None
+    MISSING_DEPENDENCY = exc
+else:
+    MISSING_DEPENDENCY = None
+
+# D-677: the external tool each edge-case sample needs.
+OPTIONAL_TOOLS = {"exiftool": "EXIF thumbnail", "convert": "interlaced PNG"}
+OPTIONAL_TOOLS_FOR = {"exif_thumbnail": "exiftool", "interlaced": "convert"}
+
+
+def has_exif_thumbnail(path):
+    """True when the JPEG's EXIF APP1 segment embeds a JPEG thumbnail."""
+    with open(path, "rb") as f:
+        data = f.read(1 << 20)
+    pos = 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF:
+        marker = data[pos + 1]
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        segment = data[pos + 4:pos + 2 + length]
+        if marker == 0xE1 and segment.startswith(b"Exif\0\0"):
+            return b"\xff\xd8\xff" in segment
+        if marker == 0xDA:
+            break
+        pos += 2 + length
+    return False
+
+
+def png_interlaced(path):
+    """True when the PNG's IHDR declares Adam7 interlacing."""
+    with open(path, "rb") as f:
+        head = f.read(29)
+    return len(head) == 29 and head[12:16] == b"IHDR" and head[28] == 1
+
+
+def found_tools():
+    """The optional tools that are installed, by name (None when missing)."""
+    return {tool: shutil.which(tool) for tool in OPTIONAL_TOOLS}
+
+
+def missing_tool_error(tools):
+    """The refusal when a needed tool is missing, or None (D-677)."""
+    missing = [t for t, found in tools.items() if not found]
+    if not missing:
+        return None
+    needs = ", ".join(f"{t} ({OPTIONAL_TOOLS[t]} sample)" for t in missing)
+    return f"missing tool(s): {needs}; install them or pass --allow-missing-tools"
 
 
 def sha256(path):
@@ -166,7 +218,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "corpus"))
     ap.add_argument("--seed", type=int, default=20261117)
+    ap.add_argument(
+        "--allow-missing-tools",
+        action="store_true",
+        help="write the corpus without exiftool or convert; the affected samples say so",
+    )
     args = ap.parse_args()
+    if MISSING_DEPENDENCY is not None:
+        sys.exit(f"missing dependency: {MISSING_DEPENDENCY} (pip install pillow numpy)")
+    tools = found_tools()
+    refusal = missing_tool_error(tools)
+    if refusal and not args.allow_missing_tools:
+        sys.exit(refusal)
     out = os.path.abspath(args.out)
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -175,16 +238,28 @@ def main():
     os.makedirs(os.path.join(out, "pdf"), exist_ok=True)
     files = []
 
-    def add(path, kind, desc):
+    def add(path, kind, desc, properties=None):
         rel = os.path.relpath(path, out)
-        files.append({
+        entry = {
             "path": rel,
             "name": os.path.basename(path),
             "type": kind,
             "size": os.path.getsize(path),
             "sha256": sha256(path),
             "description": desc,
-        })
+        }
+        if properties is not None:
+            entry["properties"] = properties
+        files.append(entry)
+
+    def edge_case(path, prop, present, desc, what):
+        """D-677: a sample whose property did not come out is refused, or
+        (with --allow-missing-tools) says so in its description."""
+        if present:
+            return desc, {prop: True}
+        if not args.allow_missing_tools:
+            sys.exit(f"{path}: no {what} was written ({OPTIONAL_TOOLS_FOR[prop]} failed or is missing)")
+        return f"{desc} missing ({OPTIONAL_TOOLS_FOR[prop]} not available)", {prop: False}
 
     # --- JPEG ------------------------------------------------------------
     specs = [
@@ -207,13 +282,15 @@ def main():
         im = image(w, h, mode, seed=args.seed + i * 13)
         if name.startswith("jpeg_07"):
             im = im.convert("CMYK")
+        props = None
         if name.startswith("jpeg_08"):
             im.save(path, quality=86)
-            if shutil.which("exiftool"):
+            if tools["exiftool"]:
                 run(["exiftool", "-q", "-overwrite_original", f"-ThumbnailImage<={thumb_path}", path])
+            desc, props = edge_case(path, "exif_thumbnail", has_exif_thumbnail(path), desc, "EXIF thumbnail")
         else:
             im.save(path, **opts)
-        add(path, "jpeg", desc)
+        add(path, "jpeg", desc, props)
     os.remove(thumb_path)
 
     # --- PNG -------------------------------------------------------------
@@ -232,16 +309,18 @@ def main():
     for i, (name, (w, h), mode, desc) in enumerate(png_specs):
         path = os.path.join(out, "png", name)
         im = image(w, h, mode, seed=args.seed + 100 + i * 17)
-        if "interlaced" in name and shutil.which("convert"):
+        props = None
+        if "interlaced" in name:
             tmp = path + ".tmp.png"
             im.save(tmp, optimize=True)
-            if not run(["convert", tmp, "-interlace", "PNG", path]):
+            if not (tools["convert"] and run(["convert", tmp, "-interlace", "PNG", path])):
                 shutil.move(tmp, path)
             if os.path.exists(tmp):
                 os.remove(tmp)
+            desc, props = edge_case(path, "interlaced", png_interlaced(path), desc, "Adam7 interlacing")
         else:
             im.save(path, optimize=True)
-        add(path, "png", desc)
+        add(path, "png", desc, props)
 
     # --- PDF -------------------------------------------------------------
     pdfs = [
@@ -275,6 +354,8 @@ def main():
     manifest = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "seed": args.seed,
+        # D-677: which optional tools were found for the edge-case samples.
+        "tools": {tool: bool(found) for tool, found in tools.items()},
         "file_count": len(files),
         "total_bytes": sum(f["size"] for f in files),
         "files": files,
