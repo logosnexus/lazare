@@ -907,7 +907,7 @@ mod tests {
         s[pos..].lines().next().unwrap().trim().parse().unwrap()
     }
 
-    /// A footerless PDF cut after the data of a FlateDecode stream, before
+    /// A footerless PDF cut after the data of a `FlateDecode` stream, before
     /// its `endstream`, followed by padding; and where the padding starts.
     fn cut_flate_pdf(padding: &[u8]) -> (Vec<u8>, usize) {
         use std::io::Write;
