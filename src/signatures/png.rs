@@ -7,7 +7,8 @@ const PNG_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
 
 /// The CRC failures kept as separate checks (D-276); the rest are counted.
-const MAX_CRC_CHECKS: usize = 16;
+/// Decode validation keeps the same bound (D-767).
+pub(crate) const MAX_CRC_CHECKS: usize = 16;
 
 pub(crate) const IEND_SUFFIX: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,

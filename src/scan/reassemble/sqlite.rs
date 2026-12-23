@@ -11,7 +11,7 @@
 //! junction rule of D-152 then decides whether the result is verified.
 
 use super::space::{Run, Space};
-use super::walk::{Miss, Placed};
+use super::walk::{Clock, Miss, Placed};
 use super::*;
 use crate::signatures::sqlite::parse_header;
 use std::cell::RefCell;
@@ -31,6 +31,12 @@ const MAX_CACHED: usize = 16_384;
 /// D-259: bytes kept in that cache. 16,384 pages of 64 KiB would be 1 GiB;
 /// the page count is cut so the cache stays within this.
 pub(super) const MAX_CACHED_BYTES: usize = 64 << 20;
+/// D-720 (review P2): bytes of index records the placer keeps to bound the
+/// keys of index pages. Each cell's local record is copied once its page is
+/// placed, so the copies are counted against this (it is also reserved in
+/// the head's window); past it a child index page is bounded by its other
+/// neighbour only and the result is suspect.
+pub(super) const MAX_KEY_BYTES: usize = 16 << 20;
 
 /// Pages of `page_len` bytes a read cache of `cap` bytes may hold.
 fn cache_pages(page_len: usize, cap: usize) -> usize {
@@ -45,6 +51,8 @@ pub(super) struct SqlitePlan {
     auto_vacuum: bool,
     /// D-312: bytes the placer's page cache may hold.
     pub(super) cache_bytes: usize,
+    /// D-720: bytes of index records the placer may keep.
+    pub(super) key_bytes: usize,
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u64> {
@@ -101,6 +109,7 @@ impl SqlitePlan {
             freelist_trunk: u64::from(h.freelist_trunk),
             auto_vacuum: h.largest_root > 0,
             cache_bytes: MAX_CACHED_BYTES,
+            key_bytes: MAX_KEY_BYTES,
         })
     }
 
@@ -213,6 +222,13 @@ impl SqlitePlan {
                 }
             }
         }
+        // D-720 (review P2): the cells of a page never overlap, so a page
+        // whose pointers share or overlap cells (one large record listed
+        // many times) is not a page of this database.
+        let mut spans: Vec<u64> = Vec::new();
+        if full {
+            spans.reserve_exact(cells as usize);
+        }
         for c in 0..cells as usize {
             let Some(at) = be16(page, hdr + 2 * c) else {
                 // The window ends inside the pointer array.
@@ -225,9 +241,10 @@ impl SqlitePlan {
                 continue;
             }
             let at = at as usize;
-            if !self.cell_ok(page, at, kind, usable, &mut last_rowid) {
+            let Some(end) = self.cell_ok(page, at, kind, usable, &mut last_rowid) else {
                 return false;
-            }
+            };
+            spans.push(((at as u64) << 32) | end as u64);
             if kind == 5 || kind == 13 {
                 let key = cell_key(page, at, kind).map(|k| k as i64);
                 if key.is_none_or(|k| lo.is_some_and(|lo| k <= lo) || hi.is_some_and(|hi| k > hi)) {
@@ -235,9 +252,13 @@ impl SqlitePlan {
                 }
             }
         }
-        true
+        spans.sort_unstable();
+        spans
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if (*a & 0xffff_ffff) <= *b >> 32))
     }
 
+    /// Whether the cell at `at` is well formed; D-720: where it ends.
     fn cell_ok(
         &self,
         page: &[u8],
@@ -245,37 +266,35 @@ impl SqlitePlan {
         kind: u8,
         usable: usize,
         last_rowid: &mut Option<u64>,
-    ) -> bool {
+    ) -> Option<usize> {
         if kind == 2 || kind == 5 {
             if !be32(page, at).is_some_and(|c| self.child_ok(c)) {
-                return false;
+                return None;
             }
             at += 4;
         }
         if kind == 5 {
-            return varint(page, at).is_some_and(|(_, n)| at + n <= usable);
+            let (_, n) = varint(page, at)?;
+            return (at + n <= usable).then_some(at + n);
         }
-        let Some((payload, n)) = varint(page, at) else {
-            return false;
-        };
+        let (payload, n) = varint(page, at)?;
         at += n;
         if kind == 13 {
-            let Some((rowid, m)) = varint(page, at) else {
-                return false;
-            };
+            let (rowid, m) = varint(page, at)?;
             if last_rowid.is_some_and(|last| rowid as i64 <= last as i64) {
                 // Rowids are ascending in cell order.
-                return false;
+                return None;
             }
             *last_rowid = Some(rowid);
             at += m;
         }
         let (local, spills) = self.local(payload, kind == 2 || kind == 10);
-        let end = at + usize::try_from(local).unwrap_or(usize::MAX);
+        let end = at.checked_add(usize::try_from(local).ok()?)?;
         if spills {
-            return end + 4 <= usable && be32(page, end).is_some_and(|c| self.child_ok(c));
+            let ok = end + 4 <= usable && be32(page, end).is_some_and(|c| self.child_ok(c));
+            return ok.then_some(end + 4);
         }
-        end <= usable && Self::record_ok(page, at, payload)
+        (end <= usable && Self::record_ok(page, at, payload)).then_some(end)
     }
 }
 
@@ -527,30 +546,20 @@ impl SqlitePlan {
 
     /// Place every page of the database whose page 1 is at image byte
     /// `head`.
+    ///
+    /// D-721 (review N1): the placement ends at the head's deadline or the
+    /// run's stop, and says which.
     pub(super) fn place(
         &self,
         space: &Space<'_>,
         head: u64,
-        deadline: Instant,
+        clock: Clock<'_>,
     ) -> Result<Placed, Miss> {
         let cs = space.cs;
         if self.page_size > cs || !cs.is_multiple_of(self.page_size) {
             return Err(Miss::NoLocator);
         }
-        let mut placer = Placer {
-            db: self,
-            space,
-            fixed: BTreeMap::new(),
-            used: HashSet::new(),
-            done: HashSet::new(),
-            ambiguous: Vec::new(),
-            weak: HashMap::new(),
-            expected: HashMap::new(),
-            headers: HashMap::new(),
-            pages: RefCell::new(HashMap::new()),
-            keys: Vec::new(),
-            deadline,
-        };
+        let mut placer = Placer::new(self, space, clock);
         placer.fix(0, head);
         placer.run()?;
         placer.layout()
@@ -575,11 +584,65 @@ struct Placer<'p, 's, 'a> {
     /// Pages read so far, by image offset (bounded by `MAX_CACHED`).
     pages: RefCell<HashMap<u64, Option<Rc<[u8]>>>>,
     /// Index records that bound index pages (`Tree::Index`).
-    keys: Vec<Vec<u8>>,
-    deadline: Instant,
+    keys: IndexKeys,
+    clock: Clock<'s>,
 }
 
-impl Placer<'_, '_, '_> {
+/// D-720 (review P2): the index records kept as bounds of index pages, by
+/// number, and the bytes they hold.
+struct IndexKeys {
+    list: Vec<Vec<u8>>,
+    bytes: usize,
+    cap: usize,
+    /// Whether a record was not kept because of `cap`.
+    full: bool,
+}
+
+impl IndexKeys {
+    fn new(cap: usize) -> Self {
+        Self {
+            list: Vec::new(),
+            bytes: 0,
+            cap,
+            full: false,
+        }
+    }
+
+    /// Keep `record` while the kept records stay within `cap` bytes (each
+    /// counted with its `Vec`). A record past that is not kept (`None`): the
+    /// page it would bound is checked against its other neighbour only, and
+    /// the placement says so.
+    fn keep(&mut self, record: Vec<u8>) -> Option<u32> {
+        let cost = record.len().saturating_add(std::mem::size_of::<Vec<u8>>());
+        let id = u32::try_from(self.list.len()).ok();
+        if id.is_none() || cost > self.cap.saturating_sub(self.bytes) {
+            self.full = true;
+            return None;
+        }
+        self.bytes += cost;
+        self.list.push(record);
+        id
+    }
+}
+
+impl<'p, 's, 'a> Placer<'p, 's, 'a> {
+    fn new(db: &'p SqlitePlan, space: &'s Space<'a>, clock: Clock<'s>) -> Self {
+        Self {
+            db,
+            space,
+            fixed: BTreeMap::new(),
+            used: HashSet::new(),
+            done: HashSet::new(),
+            ambiguous: Vec::new(),
+            weak: HashMap::new(),
+            expected: HashMap::new(),
+            headers: HashMap::new(),
+            pages: RefCell::new(HashMap::new()),
+            keys: IndexKeys::new(db.key_bytes),
+            clock,
+        }
+    }
+
     fn fix(&mut self, fc: u64, image: u64) {
         if let Some(old) = self.fixed.insert(fc, image) {
             if old != image {
@@ -644,7 +707,7 @@ impl Placer<'_, '_, '_> {
         let (fc, rel) = self.cluster_of(number);
         self.predictions(fc).into_iter().find(|&at| {
             self.read_page(at, rel)
-                .is_some_and(|page| self.db.check(&page, role, &self.keys))
+                .is_some_and(|page| self.db.check(&page, role, &self.keys.list))
         })
     }
 
@@ -655,28 +718,19 @@ impl Placer<'_, '_, '_> {
         }
         let db = self.db;
         let hit = |window: &[u8]| db.btree_ok(window, false);
-        // D-629: a sweep the deadline ended is out of time, not too many.
+        // D-629: a sweep the deadline ended is out of time, not too many;
+        // D-721: the sweep itself says which (or that the stop ended it).
         let found = self
             .space
-            .sweep(rel, &|_| false, &hit, self.deadline, MAX_HEADERS)
-            .ok_or_else(|| self.miss_at_end(Miss::TooMany))?;
+            .sweep(rel, &|_| false, &hit, self.clock, MAX_HEADERS)?;
         self.headers.insert(rel, found.clone());
         Ok(found)
     }
 
-    /// D-629 (review S9): `miss`, or [`Miss::Deadline`] once the deadline
-    /// has passed.
-    fn miss_at_end(&self, miss: Miss) -> Miss {
-        if Instant::now() >= self.deadline {
-            Miss::Deadline
-        } else {
-            miss
-        }
-    }
-
-    /// D-629: whether the placer's deadline has passed.
-    fn out_of_time(&self) -> bool {
-        Instant::now() >= self.deadline
+    /// D-629: whether the placer's deadline has passed; D-721 (review N1):
+    /// or the run's stop has come, and which.
+    fn out_of_time(&self) -> Option<Miss> {
+        self.clock.ended()
     }
 
     /// How well a cluster at `image` for file cluster `fc` agrees with the
@@ -711,7 +765,7 @@ impl Placer<'_, '_, '_> {
             if self.used.contains(&at) {
                 continue;
             }
-            if self.out_of_time() {
+            if self.out_of_time().is_some() {
                 break;
             }
             for j in 0..per {
@@ -722,7 +776,7 @@ impl Placer<'_, '_, '_> {
                 if SqlitePlan::strong(role)
                     && self
                         .read_page(at, j * self.db.page_size)
-                        .is_some_and(|page| self.db.check(&page, role, &self.keys))
+                        .is_some_and(|page| self.db.check(&page, role, &self.keys.list))
                 {
                     score += 1;
                 }
@@ -740,13 +794,13 @@ impl Placer<'_, '_, '_> {
         let (fc, rel) = self.cluster_of(number);
         let mut best: Option<(u64, usize, usize)> = None;
         for at in self.headers_at(rel)? {
-            if self.out_of_time() {
-                return Err(Miss::Deadline);
+            if let Some(end) = self.out_of_time() {
+                return Err(end);
             }
             if self.used.contains(&at)
                 || !self
                     .read_page(at, rel)
-                    .is_some_and(|page| self.db.check(&page, role, &self.keys))
+                    .is_some_and(|page| self.db.check(&page, role, &self.keys.list))
             {
                 continue;
             }
@@ -785,11 +839,8 @@ impl Placer<'_, '_, '_> {
                     let tree = match kind {
                         Child::Table => Tree::Table,
                         Child::Index(record) => {
-                            let id = record.and_then(|r| {
-                                let id = u32::try_from(self.keys.len()).ok()?;
-                                self.keys.push(r);
-                                Some(id)
-                            });
+                            // D-720: kept within the placer's key bytes.
+                            let id = record.and_then(|r| self.keys.keep(r));
                             let tree = Tree::Index(prev, id);
                             prev = id;
                             tree
@@ -826,8 +877,8 @@ impl Placer<'_, '_, '_> {
     fn retry(&self, deferred: &BTreeMap<u64, Role>) -> Result<Vec<(u64, Role)>, Miss> {
         let mut retry = Vec::new();
         for (&number, &role) in deferred {
-            if self.out_of_time() {
-                return Err(Miss::Deadline);
+            if let Some(end) = self.out_of_time() {
+                return Err(end);
             }
             if !self.done.contains(&number) && self.predicted(number, role).is_some() {
                 retry.push((number, role));
@@ -860,8 +911,8 @@ impl Placer<'_, '_, '_> {
             // Contiguity first: follow every page that sits where the
             // placed pages put it.
             while let Some((number, role)) = stack.pop() {
-                if Instant::now() >= self.deadline {
-                    return Err(Miss::Deadline);
+                if let Some(end) = self.out_of_time() {
+                    return Err(end);
                 }
                 if number < 2 || number > u64::from(self.db.pages) || self.done.contains(&number) {
                     deferred.remove(&number);
@@ -890,8 +941,8 @@ impl Placer<'_, '_, '_> {
             // agrees most with its neighbours.
             let mut pick: Option<(u64, Role, u64, usize, usize)> = None;
             for (&number, &role) in deferred.iter().take(MAX_DEFERRED) {
-                if Instant::now() >= self.deadline {
-                    return Err(Miss::Deadline);
+                if let Some(end) = self.out_of_time() {
+                    return Err(end);
                 }
                 if let Some((at, score, ties)) = self.search(number, role)? {
                     let better = pick.is_none_or(|(_, _, _, s, t)| {
@@ -927,7 +978,7 @@ impl Placer<'_, '_, '_> {
                 if let Some(&role) = self.weak.get(&number) {
                     let ok = self
                         .read_page(image(fc), j * self.db.page_size)
-                        .is_some_and(|p| self.db.check(&p, role, &self.keys));
+                        .is_some_and(|p| self.db.check(&p, role, &self.keys.list));
                     score += usize::from(ok);
                 }
             }
@@ -935,12 +986,13 @@ impl Placer<'_, '_, '_> {
         score
     }
 
-    /// D-177: stop a placement that runs past its deadline.
+    /// D-177: stop a placement that runs past its deadline (D-721: or
+    /// that the run's stop ends).
     fn check_deadline(&self) -> Result<(), Miss> {
-        if Instant::now() >= self.deadline {
-            return Err(Miss::Deadline);
+        match self.out_of_time() {
+            Some(end) => Err(end),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Fill the clusters between fixed ones by contiguity and build runs.
@@ -1060,6 +1112,14 @@ impl Placer<'_, '_, '_> {
             }
         }
         let checked = self.done.len() as u64 - self.weak.len() as u64;
+        if self.keys.full {
+            // D-720: a page placed without one of its bounds is less proven.
+            self.ambiguous.push(
+                "more index records order the index pages than the reassembly keeps; \
+                 some index pages were placed without one of their bounds"
+                    .into(),
+            );
+        }
         Ok(Placed {
             runs,
             ambiguous: self.ambiguous,
@@ -1235,21 +1295,16 @@ mod tests {
                 len: clusters * cs,
             }],
         };
+        let never = Stop::never();
         let placer = |deadline: Instant| {
-            let mut placer = Placer {
-                db: &db,
-                space: &space,
-                fixed: BTreeMap::new(),
-                used: HashSet::new(),
-                done: HashSet::new(),
-                ambiguous: Vec::new(),
-                weak: HashMap::new(),
-                expected: HashMap::new(),
-                headers: HashMap::new(),
-                pages: RefCell::new(HashMap::new()),
-                keys: Vec::new(),
-                deadline,
-            };
+            let mut placer = Placer::new(
+                &db,
+                &space,
+                Clock {
+                    deadline,
+                    stop: &never,
+                },
+            );
             placer.fix(0, 0);
             placer
         };
@@ -1332,23 +1387,122 @@ mod tests {
             }],
         };
         let db = plan_with_pages(u32::try_from(clusters).unwrap());
-        let mut placer = Placer {
-            db: &db,
-            space: &space,
-            fixed: BTreeMap::new(),
-            used: HashSet::new(),
-            done: HashSet::new(),
-            ambiguous: Vec::new(),
-            weak: HashMap::new(),
-            expected: HashMap::new(),
-            headers: HashMap::new(),
-            pages: RefCell::new(HashMap::new()),
-            keys: Vec::new(),
-            deadline,
-        };
+        let never = Stop::never();
+        let mut placer = Placer::new(
+            &db,
+            &space,
+            Clock {
+                deadline,
+                stop: &never,
+            },
+        );
         placer.fix(0, 0);
         placer.done.insert(1);
         placer.layout()
+    }
+
+    /// An interior index page (1 KiB) whose `cells` pointers all lead to
+    /// one cell holding a 203-byte local record.
+    fn shared_cell_index_page(cells: usize) -> Vec<u8> {
+        let mut page = vec![0u8; 1024];
+        let mut cell = 4u32.to_be_bytes().to_vec();
+        cell.extend_from_slice(&[0x81, 0x4b, 3, 0x83, 0x1c]);
+        cell.extend(std::iter::repeat_n(b'k', 200));
+        let at = 1024 - cell.len();
+        page[0] = 2;
+        page[3..5].copy_from_slice(&(cells as u16).to_be_bytes());
+        page[5..7].copy_from_slice(&(at as u16).to_be_bytes());
+        page[8..12].copy_from_slice(&3u32.to_be_bytes());
+        for c in 0..cells {
+            page[12 + 2 * c..14 + 2 * c].copy_from_slice(&(at as u16).to_be_bytes());
+        }
+        page[at..].copy_from_slice(&cell);
+        page
+    }
+
+    /// D-720 (review P2): cells of a b-tree page never overlap, so a page
+    /// whose pointers all lead to one large record is not a page of the
+    /// database (it was accepted before, and each pointer cost the placer a
+    /// copy of the record).
+    #[test]
+    fn d720_a_page_whose_cells_share_one_record_is_refused() {
+        let db = plan_with_pages(100);
+        assert!(db.btree_in(&shared_cell_index_page(1), true, None, None));
+        assert!(!db.btree_in(&shared_cell_index_page(2), true, None, None));
+        assert!(!db.btree_in(&shared_cell_index_page(300), true, None, None));
+    }
+
+    /// D-720 (review P2): the index records the placer keeps to bound index
+    /// pages stay within their byte cap; past it a page keeps one bound
+    /// only, and the placement is marked as less proven.
+    #[test]
+    fn d720_index_records_kept_stay_within_their_cap() {
+        let mut image = vec![0u8; 4096];
+        image[1024..2048].copy_from_slice(&shared_cell_index_page(300));
+        let source = MemSource::new(image);
+        let space = Space {
+            source: &source,
+            cs: 4096,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: 4096,
+            }],
+        };
+        let never = Stop::never();
+        let clock = Clock {
+            deadline: Instant::now() + Duration::from_secs(600),
+            stop: &never,
+        };
+        let visit = |cap: usize| {
+            let mut db = plan_with_pages(100);
+            db.key_bytes = cap;
+            let mut placer = Placer::new(&db, &space, clock);
+            let mut stack = Vec::new();
+            placer.visit(2, Role::Btree(None, None, Tree::Any), 0, &mut stack);
+            (placer.keys.bytes, placer.keys.list.len(), placer.keys.full)
+        };
+        let (bytes, kept, full) = visit(MAX_KEY_BYTES);
+        assert_eq!((kept, full), (300, false));
+        assert!(bytes >= 300 * 203);
+        let (bytes, kept, full) = visit(1000);
+        assert!(bytes <= 1000, "{bytes}");
+        assert_eq!((kept, full), (4, true));
+    }
+
+    /// D-721 (review N1): the run's stop ends the placement, named as such
+    /// rather than as the head's deadline.
+    #[test]
+    fn d721_sqlite_placement_ends_at_the_stop() {
+        let file = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/d152_btree.sqlite"),
+        )
+        .unwrap();
+        let db = SqlitePlan::new(&file[..100]).unwrap();
+        let len = file.len() as u64;
+        let source = MemSource::new(file);
+        let space = Space {
+            source: &source,
+            cs: 1024,
+            base: 0,
+            extents: vec![Extent { offset: 0, len }],
+        };
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let never = Stop::never();
+        let live = Clock {
+            deadline,
+            stop: &never,
+        };
+        assert!(db.place(&space, 0, live).is_ok());
+        let interrupt = crate::scan::interrupt::Interrupt::new();
+        let stop = Stop::new(Instant::now(), Duration::ZERO, Some(interrupt.clone()));
+        interrupt.request();
+        let stopped = Clock {
+            deadline,
+            stop: &stop,
+        };
+        assert!(matches!(db.place(&space, 0, stopped), Err(Miss::Stopped)));
     }
 
     #[test]

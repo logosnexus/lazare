@@ -92,7 +92,7 @@
 # time-budget = "0"                   # stop and write a partial report after this long, 0 = none
 # max-memory = "1G"                   # carve, join and write buffers
 # max-candidates = 1000000            # header candidates evaluated
-# max-work-per-candidate = "256M"     # bytes analysed for one candidate, 0 = unlimited
+# max-work-per-candidate = "512M"     # bytes analysed for one candidate; default 8 x max-size, at least 256M; 0 = unlimited
 # max-validator-memory = "256M"       # memory of one decode validator
 # max-container-sections = 1048576    # sections in one E01/VMDK segment, 0 = unlimited
 # threads = 0                         # worker threads, 0 = one per CPU

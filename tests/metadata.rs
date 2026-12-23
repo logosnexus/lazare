@@ -3023,3 +3023,92 @@ fn d605_ntfs_pieces_kept_by_one_scan_are_bounded() {
     assert!(named(&cut, "after.png").is_none());
     assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
 }
+
+/// D-703 (review 2026-12-23, P11): a resident value was charged as one
+/// piece whatever its size, so records with resident data up to the record
+/// size kept many times the bytes the piece budget allowed. The resident
+/// bytes are now charged too: here the first file's 512 resident bytes
+/// spend the four pieces left in the budget, and the next record is left
+/// unscanned.
+#[test]
+fn d703_ntfs_resident_bytes_are_charged_to_the_piece_budget() {
+    let mut image = synthetic_ntfs_image();
+    let mut payload = png_1x1();
+    payload.resize(512, 0);
+    for (record, name) in [(8, "first.png"), (9, "second.png")] {
+        insert_mft_record(
+            &mut image,
+            record,
+            &[
+                resident_attr(0x10, &standard_info()),
+                resident_attr(0x30, &file_name_value(name)),
+                resident_attr(0x80, &payload),
+            ],
+            false,
+        );
+    }
+    let source = common::MemSource::new(image.clone());
+    let log = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &log);
+    let run = |limits: &lazare::fs::MetadataLimits| {
+        lazare::fs::ntfs::deleted_entries(&ctx, image.get(..512).unwrap(), limits).unwrap()
+    };
+    let names = |deleted: &lazare::fs::DeletedEntries| -> Vec<String> {
+        deleted
+            .entries
+            .iter()
+            .filter_map(|e| e.name.clone())
+            .filter(|name| name.ends_with(".png"))
+            .collect()
+    };
+
+    let full = run(&DEFAULT_METADATA_LIMITS);
+    assert_eq!(names(&full), ["first.png", "second.png"]);
+
+    let mut tight = DEFAULT_METADATA_LIMITS;
+    // Two pieces go to the two `$MFT` copies the fixture leaves unused.
+    tight.max_work_bytes = 6 * std::mem::size_of::<lazare::fs::MetadataPiece>() as u64;
+    let cut = run(&tight);
+    assert_eq!(names(&cut), ["first.png"]);
+    let first = cut
+        .entries
+        .iter()
+        .find(|e| e.name.as_deref() == Some("first.png"))
+        .unwrap();
+    assert_eq!(first.total_length(), 512, "a resident value is kept whole");
+    assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
+}
+
+/// D-742 (review N17): `--max-work-per-candidate` meters the metadata pass's
+/// analysis and its decode check, as it does every carve: an entry that
+/// reaches it is skipped with `WORK_LIMIT`, not examined without a bound.
+#[test]
+fn d742_metadata_analysis_and_validation_are_metered() {
+    let payload = png_1x1();
+    let len = payload.len() as u64;
+    let image = fat_image(&payload, None, true, false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, _) = direct_metadata_pass(&image, dir.path(), |_| {});
+    assert!(!results.is_empty());
+    assert_eq!(stats.work_limited, 0);
+
+    // Too little for the analysis (two passes over the file).
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
+        opts.max_work_per_candidate = len;
+    });
+    assert!(results.is_empty());
+    assert_eq!(stats.work_limited, 1);
+    assert_eq!(stats.parse_failed, 0, "a work stop is not a parse failure");
+    assert!(warnings.iter().any(|w| w.code == "WORK_LIMIT"));
+
+    // Enough for the analysis, not for the decode check after it.
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
+        opts.max_work_per_candidate = 3 * len;
+    });
+    assert!(results.is_empty());
+    assert_eq!(stats.work_limited, 1);
+    assert!(warnings.iter().any(|w| w.code == "WORK_LIMIT"));
+}

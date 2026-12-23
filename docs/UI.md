@@ -177,7 +177,10 @@ that `--on-read-error abort` stops prints the lines of its partial report:
   `--color always` because whatever reads it may decode it with a legacy code
   page. The log lines, table, rules and status line are ASCII everywhere.
 * **Text from the image** (file names, paths, arguments) is escaped: control
-  characters print as `\xNN`, so an image cannot drive the terminal.
+  characters print as `\xNN`, so an image cannot drive the terminal. In
+  `--json` output the same characters, and those that reorder text, are
+  written as JSON escapes (`\u202e`), so every line stays valid JSON and
+  decodes to the original text.
 * **Ctrl+C:** the first signal stops the scan cooperatively and still prints
   the partial summary (`Status: interrupted`, exit 4); the second and third
   notices are written directly from the signal thread, so the third (exit 130)

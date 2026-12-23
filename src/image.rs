@@ -576,7 +576,11 @@ impl std::error::Error for OpenStopped {}
 pub struct ContainerLimits {
     /// Maximum section descriptors in one container segment (0 = unlimited).
     pub max_sections: usize,
-    /// Maximum bytes of chunk-table metadata (0 = unlimited).
+    /// Maximum bytes of container metadata (E01 chunk tables, VHD and VMDK
+    /// tables), usually what `--max-memory` leaves. D-789: 0 sets no byte
+    /// budget, but it is not unlimited: each reader then applies its own
+    /// fixed ceiling (a chunk count for E01, the `fallback` that
+    /// `check_metadata` is given for VHD and VMDK).
     pub max_bytes: u64,
     /// Cooperative stop check polled while opening (SIGINT / time budget).
     pub stop: Option<Box<dyn Fn() -> bool + Send + Sync>>,

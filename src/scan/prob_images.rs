@@ -732,7 +732,11 @@ pub(super) fn reassemble_images(
     internal_errors: &mut Vec<InternalError>,
 ) -> Result<()> {
     let opts = ctx.opts;
-    let deadline = Instant::now() + opts.frag_time_limit;
+    // D-724 (review N2): the stage shares the fragment stage's
+    // `--fragment-time-limit`; it used to start a limit of its own, so the
+    // two could take twice the limit and a join could be added after the
+    // limit was reported.
+    let deadline = state.deadline(opts);
     let mut stopped = false;
     let mut joined = 0u64;
     let mut failed = 0u64;
@@ -767,6 +771,8 @@ pub(super) fn reassemble_images(
         if ctx.stop.check() || Instant::now() >= deadline {
             stopped = true;
             state.image_time_limit |= ctx.stop.expired() || Instant::now() >= deadline;
+            // D-724: reaching the shared limit is the fragment time limit.
+            state.time_exhausted(opts);
             break;
         }
         let attempt = match catch_unwind(AssertUnwindSafe(|| {
@@ -805,6 +811,7 @@ pub(super) fn reassemble_images(
                 // not stop the others.
                 if ctx.stop.check() || Instant::now() >= deadline {
                     state.image_time_limit |= ctx.stop.expired() || Instant::now() >= deadline;
+                    state.time_exhausted(opts);
                     break;
                 }
             }
@@ -1078,7 +1085,7 @@ fn build(ctx: &ReassemblyCtx<'_>, cand: &Candidate, found: &Found) -> Result<Att
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        crop_repair: false,
+        crop_repair: None,
         recovered_rows: None,
         total_rows: None,
         validation,
@@ -1374,6 +1381,80 @@ mod tests {
         };
         assert!(run(std::time::Duration::ZERO));
         assert!(!run(std::time::Duration::from_secs(60)));
+    }
+
+    /// D-724 (review N2): image reassembly shares the fragment stage's
+    /// `--fragment-time-limit` instead of starting its own: a fragment stage
+    /// that has already used the limit tries no image head, and the stop is
+    /// the fragment time limit (`FRAGMENT_TIME_LIMIT`) as well as an image
+    /// reassembly one. Before, the stage started a fresh limit and joined the
+    /// head.
+    #[test]
+    fn d724_image_reassembly_shares_the_fragment_deadline() {
+        let jpeg = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/d155_baseline.jpg"),
+        )
+        .unwrap();
+        let cluster = 4096u64;
+        let len = (jpeg.len() as u64).div_ceil(cluster) * cluster;
+        let mut data = jpeg;
+        data.resize(len as usize, 0);
+        let source = MemSource::new(data);
+        let fs = FsInfo {
+            kind: crate::fs::FsKind::Fat32,
+            offset: 0,
+            length: len,
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: cluster,
+            data_start: 0,
+            total_clusters: len / cluster,
+            free_clusters: len / cluster,
+            free_extents: vec![Extent { offset: 0, len }],
+            partition_index: None,
+            partition_type: None,
+            label: None,
+            details: std::collections::BTreeMap::new(),
+            fat_cache: None,
+            boot_at: None,
+        };
+        let candidates = [Candidate {
+            offset: 0,
+            extent_end: len,
+            extent_id: 0,
+            kind: FileType::Jpeg,
+        }];
+        let extents = [Extent { offset: 0, len }];
+        let budget = Arc::new(MemoryBudget::new(64 << 20));
+        let stop = Stop::new(Instant::now(), std::time::Duration::from_secs(60), None);
+        let limit = std::time::Duration::from_millis(20);
+        let opts = ScanOptions {
+            types: vec![FileType::Jpeg],
+            frag_time_limit: limit,
+            ..ScanOptions::default()
+        };
+        let ctx = ReassemblyCtx {
+            source: &source,
+            candidates: &candidates,
+            extents: &extents,
+            volumes: std::slice::from_ref(&fs),
+            opts: &opts,
+            budget: &budget,
+            stop: &stop,
+        };
+        // The fragment stage started more than its limit ago.
+        let mut state = FragmentScanState::new(Instant::now(), &[], &opts, &[]);
+        std::thread::sleep(limit * 2);
+        let mut warnings = Vec::new();
+        let mut errors = Vec::new();
+        reassemble_images(&ctx, &[], &mut state, &mut warnings, &mut errors).unwrap();
+        assert!(state.image_time_limit);
+        assert!(state.time_limit, "the fragment time limit was reached");
+        assert!(
+            state.successes.is_empty(),
+            "no head is tried past the limit"
+        );
     }
 
     /// The fuzz entry runs to the end on the committed seeds, on every

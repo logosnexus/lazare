@@ -288,6 +288,47 @@ fn the_map_follows_the_same_rules_and_fails_before_the_copy() {
     assert_eq!(map_of(&map)["complete"], true);
 }
 
+/// D-787: a map path whose directory is a file, or is missing, is refused
+/// before the copy, not after it.
+#[test]
+fn d787_a_map_under_a_file_or_a_missing_directory_fails_before_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.raw");
+    fs::write(&source, pattern(50_000, 17)).unwrap();
+    let out = dir.path().join("image.raw");
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, b"a file").unwrap();
+    for (map, says) in [
+        (blocker.join("map.json"), "not a directory"),
+        (
+            dir.path().join("missing").join("map.json"),
+            "directory of the map path",
+        ),
+    ] {
+        let o = run(&[
+            "image",
+            path(&source),
+            "-o",
+            path(&out),
+            "--map",
+            path(&map),
+            "--force",
+        ]);
+        assert_eq!(o.status.code(), Some(1), "{map:?}: {}", text(&o.stderr));
+        assert!(
+            text(&o.stderr).contains(says),
+            "{map:?}: {}",
+            text(&o.stderr)
+        );
+        assert!(!out.exists(), "the copy ran for {map:?}");
+        assert!(
+            !dir.path().join("image.raw.lazare-partial").exists(),
+            "{map:?}"
+        );
+    }
+    assert_eq!(fs::read(&blocker).unwrap(), b"a file");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_sparse_copy_is_logically_identical_and_uses_fewer_blocks() {
@@ -391,7 +432,7 @@ fn build_e01(payloads: &[Vec<u8>], compressed: bool) -> (Vec<u8>, Vec<usize>) {
     le64(&mut volume, 16, (total / 512) as u64);
     out.extend_from_slice(&volume);
     let next = out.len() as u64;
-    patch(&mut out, volume_desc, next, volume.len() as u64);
+    patch(&mut out, volume_desc, next, 76 + volume.len() as u64);
 
     let sectors_desc = descriptor(&mut out, "sectors");
     let sectors_data = out.len();

@@ -6,8 +6,160 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] — 2026-12-23
+
+First public version, *Lazare, veni foras*.
+
 ### Added
 
+- **Carving with validation** of JPEG, PNG, PDF, DOCX, XLSX and SQLite 3. Each
+  candidate is parsed (JPEG markers and scans, PNG chunks and CRC-32, PDF xref
+  and trailer, the ZIP directory and OOXML main part, the SQLite header and
+  page count) and labelled `verified`, `structural`, `suspect`, `partial` or
+  `repaired`. `--validate decode` adds full decoding.
+- **Filesystem awareness** for FAT12/16/32, exFAT and NTFS inside MBR, GPT or
+  superfloppy layouts: `--mode unallocated` (default) scans only free clusters,
+  with `allocated` and `raw` modes, partition selection, backup boot sectors
+  and `--free-stream` for one volume's free space.
+- **Inputs:** raw/dd, split raw, EnCase E01 segment sets, VHD (fixed and
+  dynamic), VMDK (flat and sparse), stdin and raw disk or volume devices on
+  Linux and Windows, all opened read-only.
+- **`lazare image`** copies a disk or image to raw or E01 with SHA-256 (and MD5
+  for E01) and a map of unreadable ranges.
+- **Reports:** JSON report (schema 2, with `--report-schema 1` for the older
+  shape) and its JSON Schema, CSV, a self-contained HTML review page,
+  `--manifest` SHA256SUMS, coded warnings and a coverage map.
+- **Opt-in depth:** `--repair` for truncated files, `--fragment-recovery` and
+  `--max-fragments` for split files, `--metadata` for deleted directory entries,
+  `--save-session` / `--resume` for header discovery.
+- **Operations:** parallel extent scanning, memory, output and time budgets,
+  cooperative Ctrl-C with a partial report, exit codes 0/1/2/3/4/130, and a
+  terminal UI that keeps stdout for machine output.
+- **Release tooling:** release archives for Linux (glibc, musl, ARM64), macOS
+  and Windows, a Debian package, `install.sh`, SHA-256 checksums and build
+  provenance attestations.
+- **Documentation:** README with banner and terminal recording; user guide,
+  reports reference, how it works, benchmark, limitations and FAQ under
+  `docs/`. `bench/render_docs.py` (gate G9) checks the generated option table
+  in `docs/USAGE.md` and the test count in `CONTRIBUTING.md`, and
+  `scripts/readme_assets.py` regenerates the images.
+
+### Changes during release preparation
+
+#### Added
+
+- **PPTX, MP4, ZIP and RAR carving.** PowerPoint packages (`.pptx`,
+  slide shows and templates) are carved like DOCX and XLSX. Plain ZIP
+  archives that are not Office packages (including JAR and EPUB) are carved
+  as `zip`; stored and deflated entries are checked with their CRC-32 and the
+  archive is `verified`, entries packed with other methods or encrypted keep
+  it `structural`. MP4, MOV, M4V and 3GP files are carved by walking their
+  top-level boxes from the `ftyp` box; every sample in the `moov` tables must
+  fall inside an `mdat` box and H.264/H.265 samples must split into whole NAL
+  units. Frames are not decoded, so an MP4 is never better than
+  `structural`. HEIC, AVIF and other still-image `ftyp` brands are skipped.
+  RAR 1.5–4.x and RAR 5 archives are carved by walking their block chains
+  with the header CRCs; stored, unencrypted files are checked with their
+  CRC-32 and a fully checked archive is `verified`. Archives with encrypted
+  headers are skipped. New fuzz target `archives_media`.
+- **RPM package.** Releases now also publish
+  `lazare-<version>-1.x86_64.rpm` for Fedora, RHEL and their rebuilds. It
+  carries the same static musl binary as the `.deb`, declares no
+  requirements, is listed in `SHA256SUMS` and attested; the release workflow
+  installs and runs it in Fedora and Rocky Linux 9 containers before
+  publishing.
+- **SBOM release asset.** Releases attach
+  `lazare-<version>.spdx.json`, the SPDX bill of materials of the build,
+  listed in `SHA256SUMS` and attested with the binaries.
+- **Release checks.** A tag is published only when the `ci`
+  workflow passed on that commit, and the x86_64 macOS binary is run under
+  Rosetta 2 before it is packaged.
+- **`--config FILE`**: options read from a TOML file. Keys are the long
+  option names without dashes, in one table per command (`[scan]`, `[info]`,
+  `[image]`) and optionally in a table per help section (`[scan.recovery]`);
+  global options come first. An option typed on the command line replaces the
+  file's value. Unknown keys, a key in the wrong section, a key set twice and
+  bad values are usage errors (exit 2) that name the file, key and line; the
+  same dependency checks apply as on the command line. `docs/examples/lazare.toml`
+  lists every option with its default. `toml_edit` (already in the tree) becomes a
+  direct dependency.
+- **`--recover ntfs-history` with `--history-sources logfile,usn,vss|all`** (opt-in, implies `--recover metadata`): on NTFS, recover deleted files whose `$MFT` record was reused
+  by a new file. Old record images are rebuilt from `$LogFile` (the image
+  logged when the record was freed, or the record replayed through its
+  logged operations), read from the `$MFT` of each Volume Shadow Copy
+  snapshot, and named from `$UsnJrnl` deletions. The new rows carry
+  `metadata_notes` such as `logfile_dealloc_image`, `logfile_replayed_image`,
+  `vss_snapshot_copy`, `mft_record_reused` and `usn_delete_seen`, are never
+  `verified`, and are counted in a `METADATA_HISTORY` warning
+  (`METADATA_HISTORY_LIMIT` and `METADATA_HISTORY_UNREADABLE` when a bound
+  was hit or a source could not be read). The report's `options` gains
+  `metadata_history`. A default scan, and `--recover metadata` alone, are unchanged.
+- **`ntfs_history` fuzz target** for the three new readers.
+- **`--recover index`** (experimental): puts back an MP4, ZIP, DOCX,
+  XLSX, PPTX or SQLite file split into any number of pieces by following its
+  own index (sample table, central directory, b-tree pages) through the
+  volume's free space. Results pass the usual deep validation; MP4 results are
+  `structural`, and a result more than one placement explains is `suspect`.
+  `join.method` gains `index_mp4_sample_table`, `index_zip_central_directory`
+  and `index_sqlite_btree`; `options.index_reassembly` is new. Off by default:
+  a scan without the flag is unchanged.
+- **`--recover images`** (experimental, turns on `--recover fragments` too)
+  reassembles JPEG and PNG files whose fragments are separated by other data,
+  choosing each next cluster by how well the picture continues across the
+  boundary and backtracking from dead ends. JPEG results are always `suspect`;
+  PNG results are written only when every chunk CRC matches. On synthetic
+  volumes it recovered 99 % of the JPEG and all PNG cases of a held-out set,
+  against about 9 % and 70 % for `--recover fragments` alone; 3 of the 1,330 joins made on the
+  development and held-out sets were wrong, all `suspect`. `join.method`
+  gains `jpeg_boundary_match` and `png_boundary_match`.
+- **`--recover fragments` joins every supported type**: DOCX, XLSX,
+  PPTX, ZIP, RAR, SQLite and MP4 now join JPEG, PNG and PDF. The ZIP family and
+  RAR end at their end record and are `verified` by the CRC-32 of every entry;
+  SQLite uses the length in its header and needs a b-tree or freelist trunk
+  page on both sides of the junction; MP4 is written as `structural` (never `verified`) and only
+  when the NAL units of video samples behind the junction check out. A second
+  stitch that also passes makes the first `suspect`, with `join_alternatives`.
+  Measured on the test fixtures, every cut of a ZIP, DOCX, XLSX or PPTX with
+  stored or deflated entries and of a RAR with stored entries is stitched
+  exactly, as are 97 % of the cuts of a SQLite database made of b-tree pages
+  and 71 to 85 % of those of an MP4. No stitch was wrong, and none was written
+  when a cluster of the tail was missing.
+- **`join.method`** in the report gains `sqlite_page_walk` and `mp4_nal_walk`
+  (the schema lists the three methods).
+- **`--recover metadata` recovers deleted files up to `--max-size`**. A deleted
+  NTFS, FAT or exFAT file is read through its run list or cluster chain up to
+  the smallest of `--max-size`, the memory left under `--max-memory` and
+  `--max-output`. A file larger than that keeps its first bytes as a `partial`
+  row (`validity_reason: truncated_by_limits`, `size` = the declared size,
+  `carved_size` = the bytes written) instead of being dropped, whatever
+  `--max-truncated-size` says: that limit is for a file truncated in the
+  image itself, and with the defaults (`--max-size 64M`,
+  `--max-truncated-size 16M`) it would otherwise drop every clipped video or
+  archive.
+- **`METADATA_TRUNCATED_BY_LIMITS` warning.** It names each clipped deleted
+  file (name and MFT record or directory-entry offset), the size it declares
+  and the flag to raise. At most 32 are listed per code; the `METADATA`
+  summary counts every one. It is in the exit-3 set because evidence was cut.
+- **`PARTIAL_AT_EXTENT_END` warning.** When a partial carve ran to the end of
+  its free extent, which is how a file split into fragments ends, the report
+  suggests `--recover metadata`. It is informational and does not change the exit code.
+  It is not emitted with `--recover metadata`, with `--mode raw` or without a
+  detected volume.
+- **Cross-reference notes.** A `--recover metadata` row that extends a carved prefix at
+  the same offset carries `extends_seq_N` in `metadata_notes`; the carved row
+  gains `extended_by_seq_M`. Neither row is rewritten.
+- **Outputs on the device being recovered are refused.** When the input is a
+  device, `scan` and `image` stop before writing if the output directory, a
+  report, the session, the log, the image or the map would land on the same
+  disk area: the device itself, one of its partitions, or a volume built on
+  it. `--allow-same-device` overrides the check.
+- Fuzz targets for exFAT directory entries, HTML preview decoding, `--resume`
+  session files and `--config` files; the CI fuzz job runs them with the
+  existing targets.
+- `lazare info` and `lazare image` accept `-q`, `-v` and `--log-file`, like
+  `scan`. A log file that names the source, the image or map being written, or
+  a path on the device being read (without `--allow-same-device`) is refused
+  before anything is opened.
 - `lazare image --resume` continues an interrupted raw or E01 copy from its
   last checkpoint, after checking the copied part against its saved hash and
   the source; the result is the same image as one uninterrupted copy.
@@ -45,8 +197,142 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inodes that kept their extent records or block map tree, with names from
   their directories.
 
-### Changed
+#### Changed
 
+- **The default `--types` now also covers `pptx`, `mp4`, `zip` and `rar`**
+  (every supported type is now the default). `--types` narrows the set
+  as before; `--types zip` never carves an Office package.
+- A JPEG or PNG inside a complete ZIP, PPTX, RAR or MP4 is now suppressed as
+  nested by default, as it already was inside DOCX and XLSX; `--keep-nested`
+  keeps it.
+- `--repair` rebuilds the directory of a cut PPTX or ZIP like DOCX and XLSX.
+  MP4 and RAR repair is not supported: their candidates stay `partial`.
+- **Library:** `ScanOptions::default()` now leaves fragment recovery off,
+  matching `lazare scan` without `--fragment-recovery`.
+- Sizes such as `--max-memory` are parsed exactly; a value above
+  18446744073709551615 bytes is an error instead of meaning "no limit".
+- CSV report cells that start with `=`, `+`, `-`, `@`, a tab or a carriage
+  return get a leading `'` so spreadsheets do not run them as formulas.
+- The panic and write-failure injection hooks (`LAZARE_TEST_PANIC_AT_OFFSET`,
+  `LAZARE_TEST_WRITE_FAIL_*`) are no longer in release builds; they need the
+  `test-hooks` feature.
+- The JSON, CSV and HTML reports follow `--sync`: they are flushed before
+  their rename and the report directory after it, unless `--sync none`. **Library:** new `write_json_with_sync` and
+  `write_csv_with_sync`.
+- Under a tight `--max-memory`, fragment-recovery gap flags for nearby fragment heads are
+  computed once and shared instead of re-read for every head.
+- **Internal:** `src/scan.rs` was split into one submodule per scan stage
+  (`src/scan/`). Nothing a user or a library caller sees changed: options,
+  output, reports, exit codes and the `lazare::scan::` paths are the same.
+- **Library:** `image::fuzz_support`, `scan::fuzz_fragment_join` and
+  `scan::fuzz_png_crc_oracle` are only built with the new `fuzzing` feature
+  (or in tests), so release binaries no longer contain them.
+- The crates.io package holds only the sources (76 files instead of 549
+  files and 28.9 MB), and `lazare-winio` is publishable.
+- **Internal:** CI jobs have time limits and cancel superseded runs, actions
+  are pinned by commit, the toolchain is read from `rust-toolchain.toml`
+  only, fuzzing runs in its own workflow with a cached corpus, and
+  Dependabot proposes weekly updates.
+- `sha2` and `md-5` move to 0.11 together; the minimum supported Rust
+  version rises from 1.85 to 1.88, which `sha2` 0.11.1 and later require.
+- The pinned build toolchain moves from Rust 1.100.0 to 1.100.1.
+- GitHub Actions, `windows-sys` 0.101 and patch releases of `anyhow`,
+  `clap`, `serde` and others updated by Dependabot.
+- **The `scan` options are grouped and renamed.** `lazare scan --help`
+  now lists them in sections that follow a scan: Input, Volumes, Find, Keep,
+  Recovery, Output, Reports, Limits, Display. The six opt-in analyses become
+  values of one option, `--recover metadata,ntfs-history,fragments,images,index,free-stream`
+  (comma-separated or repeated), and each tuning option carries its method's
+  name. The old spellings still work for this release and print a
+  `DEPRECATED_OPTION` warning naming the new one:
+
+  | Old name | Now |
+  |---|---|
+  | `--metadata` | `--recover metadata` |
+  | `--metadata-history X` | `--recover ntfs-history --history-sources X` |
+  | `--fragment-recovery` | `--recover fragments` |
+  | `--image-reassembly` | `--recover images` |
+  | `--index-reassembly` | `--recover index` |
+  | `--free-stream` | `--recover free-stream` |
+  | `--max-gap` | `--fragment-max-gap` |
+  | `--max-frag-candidates` | `--fragment-max-candidates` |
+  | `--frag-time-limit MS` | `--fragment-time-limit DURATION` (`250ms`, `5s`) |
+  | `--max-fragments` | `--fragment-max-pieces` |
+  | `--max-regions` | `--report-max-regions` |
+  | `--case-id` | `--case-number` (as in `lazare image`) |
+  | `--max-decode-bytes` | `--max-validator-memory` |
+  | `--include-gaps`, `--repair-rescore` | dropped: they restated the default |
+
+- **Options that depend on each other are checked before the scan starts.** A
+  `--fragment-*` or `--history-sources` option without its method, a method that
+  needs the filesystem with `--no-fs`, or one that works on free space with
+  `--mode allocated` is now a usage error (exit 2) with one line naming both
+  options. Before, they exited 1, a `--fragment-*` option given at its
+  default value passed without the method, and `--index-reassembly` with
+  `--no-fs` was not checked.
+- **`--time-budget` takes a unit** (`90s`, `15m`, `2h`; a bare number is still
+  seconds), like `--fragment-time-limit`.
+- **Shared options read the same everywhere.** `info`, `scan` and `image` take
+  the same input options (`--input-format`, `--allow-external-extents`,
+  `--vhd-sector-bitmap`, `--max-stdin-bytes`, `--spool-dir`) with the same help,
+  `--no-banner` is a global option like `--color`, `info --partition` accepts
+  `all`, `largest` or a number as `scan` does, and `--no-color` is hidden from
+  the help (it still works; `--color never` is the documented form). Help text no
+  longer cites internal review or decision ids.
+- The report's `options` object and the JSON schema are unchanged.
+
+- **`METADATA_MEMORY_LIMIT` now means one entry was shortened by
+  `--max-memory`.** It no longer stops the pass: the cumulative byte total
+  that did so measured nothing, because each entry is freed before the next
+  is read.
+- **`TRUNCATED_TOO_LARGE` from the metadata pass names the deleted file.** It
+  is raised only for a deleted file that is truncated in the image, never for
+  one that the limits above clipped. The file is no longer also counted in
+  `METADATA_PARSE_FAILED`.
+- **`join.method` is no longer a single value in `docs/report.schema.json`.**
+  It was the constant `png_chunk_crc`; it is now one of `png_chunk_crc`,
+  `sqlite_page_walk` and `mp4_nal_walk`. A report with a SQLite or MP4 stitch
+  does not validate against the earlier schema, so a consumer that checks
+  reports with that schema needs the new one.
+- **FAT32 and exFAT entries larger than `--max-size`** were skipped unread and
+  without a warning (exit 0). They are now read up to the bound and reported
+  as clipped, so with the default limits such a file costs a read of up to
+  64 MiB and the run exits 3.
+- **Deleted files that start alike are not duplicates when clipped.** A
+  clipped entry is identified by its prefix hash and declared size, so a long
+  file no longer disappears behind a short one with the same first bytes.
+- **`--verified-only` also withholds fragment-recovery stitches** that are not `verified`
+  (every MP4 stitch and every `suspect` one) and counts them in
+  `skipped_verified_only`.
+- **Library API:** `FileType::supports_fragment_join` is true for every type.
+- **Library API:** `lazare::fs::MetadataLimits` loses `max_bytes`, `max_size`,
+  `max_data_bytes`, `max_total_bytes` and `max_memory` and gains
+  `max_entry_bytes`.
+- **A file built from joined fragments has `source: "joined"`** in the JSON
+  report instead of the internal name `bgc`. The schema now lists the four
+  values (`carve`, `joined`, `metadata`, `free-stream`) and says what each
+  means.
+- The technical report no longer refers to internal record numbers.
+- **Summaries of opt-in methods are notes, not warnings.** `FREE_STREAM`,
+  `INDEX_REASSEMBLY`, `METADATA` and `METADATA_HISTORY` are printed as
+  `note[CODE]`, shown without the warning border in the HTML report, and carry
+  `"severity": "info"` in `warnings[]`. They never changed the exit code and
+  still do not.
+- LIMITATIONS.md states which E01 checks were run with libewf: `ewfacquire`
+  single and multi-segment sets read back with the source SHA-256, and
+  `ewfverify` accepts the E01 that `lazare image` writes. EnCase and FTK
+  Imager are still untested.
+- A scan of an image that holds no filesystem and no partition table now exits
+  0 with the note `NO_FILESYSTEM_FOUND` instead of exit 3 with
+  `FS_DETECTION_FAILED`; the whole image is scanned either way. A damaged
+  supported volume, or a recognised filesystem Lazare does not parse
+  (ext2/3/4, XFS, Btrfs, HFS+, APFS, ReFS, ISO 9660, LUKS, BitLocker), still
+  warns `FS_DETECTION_FAILED` with exit 3, and the message names what was
+  found.
+- `cargo-deny` now fails on an unmaintained advisory against any dependency,
+  direct or transitive (it only reported them before). No current dependency
+  has one. DEPENDENCIES.md notes that `jpeg-decoder` is in maintenance mode
+  upstream and how it is contained.
 - `scripts/fuzz.sh` fuzzes every target in `fuzz/Cargo.toml` (`--list` prints
   them).
 - The `#[ignore]`d tests (the slow PDF and PNG sweeps and the exFAT fixture
@@ -62,8 +348,71 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (mtools), so they need no root; the NTFS images still need root for a loop
   device and an ntfs-3g mount.
 
-### Fixed
+#### Deprecated
 
+- `--max-candidates 0` and `--max-validator-memory 0`, which mean the default
+  limit rather than unlimited, now print a `DEPRECATED_OPTION` warning; leave
+  the option out instead.
+
+#### Fixed
+
+- A VHD block allocation table, a VMDK embedded descriptor and VMDK grain
+  directories are charged to `--max-memory` before they are read; crafted
+  headers could make `info` or `scan` abort on a gigabyte allocation.
+- Fragment-recovery gap flags are reserved against the memory budget before they are
+  allocated, and cache hits no longer copy them.
+- A VMDK grain table loaded by two threads at once is counted once in the
+  table cache.
+- Metadata-only results and the CSV report are written through a private
+  temporary file and a rename, so a symlink at the target is not followed;
+  reports are no longer deleted before the rename that replaces them.
+- CI installs the pinned 1.100.0 toolchain, and stale "0.0.2" strings and the
+  report schema `$id` were corrected.
+- CSV report cells whose first non-blank character is `=`, `+`, `-` or `@`
+  are neutralised too.
+- The published JSON Schema (`docs/report.schema.json`) now describes
+  `warnings[].count` and `stats.cleanup_failed`, which reports already
+  wrote, so a report with collapsed warnings or a failed cleanup validates.
+- `lazare scan --help` lists DOCX, XLSX, PPTX and ZIP under `--repair`, and
+  the user guide, README and reference pages were brought up to date with
+  the code.
+- **`--recover metadata` skipped deleted ZIP, DOCX, XLSX and PPTX files** on
+  NTFS, FAT and exFAT: a deleted record or directory entry was kept only when
+  its first bytes named one type, and those four share the ZIP header. Any
+  supported header now keeps it; the type is still decided from the content.
+  On the evaluation image 16 of 16 deleted files come back instead of 4.
+
+- **A deleted NTFS file above 64 MiB was dropped whatever `--max-size` said.**
+  A hard-coded 64 MiB limit on one data attribute made the whole entry
+  unsupported, and the only trace was "1 deleted metadata candidate(s) could
+  not be parsed". A fragmented 478 MiB MP4 could not be recovered with
+  `--recover metadata` for that reason.
+- **MP4: "tracks index samples but the file has no mdat box"** was reported
+  for a buffer cut inside `mdat` or `moof`, where the box exists but runs past
+  the end. The note is no longer wrong; a file without `moov` whose `mdat` is
+  cut is still rejected.
+- **Warnings, verbose lines and report notes no longer show internal record
+  numbers.** They name the method instead: "fragment recovery", "image
+  reassembly" and "index-guided reassembly". Warning codes such as
+  `FRAGMENT_TIME_LIMIT` are unchanged.
+- The `WORK_LIMIT` warning no longer has a run of spaces in the middle of its
+  message.
+- **`--recover free-stream` follows the run's limits and write path.** Files
+  it adds are now listed in `SHA256SUMS` with `--manifest`; it writes no more
+  than what is left of `--max-output` (an `OUTPUT_LIMIT` warning and exit 3
+  when results were left out); its scratch files stay in a hidden directory
+  inside `-o` instead of the system temporary directory; accepted files are
+  moved into place with the atomic, symlink-safe rename used by the normal
+  pass instead of being copied; and it no longer reports `fragments`, `images`
+  or `index` as skipped when those methods ran in the normal pass.
+- **A preview that crashes its decoder no longer stops the HTML report.** The
+  file is listed without a preview, as when a preview bound is reached.
+- `--recover free-stream` no longer adds the free-space stream to
+  `bytes_scanned`; the field again counts image bytes once and matches the
+  scanned regions.
+- Giving a directory as the image now fails with "'PATH' is a directory; give
+  a disk image file or a device" instead of a bare "Is a directory (os error
+  21)".
 - `--max-memory` now covers the memory a scan keeps outside its working
   buffers: the container index and read buffers, volume maps, the candidate
   list and carve results, crop repairs, NTFS history readers, image and
@@ -314,8 +663,133 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   root of a git checkout.
 - The generated option table in `docs/USAGE.md` shows the computed defaults of
   `--max-work-per-candidate` and `--spool-dir` instead of `off`.
+- ext4: a damaged extent tree whose entries overlap or go backwards no
+  longer makes the overwrite check of a deleted file repeat work without
+  limit; the overlapping entries are dropped, the map is reported
+  incomplete, and the check stops at the time budget or Ctrl-C (leaving the
+  overwrite state unknown).
+- ext4: a deleted file whose block map could only be partly read now ends
+  where its map does, instead of being padded with zeros to its declared
+  size.
+- ext4: a journal replay that stops at a log block the journal file's own
+  map does not reach, or that cannot be read, is now reported as only partly
+  replayed instead of complete.
+- XFS: free inodes of an allocation group whose inode tree or inode header
+  cannot be read are now counted as not scanned in the metadata statistics.
+- FAT12, FAT16 and FAT32: every copy of the allocation table is now read and
+  compared. A damaged first copy that still looked valid used to make live
+  files count as free space (and be carved as deleted with `--mode
+  unallocated`); when the copies disagree the volume is now kept with its
+  allocation unknown (`VOLUME_ALLOCATION_UNKNOWN`, exit 3, as for an
+  unusable NTFS or exFAT map), and the deleted files found in it carry an
+  unknown allocation state. A FAT12/16 volume whose first copy is no FAT now
+  falls back to the second, as FAT32 did. With FAT32 mirroring turned off,
+  the active copy is read.
+- exFAT: a volume whose allocation bitmap is too short for its clusters is
+  kept with its allocation unknown, as documented, instead of being dropped.
+- exFAT: the allocation bitmap and the directories are bounded by
+  `--max-memory` as a whole, not only one read at a time; a deleted-file
+  walk cuts a directory at that limit instead of failing.
+- NTFS deleted-file recovery: resident file data, and the pieces a
+  shadow-copy file is split into once mapped onto the volume, now count
+  against the limit on the pieces one scan keeps; a shadow-copy file cut
+  there is marked as truncated.
+- `regions[]`: where volumes overlap, a free row of one volume no longer
+  covers another volume's allocated bytes (reported as scanned although they
+  were not read).
+- `--recover index`: a SQLite page whose cells overlap is no longer taken
+  for a b-tree page, and the index records kept to place index pages are
+  capped (16 MiB, or a sixteenth of `--max-memory`); past the cap the
+  database is `suspect`.
+- `--recover index`: Ctrl-C and `--time-budget` now end planning and placing
+  within one step of a head (the SQLite placement, the MP4 index search, the
+  ZIP directory search and matching), and the `INDEX_REASSEMBLY` note names
+  a stop, a time-out, an unreadable sweep and too many matches apart.
+- `--recover index`: when the search for ZIP central directories runs out of
+  time, the ZIP heads that use what it found mark the run
+  `nondeterministic_stop: true`.
+- `--recover fragments`: a `--fragment-time-limit` reached while the joins
+  of a head are listed, or at the last JPEG head, now emits
+  `FRAGMENT_TIME_LIMIT` and sets `nondeterministic_stop`.
+- `--recover images` now shares `--fragment-time-limit` with fragment
+  recovery instead of starting the limit again, and reaching it there emits
+  `FRAGMENT_TIME_LIMIT` too.
+- A scan whose kept results filled `--max-memory` no longer ends without a
+  report: the kept results always leave room for the write buffer, and a
+  write buffer that still cannot be reserved is reported as
+  `OUTPUT_WRITE_FAILED` with the report written.
+- A cropped PNG or JPEG repair is rebuilt at write time with the same
+  validator limit it was made with, so it is no longer dropped as
+  `SOURCE_CHANGED` when memory is tight.
+- `--max-work-per-candidate` now also bounds the analysis and decode check
+  of each deleted file examined by `--recover metadata`; a file that reaches
+  it is skipped with a `WORK_LIMIT` warning (exit 3).
+- A repaired file that overlaps an unreadable region is now labelled
+  `suspect` with `validity_reason: failed_check:overlaps_unreadable_region`,
+  not `repaired`.
+- The results table and the closing summary no longer overflow (and abort
+  before the reports are written) when deleted-file rows declare huge sizes.
+- A `--time-budget` stop during `--recover metadata` now sets
+  `nondeterministic_stop: true`.
+- The `CANDIDATE_LIMIT` message of the carve stage now counts carved files,
+  says that the files carved in the last batch were discarded, and the
+  rejections of that batch are still counted.
+- The HTML review page's total preview read is now no more than
+  `--max-memory`, like its other bounds.
+- PDF decode validation honours free cross-reference entries: an object
+  freed by a newer revision is no longer taken from an older one, and a
+  `/Root` reference must name the generation the cross-reference holds.
+- Hybrid-reference PDFs are read with their classic trailer, so a valid
+  hybrid file whose cross-reference stream does not repeat `/Root` is no
+  longer suspect, and its `/Encrypt` entry is always seen.
+- PDF validation no longer reads an indirect reference such as `/Length 12 0
+  R` as the integer 12; such values are reported as unsupported.
+- A PDF cut inside a stream keeps its end at the last verifiable stream byte
+  instead of moving past it to a later `obj` in the padding.
+- RAR 5 headers with a variable-length integer that overflows 64 bits are
+  treated as malformed instead of being truncated.
+- A RAR 2.x archive whose next block header is damaged or cut short is
+  reported as incomplete instead of complete.
+- A SQLite stitch whose junction falls inside a page is accepted only when
+  the next page is also one the page walk parses.
+- PNG decode validation lists at most 16 bad-CRC chunks and counts the rest,
+  as the structural check does.
+- `--json` output (`info`, `image`, `image --hash-only`, `scan`, `verify`)
+  stays valid JSON when a path or name holds a control character or one that
+  reorders text: such characters are written as JSON `\uNNNN` escapes
+  instead of the terminal's `\xNN`/`\u{NNNN}` forms.
+- `lazare image --resume` refuses a resume state whose unreadable ranges
+  cover bytes the partial copy holds, or start past the checkpoint, instead
+  of skipping those bytes in the source comparison and marking them
+  unreadable in the map.
+- E01 `volume`/`data` sections are read from their declared payload: a short
+  section is refused instead of being read into the next section, and the
+  94-byte SMART layout's 32-bit sector count is read correctly.
+- An E01 that stores two different MD5 (or SHA-1) values no longer reports
+  one of them as matching when a later section repeats it.
+- `lazare image --map` fails before the copy when the map's directory is a
+  file or does not exist, instead of after the whole image was copied.
 
-### Security
+#### Removed
+
+- **Archived review harnesses and orphaned records.** `docs/guide.md`,
+  the `docs/*harness*.md` files, gate logs and baselines that nothing cites,
+  and six one-off scripts were removed; files in the evidence manifest stay.
+- **The committed `dist/` binaries.** The repository no longer keeps
+  prebuilt Linux and Windows binaries; the release assets are the only
+  binaries the project publishes. `scripts/check_dist.sh`, its gate step and
+  the CI steps that ran the committed binaries were removed, so a source
+  change no longer needs a binary rebuild commit. `dist/` is now a
+  git-ignored output directory of the release workflow. The old binaries
+  were later removed from the git history as well.
+- **Leftover one-off scripts.** The early prototypes, the lockbox
+  and full-benchmark runners, and probes that only frozen records cite were
+  removed; the git history keeps them.
+
+[Unreleased]: https://github.com/logosnexus/lazare/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/logosnexus/lazare/releases/tag/v0.1.0
+
+#### Security
 
 - A VMDK extent is checked after it is opened, so a symlink swapped in
   while the image opens cannot point it outside the descriptor's directory.
@@ -340,7 +814,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the disk below it by the same-device check.
 - New fuzz targets cover the `lazare verify` manifest and report reader and the `lazare image` resume state.
 
-### Documentation
+#### Documentation
 
 - README, FAQ, SECURITY, USAGE, LIMITATIONS and the technical report now
   match the code on optional reports, output locations, the `--recover`
@@ -360,380 +834,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--time-budget` takes whole seconds only; `--color always` gives colour and
   the banner in a pipe.
 - `docs/REPORTS.md` lists every join method the report schema allows.
-
-## [0.1.0] — 2026-12-18
-
-First public version, *Lazare, veni foras*.
-
-### Added
-
-- **Carving with validation** of JPEG, PNG, PDF, DOCX, XLSX and SQLite 3. Each
-  candidate is parsed (JPEG markers and scans, PNG chunks and CRC-32, PDF xref
-  and trailer, the ZIP directory and OOXML main part, the SQLite header and
-  page count) and labelled `verified`, `structural`, `suspect`, `partial` or
-  `repaired`. `--validate decode` adds full decoding.
-- **Filesystem awareness** for FAT12/16/32, exFAT and NTFS inside MBR, GPT or
-  superfloppy layouts: `--mode unallocated` (default) scans only free clusters,
-  with `allocated` and `raw` modes, partition selection, backup boot sectors
-  and `--free-stream` for one volume's free space.
-- **Inputs:** raw/dd, split raw, EnCase E01 segment sets, VHD (fixed and
-  dynamic), VMDK (flat and sparse), stdin and raw disk or volume devices on
-  Linux and Windows, all opened read-only.
-- **`lazare image`** copies a disk or image to raw or E01 with SHA-256 (and MD5
-  for E01) and a map of unreadable ranges.
-- **Reports:** JSON report (schema 2, with `--report-schema 1` for the older
-  shape) and its JSON Schema, CSV, a self-contained HTML review page,
-  `--manifest` SHA256SUMS, coded warnings and a coverage map.
-- **Opt-in depth:** `--repair` for truncated files, `--fragment-recovery` and
-  `--max-fragments` for split files, `--metadata` for deleted directory entries,
-  `--save-session` / `--resume` for header discovery.
-- **Operations:** parallel extent scanning, memory, output and time budgets,
-  cooperative Ctrl-C with a partial report, exit codes 0/1/2/3/4/130, and a
-  terminal UI that keeps stdout for machine output.
-- **Release tooling:** release archives for Linux (glibc, musl, ARM64), macOS
-  and Windows, a Debian package, `install.sh`, SHA-256 checksums and build
-  provenance attestations.
-- **Documentation:** README with banner and terminal recording; user guide,
-  reports reference, how it works, benchmark, limitations and FAQ under
-  `docs/`. `bench/render_docs.py` (gate G9) checks the generated option table
-  in `docs/USAGE.md` and the test count in `CONTRIBUTING.md`, and
-  `scripts/readme_assets.py` regenerates the images.
-
-### Changes during release preparation
-
-#### Added
-
-- **PPTX, MP4, ZIP and RAR carving.** PowerPoint packages (`.pptx`,
-  slide shows and templates) are carved like DOCX and XLSX. Plain ZIP
-  archives that are not Office packages (including JAR and EPUB) are carved
-  as `zip`; stored and deflated entries are checked with their CRC-32 and the
-  archive is `verified`, entries packed with other methods or encrypted keep
-  it `structural`. MP4, MOV, M4V and 3GP files are carved by walking their
-  top-level boxes from the `ftyp` box; every sample in the `moov` tables must
-  fall inside an `mdat` box and H.264/H.265 samples must split into whole NAL
-  units. Frames are not decoded, so an MP4 is never better than
-  `structural`. HEIC, AVIF and other still-image `ftyp` brands are skipped.
-  RAR 1.5–4.x and RAR 5 archives are carved by walking their block chains
-  with the header CRCs; stored, unencrypted files are checked with their
-  CRC-32 and a fully checked archive is `verified`. Archives with encrypted
-  headers are skipped. New fuzz target `archives_media`.
-- **RPM package.** Releases now also publish
-  `lazare-<version>-1.x86_64.rpm` for Fedora, RHEL and their rebuilds. It
-  carries the same static musl binary as the `.deb`, declares no
-  requirements, is listed in `SHA256SUMS` and attested; the release workflow
-  installs and runs it in Fedora and Rocky Linux 9 containers before
-  publishing.
-- **SBOM release asset.** Releases attach
-  `lazare-<version>.spdx.json`, the SPDX bill of materials of the build,
-  listed in `SHA256SUMS` and attested with the binaries.
-- **Release checks.** A tag is published only when the `ci`
-  workflow passed on that commit, and the x86_64 macOS binary is run under
-  Rosetta 2 before it is packaged.
-- **`--config FILE`**: options read from a TOML file. Keys are the long
-  option names without dashes, in one table per command (`[scan]`, `[info]`,
-  `[image]`) and optionally in a table per help section (`[scan.recovery]`);
-  global options come first. An option typed on the command line replaces the
-  file's value. Unknown keys, a key in the wrong section, a key set twice and
-  bad values are usage errors (exit 2) that name the file, key and line; the
-  same dependency checks apply as on the command line. `docs/examples/lazare.toml`
-  lists every option with its default. `toml_edit` (already in the tree) becomes a
-  direct dependency.
-- **`--recover ntfs-history` with `--history-sources logfile,usn,vss|all`** (opt-in, implies `--recover metadata`): on NTFS, recover deleted files whose `$MFT` record was reused
-  by a new file. Old record images are rebuilt from `$LogFile` (the image
-  logged when the record was freed, or the record replayed through its
-  logged operations), read from the `$MFT` of each Volume Shadow Copy
-  snapshot, and named from `$UsnJrnl` deletions. The new rows carry
-  `metadata_notes` such as `logfile_dealloc_image`, `logfile_replayed_image`,
-  `vss_snapshot_copy`, `mft_record_reused` and `usn_delete_seen`, are never
-  `verified`, and are counted in a `METADATA_HISTORY` warning
-  (`METADATA_HISTORY_LIMIT` and `METADATA_HISTORY_UNREADABLE` when a bound
-  was hit or a source could not be read). The report's `options` gains
-  `metadata_history`. A default scan, and `--recover metadata` alone, are unchanged.
-- **`ntfs_history` fuzz target** for the three new readers.
-- **`--recover index`** (experimental): puts back an MP4, ZIP, DOCX,
-  XLSX, PPTX or SQLite file split into any number of pieces by following its
-  own index (sample table, central directory, b-tree pages) through the
-  volume's free space. Results pass the usual deep validation; MP4 results are
-  `structural`, and a result more than one placement explains is `suspect`.
-  `join.method` gains `index_mp4_sample_table`, `index_zip_central_directory`
-  and `index_sqlite_btree`; `options.index_reassembly` is new. Off by default:
-  a scan without the flag is unchanged.
-- **`--recover images`** (experimental, turns on `--recover fragments` too)
-  reassembles JPEG and PNG files whose fragments are separated by other data,
-  choosing each next cluster by how well the picture continues across the
-  boundary and backtracking from dead ends. JPEG results are always `suspect`;
-  PNG results are written only when every chunk CRC matches. On synthetic
-  volumes it recovered 99 % of the JPEG and all PNG cases of a held-out set,
-  against about 9 % and 70 % for `--recover fragments` alone; 3 of the 1,330 joins made on the
-  development and held-out sets were wrong, all `suspect`. `join.method`
-  gains `jpeg_boundary_match` and `png_boundary_match`.
-- **`--recover fragments` joins every supported type**: DOCX, XLSX,
-  PPTX, ZIP, RAR, SQLite and MP4 now join JPEG, PNG and PDF. The ZIP family and
-  RAR end at their end record and are `verified` by the CRC-32 of every entry;
-  SQLite uses the length in its header and needs a b-tree or freelist trunk
-  page on both sides of the junction; MP4 is written as `structural` (never `verified`) and only
-  when the NAL units of video samples behind the junction check out. A second
-  stitch that also passes makes the first `suspect`, with `join_alternatives`.
-  Measured on the test fixtures, every cut of a ZIP, DOCX, XLSX or PPTX with
-  stored or deflated entries and of a RAR with stored entries is stitched
-  exactly, as are 97 % of the cuts of a SQLite database made of b-tree pages
-  and 71 to 85 % of those of an MP4. No stitch was wrong, and none was written
-  when a cluster of the tail was missing.
-- **`join.method`** in the report gains `sqlite_page_walk` and `mp4_nal_walk`
-  (the schema lists the three methods).
-- **`--recover metadata` recovers deleted files up to `--max-size`**. A deleted
-  NTFS, FAT or exFAT file is read through its run list or cluster chain up to
-  the smallest of `--max-size`, the memory left under `--max-memory` and
-  `--max-output`. A file larger than that keeps its first bytes as a `partial`
-  row (`validity_reason: truncated_by_limits`, `size` = the declared size,
-  `carved_size` = the bytes written) instead of being dropped, whatever
-  `--max-truncated-size` says: that limit is for a file truncated in the
-  image itself, and with the defaults (`--max-size 64M`,
-  `--max-truncated-size 16M`) it would otherwise drop every clipped video or
-  archive.
-- **`METADATA_TRUNCATED_BY_LIMITS` warning.** It names each clipped deleted
-  file (name and MFT record or directory-entry offset), the size it declares
-  and the flag to raise. At most 32 are listed per code; the `METADATA`
-  summary counts every one. It is in the exit-3 set because evidence was cut.
-- **`PARTIAL_AT_EXTENT_END` warning.** When a partial carve ran to the end of
-  its free extent, which is how a file split into fragments ends, the report
-  suggests `--recover metadata`. It is informational and does not change the exit code.
-  It is not emitted with `--recover metadata`, with `--mode raw` or without a
-  detected volume.
-- **Cross-reference notes.** A `--recover metadata` row that extends a carved prefix at
-  the same offset carries `extends_seq_N` in `metadata_notes`; the carved row
-  gains `extended_by_seq_M`. Neither row is rewritten.
-- **Outputs on the device being recovered are refused.** When the input is a
-  device, `scan` and `image` stop before writing if the output directory, a
-  report, the session, the log, the image or the map would land on the same
-  disk area: the device itself, one of its partitions, or a volume built on
-  it. `--allow-same-device` overrides the check.
-- Fuzz targets for exFAT directory entries, HTML preview decoding, `--resume`
-  session files and `--config` files; the CI fuzz job runs them with the
-  existing targets.
-- `lazare info` and `lazare image` accept `-q`, `-v` and `--log-file`, like
-  `scan`. A log file that names the source, the image or map being written, or
-  a path on the device being read (without `--allow-same-device`) is refused
-  before anything is opened.
-
-#### Changed
-
-- **The default `--types` now also covers `pptx`, `mp4`, `zip` and `rar`**
-  (every supported type is now the default). `--types` narrows the set
-  as before; `--types zip` never carves an Office package.
-- A JPEG or PNG inside a complete ZIP, PPTX, RAR or MP4 is now suppressed as
-  nested by default, as it already was inside DOCX and XLSX; `--keep-nested`
-  keeps it.
-- `--repair` rebuilds the directory of a cut PPTX or ZIP like DOCX and XLSX.
-  MP4 and RAR repair is not supported: their candidates stay `partial`.
-- **Library:** `ScanOptions::default()` now leaves fragment recovery off,
-  matching `lazare scan` without `--fragment-recovery`.
-- Sizes such as `--max-memory` are parsed exactly; a value above
-  18446744073709551615 bytes is an error instead of meaning "no limit".
-- CSV report cells that start with `=`, `+`, `-`, `@`, a tab or a carriage
-  return get a leading `'` so spreadsheets do not run them as formulas.
-- The panic and write-failure injection hooks (`LAZARE_TEST_PANIC_AT_OFFSET`,
-  `LAZARE_TEST_WRITE_FAIL_*`) are no longer in release builds; they need the
-  `test-hooks` feature.
-- The JSON, CSV and HTML reports follow `--sync`: they are flushed before
-  their rename and the report directory after it, unless `--sync none`. **Library:** new `write_json_with_sync` and
-  `write_csv_with_sync`.
-- Under a tight `--max-memory`, fragment-recovery gap flags for nearby fragment heads are
-  computed once and shared instead of re-read for every head.
-- **Internal:** `src/scan.rs` was split into one submodule per scan stage
-  (`src/scan/`). Nothing a user or a library caller sees changed: options,
-  output, reports, exit codes and the `lazare::scan::` paths are the same.
-- **Library:** `image::fuzz_support`, `scan::fuzz_fragment_join` and
-  `scan::fuzz_png_crc_oracle` are only built with the new `fuzzing` feature
-  (or in tests), so release binaries no longer contain them.
-- The crates.io package holds only the sources (76 files instead of 549
-  files and 28.9 MB), and `lazare-winio` is publishable.
-- **Internal:** CI jobs have time limits and cancel superseded runs, actions
-  are pinned by commit, the toolchain is read from `rust-toolchain.toml`
-  only, fuzzing runs in its own workflow with a cached corpus, and
-  Dependabot proposes weekly updates.
-- `sha2` and `md-5` move to 0.11 together; the minimum supported Rust
-  version rises from 1.85 to 1.88, which `sha2` 0.11.1 and later require.
-- The pinned build toolchain moves from Rust 1.100.0 to 1.100.1.
-- GitHub Actions, `windows-sys` 0.101 and patch releases of `anyhow`,
-  `clap`, `serde` and others updated by Dependabot.
-- **The `scan` options are grouped and renamed.** `lazare scan --help`
-  now lists them in sections that follow a scan: Input, Volumes, Find, Keep,
-  Recovery, Output, Reports, Limits, Display. The six opt-in analyses become
-  values of one option, `--recover metadata,ntfs-history,fragments,images,index,free-stream`
-  (comma-separated or repeated), and each tuning option carries its method's
-  name. The old spellings still work for this release and print a
-  `DEPRECATED_OPTION` warning naming the new one:
-
-  | Old name | Now |
-  |---|---|
-  | `--metadata` | `--recover metadata` |
-  | `--metadata-history X` | `--recover ntfs-history --history-sources X` |
-  | `--fragment-recovery` | `--recover fragments` |
-  | `--image-reassembly` | `--recover images` |
-  | `--index-reassembly` | `--recover index` |
-  | `--free-stream` | `--recover free-stream` |
-  | `--max-gap` | `--fragment-max-gap` |
-  | `--max-frag-candidates` | `--fragment-max-candidates` |
-  | `--frag-time-limit MS` | `--fragment-time-limit DURATION` (`250ms`, `5s`) |
-  | `--max-fragments` | `--fragment-max-pieces` |
-  | `--max-regions` | `--report-max-regions` |
-  | `--case-id` | `--case-number` (as in `lazare image`) |
-  | `--max-decode-bytes` | `--max-validator-memory` |
-  | `--include-gaps`, `--repair-rescore` | dropped: they restated the default |
-
-- **Options that depend on each other are checked before the scan starts.** A
-  `--fragment-*` or `--history-sources` option without its method, a method that
-  needs the filesystem with `--no-fs`, or one that works on free space with
-  `--mode allocated` is now a usage error (exit 2) with one line naming both
-  options. Before, they exited 1, a `--fragment-*` option given at its
-  default value passed without the method, and `--index-reassembly` with
-  `--no-fs` was not checked.
-- **`--time-budget` takes a unit** (`90s`, `15m`, `2h`; a bare number is still
-  seconds), like `--fragment-time-limit`.
-- **Shared options read the same everywhere.** `info`, `scan` and `image` take
-  the same input options (`--input-format`, `--allow-external-extents`,
-  `--vhd-sector-bitmap`, `--max-stdin-bytes`, `--spool-dir`) with the same help,
-  `--no-banner` is a global option like `--color`, `info --partition` accepts
-  `all`, `largest` or a number as `scan` does, and `--no-color` is hidden from
-  the help (it still works; `--color never` is the documented form). Help text no
-  longer cites internal review or decision ids.
-- The report's `options` object and the JSON schema are unchanged.
-
-- **`METADATA_MEMORY_LIMIT` now means one entry was shortened by
-  `--max-memory`.** It no longer stops the pass: the cumulative byte total
-  that did so measured nothing, because each entry is freed before the next
-  is read.
-- **`TRUNCATED_TOO_LARGE` from the metadata pass names the deleted file.** It
-  is raised only for a deleted file that is truncated in the image, never for
-  one that the limits above clipped. The file is no longer also counted in
-  `METADATA_PARSE_FAILED`.
-- **`join.method` is no longer a single value in `docs/report.schema.json`.**
-  It was the constant `png_chunk_crc`; it is now one of `png_chunk_crc`,
-  `sqlite_page_walk` and `mp4_nal_walk`. A report with a SQLite or MP4 stitch
-  does not validate against the earlier schema, so a consumer that checks
-  reports with that schema needs the new one.
-- **FAT32 and exFAT entries larger than `--max-size`** were skipped unread and
-  without a warning (exit 0). They are now read up to the bound and reported
-  as clipped, so with the default limits such a file costs a read of up to
-  64 MiB and the run exits 3.
-- **Deleted files that start alike are not duplicates when clipped.** A
-  clipped entry is identified by its prefix hash and declared size, so a long
-  file no longer disappears behind a short one with the same first bytes.
-- **`--verified-only` also withholds fragment-recovery stitches** that are not `verified`
-  (every MP4 stitch and every `suspect` one) and counts them in
-  `skipped_verified_only`.
-- **Library API:** `FileType::supports_fragment_join` is true for every type.
-- **Library API:** `lazare::fs::MetadataLimits` loses `max_bytes`, `max_size`,
-  `max_data_bytes`, `max_total_bytes` and `max_memory` and gains
-  `max_entry_bytes`.
-- **A file built from joined fragments has `source: "joined"`** in the JSON
-  report instead of the internal name `bgc`. The schema now lists the four
-  values (`carve`, `joined`, `metadata`, `free-stream`) and says what each
-  means.
-- The technical report no longer refers to internal record numbers.
-- **Summaries of opt-in methods are notes, not warnings.** `FREE_STREAM`,
-  `INDEX_REASSEMBLY`, `METADATA` and `METADATA_HISTORY` are printed as
-  `note[CODE]`, shown without the warning border in the HTML report, and carry
-  `"severity": "info"` in `warnings[]`. They never changed the exit code and
-  still do not.
-- LIMITATIONS.md states which E01 checks were run with libewf: `ewfacquire`
-  single and multi-segment sets read back with the source SHA-256, and
-  `ewfverify` accepts the E01 that `lazare image` writes. EnCase and FTK
-  Imager are still untested.
-- A scan of an image that holds no filesystem and no partition table now exits
-  0 with the note `NO_FILESYSTEM_FOUND` instead of exit 3 with
-  `FS_DETECTION_FAILED`; the whole image is scanned either way. A damaged
-  supported volume, or a recognised filesystem Lazare does not parse
-  (ext2/3/4, XFS, Btrfs, HFS+, APFS, ReFS, ISO 9660, LUKS, BitLocker), still
-  warns `FS_DETECTION_FAILED` with exit 3, and the message names what was
-  found.
-- `cargo-deny` now fails on an unmaintained advisory against any dependency,
-  direct or transitive (it only reported them before). No current dependency
-  has one. DEPENDENCIES.md notes that `jpeg-decoder` is in maintenance mode
-  upstream and how it is contained.
-
-#### Deprecated
-
-- `--max-candidates 0` and `--max-validator-memory 0`, which mean the default
-  limit rather than unlimited, now print a `DEPRECATED_OPTION` warning; leave
-  the option out instead.
-
-#### Fixed
-
-- A VHD block allocation table, a VMDK embedded descriptor and VMDK grain
-  directories are charged to `--max-memory` before they are read; crafted
-  headers could make `info` or `scan` abort on a gigabyte allocation.
-- Fragment-recovery gap flags are reserved against the memory budget before they are
-  allocated, and cache hits no longer copy them.
-- A VMDK grain table loaded by two threads at once is counted once in the
-  table cache.
-- Metadata-only results and the CSV report are written through a private
-  temporary file and a rename, so a symlink at the target is not followed;
-  reports are no longer deleted before the rename that replaces them.
-- CI installs the pinned 1.100.0 toolchain, and stale "0.0.2" strings and the
-  report schema `$id` were corrected.
-- CSV report cells whose first non-blank character is `=`, `+`, `-` or `@`
-  are neutralised too.
-- The published JSON Schema (`docs/report.schema.json`) now describes
-  `warnings[].count` and `stats.cleanup_failed`, which reports already
-  wrote, so a report with collapsed warnings or a failed cleanup validates.
-- `lazare scan --help` lists DOCX, XLSX, PPTX and ZIP under `--repair`, and
-  the user guide, README and reference pages were brought up to date with
-  the code.
-- **`--recover metadata` skipped deleted ZIP, DOCX, XLSX and PPTX files** on
-  NTFS, FAT and exFAT: a deleted record or directory entry was kept only when
-  its first bytes named one type, and those four share the ZIP header. Any
-  supported header now keeps it; the type is still decided from the content.
-  On the evaluation image 16 of 16 deleted files come back instead of 4.
-
-- **A deleted NTFS file above 64 MiB was dropped whatever `--max-size` said.**
-  A hard-coded 64 MiB limit on one data attribute made the whole entry
-  unsupported, and the only trace was "1 deleted metadata candidate(s) could
-  not be parsed". A fragmented 478 MiB MP4 could not be recovered with
-  `--recover metadata` for that reason.
-- **MP4: "tracks index samples but the file has no mdat box"** was reported
-  for a buffer cut inside `mdat` or `moof`, where the box exists but runs past
-  the end. The note is no longer wrong; a file without `moov` whose `mdat` is
-  cut is still rejected.
-- **Warnings, verbose lines and report notes no longer show internal record
-  numbers.** They name the method instead: "fragment recovery", "image
-  reassembly" and "index-guided reassembly". Warning codes such as
-  `FRAGMENT_TIME_LIMIT` are unchanged.
-- The `WORK_LIMIT` warning no longer has a run of spaces in the middle of its
-  message.
-- **`--recover free-stream` follows the run's limits and write path.** Files
-  it adds are now listed in `SHA256SUMS` with `--manifest`; it writes no more
-  than what is left of `--max-output` (an `OUTPUT_LIMIT` warning and exit 3
-  when results were left out); its scratch files stay in a hidden directory
-  inside `-o` instead of the system temporary directory; accepted files are
-  moved into place with the atomic, symlink-safe rename used by the normal
-  pass instead of being copied; and it no longer reports `fragments`, `images`
-  or `index` as skipped when those methods ran in the normal pass.
-- **A preview that crashes its decoder no longer stops the HTML report.** The
-  file is listed without a preview, as when a preview bound is reached.
-- `--recover free-stream` no longer adds the free-space stream to
-  `bytes_scanned`; the field again counts image bytes once and matches the
-  scanned regions.
-- Giving a directory as the image now fails with "'PATH' is a directory; give
-  a disk image file or a device" instead of a bare "Is a directory (os error
-  21)".
-
-#### Removed
-
-- **Archived review harnesses and orphaned records.** `docs/guide.md`,
-  the `docs/*harness*.md` files, gate logs and baselines that nothing cites,
-  and six one-off scripts were removed; files in the evidence manifest stay.
-- **The committed `dist/` binaries.** The repository no longer keeps
-  prebuilt Linux and Windows binaries; the release assets are the only
-  binaries the project publishes. `scripts/check_dist.sh`, its gate step and
-  the CI steps that ran the committed binaries were removed, so a source
-  change no longer needs a binary rebuild commit. `dist/` is now a
-  git-ignored output directory of the release workflow. The old binaries
-  were later removed from the git history as well.
-- **Leftover one-off scripts.** The early prototypes, the lockbox
-  and full-benchmark runners, and probes that only frozen records cite were
-  removed; the git history keeps them.
-
-[Unreleased]: https://github.com/logosnexus/lazare/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/logosnexus/lazare/releases/tag/v0.1.0
+- Limitations: a cut-short ext4 journal map and an incomplete file map are
+  described; a stale ext backup group descriptor's inode table is searched
+  only as far as it says it was used.
+- How it works, usage and limitations: FAT copies are compared and copies
+  that disagree leave the allocation unknown; an exFAT bitmap or directory
+  counts as one read against `--max-memory`; report: which row keeps the
+  bytes of overlapping volumes.
+- `docs/LIMITATIONS.md` says how the PNG chunk-CRC probes are bounded and
+  that `--fragment-time-limit` covers fragment recovery and image reassembly
+  together.
+- `docs/LIMITATIONS.md` says that `--max-work-per-candidate` applies to
+  `--recover metadata` too.
+- `docs/HOW_IT_WORKS.md`: the PDF score adds 10 once when objects are
+  present, not per object; when a RAR 2.x archive counts as complete; the
+  SQLite in-page junction rule. `docs/LIMITATIONS.md`: when a RAR 2.x
+  archive counts as complete.
+- `docs/REPORTS.md`: `VOLUME_UNSUPPORTED` means a partition `--no-gaps` kept
+  out of the scan; `FS_DETECTION_FAILED` is the raw-fallback warning.
+- `docs/examples/lazare.toml`: the default of `max-work-per-candidate` is 8
+  × `max-size` (512M at the default), at least 256M.
+- The benchmark documents list every corpus prerequisite (`exiftool`,
+  ImageMagick `convert`, `numpy`, `Pillow`) and what `--allow-missing-tools`
+  does.

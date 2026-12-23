@@ -923,13 +923,30 @@ def case_x18(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:
     res = run_lazare(lazare, img, work, ["--mode", "raw", "--no-fs", "--types", "png", "--min-score", "0"])
     if res.proc.returncode != 0:
         return f"raw mode exit {res.proc.returncode}: {res.stderr.strip()[:200]}"
-    # Also test auto-detect (no --no-fs, no --input-format raw) - should not fail as VHD
+    # D-785: also the auto-detecting run (no --mode, no --no-fs, no
+    # --input-format): the container and filesystem detection must not take
+    # the bytes for a VHD and must still find the PNG.
     out2 = work / "auto"
     out2.mkdir()
-    res2 = run_cmd([str(lazare), "scan", str(img), "-o", str(out2), "--mode", "raw", "--no-fs", "--types", "png", "--min-score", "0", "--quiet", "--json-report", str(out2 / "report.json")], timeout=60)
+    report2 = out2 / "report.json"
+    res2 = run_cmd(auto_x18_args(lazare, img, out2, report2), timeout=60)
     if res2.proc.returncode != 0:
-        return f"auto/raw scan exit {res2.proc.returncode}: {res2.stderr.strip()[:200]}"
+        return f"auto-detect scan exit {res2.proc.returncode}: {res2.stderr.strip()[:200]}"
+    try:
+        doc = json.loads(report2.read_text())
+    except (OSError, ValueError) as exc:
+        return f"auto-detect scan wrote no report: {exc}"
+    if (doc.get("input") or {}).get("format") != "raw":
+        return f"auto-detect scan read the image as {(doc.get('input') or {}).get('format')!r}, not raw"
+    if not any(f.get("type") == "png" for f in doc.get("files", [])):
+        return "auto-detect scan did not find the PNG"
     return ""
+
+
+def auto_x18_args(lazare: Path, img: Path, out: Path, report: Path) -> list[str]:
+    """D-785: the X18 run that leaves every detection to Lazare."""
+    return [str(lazare), "scan", str(img), "-o", str(out), "--types", "png", "--min-score", "0",
+            "--min-size", "1", "--quiet", "--json-report", str(report)]
 
 
 def case_x24(lazare: Path, work: Path, corpus: Path, ntfs: Path | None) -> str:

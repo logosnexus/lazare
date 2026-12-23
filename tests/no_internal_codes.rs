@@ -252,6 +252,11 @@ const DEVELOPER_DOCS: &[&str] = &[
 /// transient file such as a working review left at the root does not fail
 /// the check; outside one (a source package, git missing) it is the
 /// directory listing.
+///
+/// D-784: whether `root` is a checkout is decided by its `.git` entry, not by
+/// whether git listed anything: git failing in a checkout is an error of the
+/// test, not a reason to check another set of files, and a checkout that
+/// tracks no document lists none.
 fn markdown_documents(root: &Path) -> Vec<String> {
     let in_scope = |name: &str| {
         let Some(stem) = name.strip_suffix(".md") else {
@@ -260,22 +265,31 @@ fn markdown_documents(root: &Path) -> Vec<String> {
         let stem = stem.strip_prefix("docs/").unwrap_or(stem);
         !stem.is_empty() && !stem.contains('/')
     };
-    let tracked = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "--", "*.md"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .split('\0')
-                .filter(|name| in_scope(name) && root.join(name).is_file())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut found = if tracked.is_empty() {
+    let checkout = root.join(".git").exists();
+    let tracked = if checkout {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z", "--", "*.md"])
+            .output()
+            .ok()
+            .map(|out| {
+                assert!(
+                    out.status.success(),
+                    "git ls-files failed in the checkout {}: {}",
+                    root.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter(|name| in_scope(name) && root.join(name).is_file())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+    } else {
+        None
+    };
+    let mut found = tracked.unwrap_or_else(|| {
         let mut listed = Vec::new();
         for dir in ["", "docs"] {
             let Ok(entries) = fs::read_dir(root.join(dir)) else {
@@ -294,9 +308,7 @@ fn markdown_documents(root: &Path) -> Vec<String> {
             }
         }
         listed
-    } else {
-        tracked
-    };
+    });
     found.sort();
     found
 }
@@ -306,6 +318,8 @@ fn markdown_documents(root: &Path) -> Vec<String> {
 #[test]
 fn d574_every_document_is_a_user_or_developer_document() {
     let found = markdown_documents(&root());
+    // D-784: an empty list would check nothing.
+    assert!(found.iter().any(|doc| doc == "README.md"), "{found:?}");
     let mut problems = Vec::new();
     for doc in &found {
         let user = USER_DOCS.contains(&doc.as_str());
@@ -359,8 +373,19 @@ fn d678_document_list_follows_git_and_falls_back_to_the_directory() {
             assert!(status.success(), "git {args:?}");
         };
         git(&["init", "-q"]);
+        // D-784: a checkout that tracks nothing yet lists nothing; it does not
+        // fall back to the directory.
+        assert!(markdown_documents(&dir).is_empty(), "empty checkout");
         git(&["add", "A.md", "docs/B.md", "docs/deep/C.md"]);
         assert_eq!(markdown_documents(&dir), ["A.md", "docs/B.md"], "in git");
+    }
+    // D-784: git failing in a checkout (here a broken `.git`) is an error,
+    // not the directory listing.
+    let _ = fs::remove_dir_all(dir.join(".git"));
+    fs::write(dir.join(".git"), "gitdir: /nonexistent/lazare-d784\n").unwrap();
+    if git_works {
+        let listed = std::panic::catch_unwind(|| markdown_documents(&dir));
+        assert!(listed.is_err(), "a failing git was taken for an empty list");
     }
     fs::remove_dir_all(&dir).unwrap();
 }

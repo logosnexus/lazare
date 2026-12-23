@@ -1015,15 +1015,10 @@ fn subtract_extents(base: Extent, covered: &[Extent]) -> Vec<Extent> {
     parts
 }
 
-fn flatten_regions(
-    mut tagged: Vec<TaggedRegion>,
-    image_len: u64,
-    whole_image_scanned: bool,
-) -> Vec<Region> {
-    // Lower priority wins when malformed partition metadata overlaps.
-    // D-172: on a tie the allocated row wins, so a free row never claims
-    // bytes another volume allocates.
-    tagged.sort_by_key(|r| (r.extent.offset, r.kind == RegionKind::Free));
+/// Flatten rows of one priority class: where they overlap, the row that
+/// starts first keeps the bytes.
+fn sweep_regions(mut tagged: Vec<TaggedRegion>) -> Vec<Region> {
+    tagged.sort_by_key(|r| r.extent.offset);
     let mut covered_end = 0u64;
     let mut out = Vec::with_capacity(tagged.len());
     for item in tagged {
@@ -1047,6 +1042,77 @@ fn flatten_regions(
             summarized: false,
         });
         covered_end = end;
+    }
+    out
+}
+
+/// D-704: which rows keep overlapping bytes, lowest first. A volume's
+/// allocated bytes are never free for another volume (the scan plan
+/// subtracts them, `scan::plan_extents`), and a volume's free bytes are read
+/// whatever unsupported partition or gap they also lie in.
+fn region_priority(kind: RegionKind) -> u8 {
+    match kind {
+        RegionKind::Allocated => 0,
+        RegionKind::Free => 1,
+        RegionKind::Gap | RegionKind::Unsupported | RegionKind::Mixed => 2,
+    }
+}
+
+/// The parts of `rows` (sorted, non-overlapping) outside `kept` (sorted,
+/// non-overlapping), in order.
+fn outside_kept(rows: Vec<Region>, kept: &[Region]) -> Vec<Region> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut next = 0usize;
+    for row in rows {
+        while kept.get(next).is_some_and(|k| k.end() <= row.offset) {
+            next += 1;
+        }
+        let mut cursor = row.offset;
+        let mut index = next;
+        while let Some(k) = kept.get(index).filter(|k| k.offset < row.end()) {
+            if k.offset > cursor {
+                out.push(Region {
+                    offset: cursor,
+                    len: k.offset - cursor,
+                    ..row.clone()
+                });
+            }
+            cursor = cursor.max(k.end());
+            index += 1;
+        }
+        if cursor < row.end() {
+            out.push(Region {
+                offset: cursor,
+                len: row.end() - cursor,
+                ..row
+            });
+        }
+    }
+    out
+}
+
+fn flatten_regions(
+    tagged: Vec<TaggedRegion>,
+    image_len: u64,
+    whole_image_scanned: bool,
+) -> Vec<Region> {
+    // Where malformed partition metadata makes rows overlap, the row of the
+    // lower `region_priority` keeps the bytes, and within one priority the
+    // row that starts first. D-704 (review 2026-12-23, N13): D-172 broke
+    // ties only at an equal start, so a free row of one volume covered a
+    // later volume's boot sector and metadata and was reported as scanned
+    // although the plan leaves those bytes out.
+    let mut tiers: [Vec<TaggedRegion>; 3] = Default::default();
+    for row in tagged {
+        if let Some(tier) = tiers.get_mut(usize::from(region_priority(row.kind))) {
+            tier.push(row);
+        }
+    }
+    let mut out: Vec<Region> = Vec::new();
+    for tier in tiers {
+        let rows = outside_kept(sweep_regions(tier), &out);
+        out.extend(rows);
+        out.sort_by_key(|r| r.offset);
     }
 
     // Any hole in the metadata is still image bytes. Mark it unscanned unless
@@ -2348,9 +2414,9 @@ mod tests {
         image_len: u64,
         whole_image_scanned: bool,
     ) -> Vec<Region> {
-        // D-172: on a tie the allocated row wins, so a free row never claims
+        // D-172/D-704: rows in priority order, so a free row never claims
         // bytes another volume allocates.
-        tagged.sort_by_key(|r| (r.extent.offset, r.kind == RegionKind::Free));
+        tagged.sort_by_key(|r| (region_priority(r.kind), r.extent.offset));
         let mut covered: Vec<Extent> = Vec::new();
         let mut out = Vec::new();
         for item in tagged {
@@ -2452,17 +2518,26 @@ mod tests {
         #[test]
         fn flatten_matches_the_quadratic_oracle(
             raw in prop::collection::vec(
-                (0u64..1_200, 1u64..300, any::<bool>(), any::<bool>(),
+                (0u64..1_200, 1u64..300, 0u8..4, any::<bool>(),
                  prop::option::of(0usize..4)),
                 0..120,
             ),
             image_len in 0u64..2_000,
             whole in any::<bool>(),
         ) {
+            // D-704: every kind of row, so the priorities between them are
+            // checked against the oracle too.
             let tagged: Vec<TaggedRegion> = raw
                 .into_iter()
-                .map(|(offset, len, free, scanned, partition_index)| {
-                    tagged_region(offset, len, free, scanned, partition_index)
+                .map(|(offset, len, kind, scanned, partition_index)| {
+                    let mut row = tagged_region(offset, len, kind == 0, scanned, partition_index);
+                    row.kind = match kind {
+                        0 => RegionKind::Free,
+                        1 => RegionKind::Allocated,
+                        2 => RegionKind::Gap,
+                        _ => RegionKind::Unsupported,
+                    };
+                    row
                 })
                 .collect();
             prop_assert_eq!(

@@ -529,7 +529,10 @@ probes and join attempts. Reaching it emits `FRAGMENT_CANDIDATE_LIMIT` and exits
 allowance of the same size, counted apart so that clean PNGs do not use up the
 joins' units; reaching it emits the same warning. `--fragment-time-limit` is a wall-clock safety net; reaching
 it emits `FRAGMENT_TIME_LIMIT`, sets `nondeterministic_stop: true`, and also
-exits 3. Both paths write a partial report. Every probe and join is inside the
+exits 3. It is reached as well when it ends the search for a head's joins
+before any join is tried, and it is one limit for fragment recovery and
+`--recover images` together (image reassembly stopped by it also emits
+`IMAGE_REASSEMBLY_LIMIT`). Both paths write a partial report. Every probe and join is inside the
 panic boundary and the validator memory and work budgets.
 
 A cost bound limits the stage without changing a single join. The footer index
@@ -877,8 +880,11 @@ added.
 creates scanner work. A supported volume contributes its merged free extents
 and the allocated complement inside that volume; gaps and unsupported
 partitions contribute their own extents. The rows are sorted, disjoint and
-cover the whole logical image. Holes left by malformed partition metadata are
-filled with unscanned gap rows. `info --json` uses the same builder, so a
+cover the whole logical image. Where malformed partition metadata makes
+volumes overlap, a volume's allocated row keeps the shared bytes, then a free
+row, then a gap or unsupported partition, so a free row never claims bytes
+another volume allocates (the scan plan leaves those out too). Holes left by
+malformed partition metadata are filled with unscanned gap rows. `info --json` uses the same builder, so a
 standalone FAT32 volume reports its real free extents rather than the whole
 volume.
 

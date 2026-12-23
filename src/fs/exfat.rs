@@ -316,6 +316,12 @@ fn read_clusters(
             .checked_mul(geom.cluster_size)
             .and_then(|bytes| usize::try_from(bytes).ok())
             .context("exFAT: directory run too large")?;
+        // D-702: the runs accumulate in one buffer, so the buffer, not each
+        // read, is what `--max-memory` bounds.
+        ctx.reads.check_read(
+            "an exFAT directory or allocation bitmap",
+            (out.len() as u64).saturating_add(bytes as u64),
+        )?;
         out.extend_from_slice(&ctx.read_vec(phys, bytes)?);
         if take < run {
             break;
@@ -393,13 +399,26 @@ fn read_bitmap(
     root: &RootInfo,
 ) -> Result<std::result::Result<Vec<u8>, String>> {
     let needed = geom.declared_clusters.div_ceil(8);
-    if root.bitmap_len < needed || root.bitmap_len > MAX_BITMAP_BYTES {
+    // D-701: a map too short for the clusters says nothing about the ones it
+    // leaves out, but the volume and its directories are still there: keep
+    // the volume with allocation unknown, as for a short NTFS `$Bitmap`.
+    if root.bitmap_len < needed {
+        return Ok(Err(format!(
+            "the allocation bitmap is too short ({} bytes, {needed} required for {} clusters)",
+            root.bitmap_len, geom.declared_clusters
+        )));
+    }
+    if root.bitmap_len > MAX_BITMAP_BYTES {
         bail!(
             "exFAT: allocation bitmap length {} does not fit {} clusters",
             root.bitmap_len,
             geom.declared_clusters
         );
     }
+    // D-702: the map is read into one buffer, run by run; refuse it whole
+    // when it is larger than `--max-memory` leaves for one metadata read.
+    ctx.reads
+        .check_read("the exFAT allocation bitmap", root.bitmap_len)?;
     let max_clusters = root.bitmap_len.div_ceil(geom.cluster_size);
     let mut clusters = cluster_list(
         geom,
@@ -709,7 +728,15 @@ impl Walker<'_, '_> {
         let max_clusters = (MAX_DIR_BYTES / self.geom.cluster_size).max(1);
         let clusters = cluster_list(self.geom, &mut self.fat, dir.object, max_clusters)?;
         let budget = self.limits.max_work_bytes.saturating_sub(self.work);
-        let bytes = read_clusters(self.ctx, self.geom, &clusters, budget.min(MAX_DIR_BYTES))?;
+        // D-702: one directory's buffer also stays within what `--max-memory`
+        // leaves for one metadata read; a longer directory is cut there, as
+        // at the work budget, instead of failing the whole pass.
+        let memory = match self.ctx.reads.max_read_bytes {
+            0 => u64::MAX,
+            cap => cap,
+        };
+        let limit = budget.min(MAX_DIR_BYTES).min(memory);
+        let bytes = read_clusters(self.ctx, self.geom, &clusters, limit)?;
         self.work = self.work.saturating_add(bytes.len() as u64);
         let per_cluster = usize::try_from(self.geom.cluster_size)
             .unwrap_or(usize::MAX)

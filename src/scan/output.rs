@@ -292,7 +292,7 @@ pub(super) fn validity_reason_code_raw(
     }
 }
 
-fn build_carved_file(
+pub(super) fn build_carved_file(
     seq: u64,
     data: &CarvedData,
     rel_path: String,
@@ -607,10 +607,11 @@ fn stage_output(
     // D-310: a crop repair is rebuilt here, under the pool, instead of being
     // held from carving to writing. The guard covers the prefix and the
     // rebuilt bytes until the file is written.
-    let (_crop_guard, replacement) = if data.crop_repair {
+    let (_crop_guard, replacement) = if let Some(limits) = data.crop_repair {
         // D-340: a stop while waiting for the memory skips this file; the
         // write loop then ends at its next stop check.
-        let Some((guard, bytes)) = rebuild_crop_repair(source, data, (opts, stop), budget)? else {
+        let Some((guard, bytes)) = rebuild_crop_repair(source, data, (limits, stop), budget)?
+        else {
             return Ok(None);
         };
         (Some(guard), Some(bytes))
@@ -659,10 +660,15 @@ fn stage_output(
 /// built it (same kind, bytes and validator limits). A source that changed
 /// since carving yields other bytes or none; the digest check that follows
 /// reports it as `SOURCE_CHANGED`.
-fn rebuild_crop_repair<'b>(
+///
+/// D-741 (review N16): `limits` are the ones the carve stage recorded. The
+/// pool left at write time is smaller (the kept records are pinned), and a
+/// rebuild under a smaller validator limit could give other bytes and be
+/// reported as a changed source although nothing changed.
+pub(super) fn rebuild_crop_repair<'b>(
     source: &dyn ImageSource,
     data: &CarvedData,
-    (opts, stop): (&ScanOptions, &Stop),
+    (limits, stop): (ValidationLimits, &Stop),
     budget: &'b MemoryBudget,
 ) -> Result<Option<(BudgetGuard<'b>, Vec<u8>)>> {
     let PayloadSpec::Range { offset, len } = data.payload else {
@@ -685,7 +691,6 @@ fn rebuild_crop_repair<'b>(
     if read_exact_at(source, &mut prefix, offset).is_err() {
         return Ok(Some((guard, Vec::new())));
     }
-    let limits = ValidationLimits::new(opts.max_validator_memory.min(budget.limit()));
     let rebuilt = crate::signatures::build_plan(data.candidate.kind, &prefix, limits, None)
         .ok()
         .and_then(|plan| plan.replacement)
@@ -701,25 +706,45 @@ struct WriteOutcome {
     error: Option<anyhow::Error>,
 }
 
+/// The one buffer the write stage streams every carved file through. D-740:
+/// the kept records never pin these bytes of the pool, so it always fits.
+pub(super) const WRITE_BUF_LEN: u64 = 64 * 1024;
+
+/// Reserves the write buffer (D-340, D-740). A stop while waiting ends the
+/// stage before its first file; a buffer that cannot fit is the stage's
+/// failure, returned as an outcome with no files, so the report of the
+/// finished scan is still written.
+fn reserve_write_buffer<'a>(
+    budget: &'a MemoryBudget,
+    stop: &Stop,
+) -> std::result::Result<BudgetGuard<'a>, WriteOutcome> {
+    let ended = |error| WriteOutcome {
+        files: Vec::new(),
+        warnings: Vec::new(),
+        error,
+    };
+    match BudgetGuard::reserve_or_stop(budget, WRITE_BUF_LEN, "allocating the write buffer", stop) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => Err(ended(None)),
+        Err(error) => Err(ended(Some(error))),
+    }
+}
+
 fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcome> {
     let WriteCtx(_, out_dir, files, volumes, _, opts, budget, stop, _) = ctx;
     // With more than one scanned volume each file goes into its own
     // `part<N>/` sub-directory so outputs of different partitions cannot be
     // confused (A-07 `--partition all`).
     let multi = volumes.len() > 1;
-    let write_buf_len = 64 * 1024u64;
     // D-340: a stop while waiting for the buffer ends the stage before its
     // first file, as the stop check at the top of the loop would.
-    let Some(_write_guard) =
-        BudgetGuard::reserve_or_stop(budget, write_buf_len, "allocating the write buffer", stop)?
-    else {
-        return Ok(WriteOutcome {
-            files: Vec::new(),
-            warnings: Vec::new(),
-            error: None,
-        });
+    // D-740 (review N5): a buffer that cannot fit is the stage's failure,
+    // not the run's, so the report of the finished scan is still written.
+    let _write_guard = match reserve_write_buffer(budget, stop) {
+        Ok(guard) => guard,
+        Err(ended) => return Ok(ended),
     };
-    let mut scratch = vec![0u8; write_buf_len as usize];
+    let mut scratch = vec![0u8; WRITE_BUF_LEN as usize];
     let mut records = Vec::with_capacity(files.len());
     let mut warnings = Vec::new();
     if !files.is_empty() {

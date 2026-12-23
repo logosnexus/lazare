@@ -916,3 +916,128 @@ fn d581_the_inode_tree_walk_ends_at_the_cap_and_the_work_budget() {
     let (many, _) = scan_reads(xfs_v5_with_inode_leaves(64), &small);
     assert!(many < few + 8, "{many} reads with 64 leaves, {few} with 2");
 }
+
+/// D-687: a group whose inode tree cannot be read, or whose AGI cannot, has
+/// its free inodes counted as not scanned: from the AGI's free count when
+/// the AGI was read, from the superblock's count otherwise.
+#[test]
+fn d687_a_group_with_an_unreadable_inode_tree_counts_its_free_inodes_as_unscanned() {
+    let bytes = image("xfs_v5");
+    let be32 =
+        |b: &[u8], at: usize| u64::from(u32::from_be_bytes(b[at..at + 4].try_into().unwrap()));
+    let group0_free = be32(&bytes, 1024 + 28);
+    assert!(group0_free > 1);
+    let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(clean.scan.mft_unscanned, 0, "{:?}", clean.scan);
+    // Group 0's inode tree is one leaf at block 3: break its magic.
+    let leaf = 3 * 4096;
+    assert_eq!(&bytes[leaf..leaf + 4], b"IAB3");
+    let mut tree = bytes.clone();
+    tree[leaf..leaf + 4].copy_from_slice(b"XXXX");
+    let found = scan_with(tree, &fs::DEFAULT_METADATA_LIMITS);
+    assert!(found.scan.mft_skipped >= 1, "{:?}", found.scan);
+    assert_eq!(found.scan.mft_unscanned, group0_free, "{:?}", found.scan);
+    // With the AGI itself broken the group's count is unknown; the
+    // superblock's free count less the groups read stands for it.
+    let mut agi = bytes;
+    agi[1024..1028].copy_from_slice(b"XXXX");
+    let found = scan_with(agi, &fs::DEFAULT_METADATA_LIMITS);
+    assert!(found.scan.mft_skipped >= 1, "{:?}", found.scan);
+    assert_eq!(found.scan.mft_unscanned, group0_free, "{:?}", found.scan);
+}
+
+/// D-688: the kernel no longer mounts V4 volumes, so `xfs_v4` holds no file
+/// deleted through it. A freed V4 inode is staged by hand instead, the way
+/// the kernel leaves one: its core says free (mode 0, no extent count) and
+/// its literal area still holds the extent record of the file's one block.
+/// The scan finds it through the inode tree's free mask and reads it with
+/// the V4 inode core (100 bytes, no checksum).
+#[test]
+fn d688_a_freed_v4_inode_that_kept_its_extent_is_recovered() {
+    let mut bytes = image("xfs_v4");
+    let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    assert!(clean.entries.is_empty());
+    let block = 4096usize;
+    let root = u64::from_be_bytes(bytes[56..64].try_into().unwrap());
+    // The root directory opens the volume's one inode chunk; three of its
+    // 64 slots are in use, the rest are free.
+    let number = root + 8;
+    let at = usize::try_from(number).unwrap() * 256;
+    assert_eq!(&bytes[at..at + 2], b"IN");
+    assert_eq!(bytes[at + 4], 2, "a version 2 inode core");
+    assert_eq!(&bytes[at + 2..at + 4], &[0, 0], "a free slot");
+    // Block 866 starts the volume's largest free extent (`xfs_v4.free`).
+    let data = 866u64;
+    let png = common::png_1x1();
+    let start = usize::try_from(data).unwrap() * block;
+    bytes[start..start + png.len()].copy_from_slice(&png);
+    bytes[at + 5] = 2; // extents format, as the kernel leaves a freed inode
+    let hi = 0u64; // logical block 0, start block above bit 43 zero
+    let lo = (data << 21) | 1;
+    bytes[at + 100..at + 108].copy_from_slice(&hi.to_be_bytes());
+    bytes[at + 108..at + 116].copy_from_slice(&lo.to_be_bytes());
+    let found = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(found.entries.len(), 1, "{:?}", found.scan);
+    let entry = &found.entries[0];
+    assert_eq!(entry.record_number, Some(number));
+    assert_eq!(entry.pieces.len(), 1, "{:?}", entry.pieces);
+    assert_eq!(entry.pieces[0].kind, MetadataPieceKind::Physical);
+    assert_eq!(entry.pieces[0].physical_start, Some(data * 4096));
+    assert_eq!(entry.pieces[0].length, 4096);
+    assert!(!entry.unsupported);
+    assert_eq!(entry.overwritten_clusters, 0, "{:?}", entry.notes);
+}
+
+/// D-688: no fixture volume has a sparse inode chunk (`mkfs.xfs` and the
+/// kernel allocate whole chunks on a volume this small). One is staged on
+/// `xfs_v5`, which has the sparse-inode feature: the top four hole-mask bits
+/// of group 0's chunk mark its last 16 slots, all free, as never allocated,
+/// and the AGI's free count drops with them. Those slots are not read.
+#[test]
+fn d688_the_holes_of_a_sparse_inode_chunk_are_not_read() {
+    let mut bytes = image("xfs_v5");
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    assert_ne!(be32(&bytes, 216) & 0x2, 0, "sparse inodes enabled");
+    let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    let block = 4096usize;
+    let leaf = 3 * block;
+    assert_eq!(&bytes[leaf..leaf + 4], b"IAB3");
+    let record = leaf + 56;
+    let first = u64::from(be32(&bytes, record));
+    let free = u64::from_be_bytes(bytes[record + 8..record + 16].try_into().unwrap());
+    assert_eq!(free >> 48, 0xFFFF, "the last 16 slots are free");
+    let free_count = bytes[record + 7];
+    assert!(free_count > 16);
+    bytes[record + 4..record + 6].copy_from_slice(&0xF000u16.to_be_bytes());
+    bytes[record + 6] = 48;
+    bytes[record + 7] = free_count - 16;
+    bytes[leaf + 52..leaf + 56].fill(0);
+    let sum = crc32c(&bytes[leaf..leaf + block]);
+    bytes[leaf + 52..leaf + 56].copy_from_slice(&sum.to_le_bytes());
+    let agi = 1024;
+    let agi_free = be32(&bytes, agi + 28);
+    bytes[agi + 28..agi + 32].copy_from_slice(&(agi_free - 16).to_be_bytes());
+    bytes[agi + 312..agi + 316].fill(0);
+    let sum = crc32c(&bytes[agi..agi + 512]);
+    bytes[agi + 312..agi + 316].copy_from_slice(&sum.to_le_bytes());
+    let sparse = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(sparse.scan.mft_scanned + 16, clean.scan.mft_scanned);
+    assert_eq!(sparse.scan.mft_unscanned, 0, "{:?}", sparse.scan);
+    let holes = first + 48..first + 64;
+    for entry in &sparse.entries {
+        let number = entry.record_number.unwrap();
+        assert!(!holes.contains(&number), "slot {number} lies in a hole");
+    }
+    let kept: BTreeSet<_> = clean
+        .entries
+        .iter()
+        .filter_map(|e| e.record_number)
+        .filter(|n| !holes.contains(n))
+        .collect();
+    let now: BTreeSet<_> = sparse
+        .entries
+        .iter()
+        .filter_map(|e| e.record_number)
+        .collect();
+    assert_eq!(now, kept);
+}

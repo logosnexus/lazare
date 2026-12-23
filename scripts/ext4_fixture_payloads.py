@@ -6,6 +6,7 @@ Usage: ext4_fixture_payloads.py OUT_DIR
 Every file is a valid PNG or ZIP whose bytes depend only on its name, so the
 fixtures can be rebuilt and their expected SHA-256 sums stay the same.
 """
+import argparse
 import hashlib
 import io
 import random
@@ -55,8 +56,14 @@ PAYLOADS = {
 }
 
 
-def main() -> int:
-    out = Path(sys.argv[1])
+def main(argv=None) -> int:
+    # D-783: argparse, so `--help` prints usage instead of creating a
+    # directory named `--help`, and a missing OUT_DIR is an error.
+    ap = argparse.ArgumentParser(
+        description="Write the deterministic payload files the ext4 and XFS fixtures are built from."
+    )
+    ap.add_argument("out_dir", type=Path, help="directory to write the payloads into")
+    out = ap.parse_args(argv).out_dir
     out.mkdir(parents=True, exist_ok=True)
     for name, make in PAYLOADS.items():
         data = make()

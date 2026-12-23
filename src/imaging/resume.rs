@@ -14,7 +14,10 @@
 //!   over the copied part, the last one ending where the copy stopped, or
 //!   every byte with `--resume-check full`. Ranges the first run could not
 //!   read, and ranges that cannot be read now, are not compared; when nothing
-//!   could be compared the resume is refused.
+//!   could be compared the resume is refused. A range the state records as
+//!   unreadable must start in the copied part and hold the zeroes the copy
+//!   wrote there (D-781), so an edited range list cannot hide copied bytes
+//!   from the comparison or mark them unreadable in the map.
 //!
 //! The hashes of the finished image are then those of a single run: the
 //! read-back recomputes them over the kept bytes before the copy goes on.
@@ -530,13 +533,17 @@ fn check_matches(spec: &ImageSpec<'_>, format: &OutputFormat, state: &ResumeStat
     );
     // D-526: the unreadable ranges are copied into this run's log; a state
     // may only list as many as a copy keeps, each inside the source.
+    // D-781: and each starts in the part already copied, because a range is
+    // logged by a read of that part; one that starts later would be written
+    // to the map although this run reads those bytes itself.
     ensure!(
         state.unreadable.len() <= spec.max_regions
             && state.unreadable.iter().all(|region| {
-                region
-                    .offset
-                    .checked_add(region.len)
-                    .is_some_and(|end| end <= spec.len)
+                region.offset < state.done
+                    && region
+                        .offset
+                        .checked_add(region.len)
+                        .is_some_and(|end| end <= spec.len)
             }),
         "the resume state '{}' lists unreadable ranges that do not fit the source",
         state.source
@@ -736,6 +743,7 @@ impl<'a> SourceCheck<'a> {
         let start = self.at;
         let end = start + data.len() as u64;
         self.at = end;
+        self.check_known_bad(start, data)?;
         let ranges: Vec<(u64, u64)> = match &self.windows {
             None => vec![(start, end)],
             Some(windows) => windows
@@ -748,6 +756,35 @@ impl<'a> SourceCheck<'a> {
             let from = usize::try_from(lo - start)?;
             let to = usize::try_from(hi - start)?;
             self.compare(lo, data.get(from..to).context("read-back range")?)?;
+        }
+        Ok(())
+    }
+
+    /// D-781: a range the state records as unreadable was zero-filled when
+    /// it was copied, so the partial copy must hold zeroes there. Bytes that
+    /// are not zero mean the range list does not belong to this copy (an
+    /// edited or damaged state): it would skip those bytes in the comparison
+    /// with the source and mark copied data unreadable in the map, so the
+    /// resume is refused. Every recorded range is checked, whatever
+    /// `--resume-check` compares with the source.
+    fn check_known_bad(&self, start: u64, data: &[u8]) -> Result<()> {
+        let end = start + data.len() as u64;
+        let first = self.known_bad.partition_point(|&(_, hi)| hi <= start);
+        for &(lo, hi) in self.known_bad.iter().skip(first) {
+            if lo >= end {
+                break;
+            }
+            let from = usize::try_from(lo.max(start) - start)?;
+            let to = usize::try_from(hi.min(end) - start)?;
+            let part = data.get(from..to).context("read-back range")?;
+            if let Some(index) = part.iter().position(|&b| b != 0) {
+                let at = lo.max(start) + index as u64;
+                bail!(
+                    "the resume state records byte {at} as unreadable, but the partial copy \
+                     holds data there, so the state does not belong to this copy; start again \
+                     with --force"
+                );
+            }
         }
         Ok(())
     }

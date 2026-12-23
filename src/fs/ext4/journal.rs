@@ -234,6 +234,10 @@ struct Reader<'a, 'b, 'c> {
     /// the walk stops, as at the read budget.
     held: u64,
     memory: u64,
+    /// D-686: a log block was asked for that the journal inode's map does
+    /// not reach, or that could not be read: whatever the log held past it
+    /// is unknown, so a walk that ends there ended early.
+    cut_short: bool,
 }
 
 impl Reader<'_, '_, '_> {
@@ -245,8 +249,14 @@ impl Reader<'_, '_, '_> {
         // D-472: a position is charged whether or not the journal inode maps
         // it, so a log full of holes still ends within the budget.
         self.read_bytes += self.journal.block_size;
-        let fs = self.journal.fs_block(pos)?;
-        let bytes = self.blocks.read_disk(fs).ok()?;
+        let Some(fs) = self.journal.fs_block(pos) else {
+            self.cut_short = true;
+            return None;
+        };
+        let Ok(bytes) = self.blocks.read_disk(fs) else {
+            self.cut_short = true;
+            return None;
+        };
         Some((fs, bytes))
     }
 
@@ -438,6 +448,7 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
         keep_revokes: false,
         held: 0,
         memory: u64::MAX,
+        cut_short: false,
     };
     let mut out = Scan::default();
     let mut headers: Vec<(u64, u32, u32)> = Vec::new();
@@ -484,7 +495,7 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
             None => out.rejected += 1,
         }
     }
-    out.capped |= reader.stopped;
+    out.capped |= reader.stopped || reader.cut_short;
     out.transactions.sort_by_key(|txn| txn.sequence);
     out.transactions.dedup_by_key(|txn| txn.sequence);
     out
@@ -510,6 +521,7 @@ pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: Replay
         keep_revokes: true,
         held: 0,
         memory: budget.memory,
+        cut_short: false,
     };
     let mut txns = Vec::new();
     let mut pos = journal.start;
@@ -532,7 +544,9 @@ pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: Replay
         }
     }
     let mut overlay = Overlay {
-        capped: reader.stopped || txns.len() >= MAX_TRANSACTIONS,
+        // D-686: a replay that ended at a log block it could not map or read
+        // may have stopped before the end of the log.
+        capped: reader.stopped || reader.cut_short || txns.len() >= MAX_TRANSACTIONS,
         bad_tags: txns.iter().map(|txn| txn.bad_tags).sum(),
         ..Overlay::default()
     };
@@ -559,4 +573,61 @@ pub fn committed_copies(scan: &Scan) -> BTreeMap<u64, Vec<JournalCopy>> {
         }
     }
     copies
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::fs::ext4::{read_superblock, superblock_at, Volume};
+    use crate::fs::VolumeCtx;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        use std::io::Read;
+        let path = format!(
+            "{}/tests/fixtures/ext4/{name}.img.gz",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    /// D-686: a replay that ends at a log block the journal inode's map does
+    /// not reach (the map stopped early) cannot tell whether the log went on,
+    /// so it is reported as stopped early, not as complete.
+    #[test]
+    fn d686_a_replay_cut_short_by_an_incomplete_journal_map_is_partial() {
+        let data = fixture("ext4_dirty");
+        let source = crate::fs::fat32::SliceSource { data: &data };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let budget = ReplayBudget {
+            read_bytes: 256 << 20,
+            memory: MAX_REPLAY_MEMORY,
+        };
+        let mut journal = volume.journal().unwrap();
+        assert_eq!(journal.start, 1);
+        let whole = replay_overlay(&volume.blocks, &journal, budget);
+        assert!(!whole.capped);
+        assert!(!whole.blocks.is_empty());
+        // The map keeps log blocks 0 and 1 only: the transaction that starts
+        // at block 1 runs into the part the map lost.
+        journal.map.runs.truncate(1);
+        journal.map.runs[0].len = 2;
+        journal.map.incomplete = true;
+        let cut = replay_overlay(&volume.blocks, &journal, budget);
+        assert!(cut.capped, "a cut-short replay was reported complete");
+    }
 }

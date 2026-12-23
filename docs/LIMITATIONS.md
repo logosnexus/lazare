@@ -25,13 +25,18 @@ behind it where one exists.
   can only be carved. A deletion made with `debugfs` keeps the map and is
   read from the inode table. Through a backup superblock, a group whose only
   descriptor is the stale backup and says the group was never used counts as
-  in use. A bigalloc volume whose primary superblock is lost is not read
+  in use, and its inode table is searched for deleted files only as far as
+  that backup says it was used. A bigalloc volume whose primary superblock is lost is not read
   through a backup, since only the group sizes of volumes without clusters
   are looked for. A journal whose replay stops early (a deadline, the
   transaction limit, the read budget, or the memory it may keep for block
-  copies and revoke records, 64 MiB or less under `--max-memory`) is
-  reported as only partly replayed,
-  and block copies whose tag checksum fails are left out. The readers were
+  copies and revoke records, 64 MiB or less under `--max-memory`, or a log
+  block that the journal file's own block map does not reach or that cannot
+  be read) is reported as only partly replayed,
+  and block copies whose tag checksum fails are left out. When the block map
+  of a deleted file stops early (a damaged, unreadable or over-limit part),
+  the file ends where its map does instead of being padded with zeros to
+  its declared size. The readers were
   checked against volumes made by `mke2fs` 1.47 and
   written by the Linux 6.18 kernel, with `dumpe2fs` as the free-space oracle.
 - **XFS.** The log is never replayed: a volume that was not cleanly unmounted
@@ -155,8 +160,15 @@ behind it where one exists.
   than BINARY (index pages are placed by comparing their keys). A placed
   database whose junction lies in a cluster holding only freelist leaves or
   last pages of overflow chains is `suspect` even when its bytes are exact:
-  nothing in those pages shows they belong there. The stage
-  has a wall-clock budget of 30 s per head and 120 s in all.
+  nothing in those pages shows they belong there. The index records that
+  order a database's index pages are kept up to 16 MiB (and a sixteenth of
+  `--max-memory`); past that some index pages are placed with one bound
+  only and the database is `suspect`. The stage
+  has a wall-clock budget of 30 s per head and 120 s in all; Ctrl-C and
+  `--time-budget` end it within one step of a head. The ZIP central
+  directories are searched once per volume, within the first ZIP head's
+  budget: when that search runs out of time, the later heads use what it
+  found and the run is marked `nondeterministic_stop: true`.
 - **Archives.** Lazare does not decompress RAR data or ZIP methods
   other than stored and deflate. Only stored RAR files and stored/deflated
   ZIP entries are checked by CRC; others leave the archive `structural`.
@@ -164,7 +176,10 @@ behind it where one exists.
   self-extracting stubs are not carved (the archive inside an SFX is). Each
   volume of a multi-volume RAR set is carved on its own; split files are not
   checked. A RAR 2.x archive has no end-of-archive block, so it ends where its
-  blocks stop. A plain ZIP that is a DOCX, XLSX or PPTX package is carved
+  blocks stop; it is complete only when nothing follows or the next bytes are
+  not a block, so a damaged header after it (or one cut short) leaves it
+  incomplete, and in rare cases other data that looks like a block header
+  makes a whole archive read as damaged. A plain ZIP that is a DOCX, XLSX or PPTX package is carved
   only as that type, so `--types zip` alone skips Office files.
 - **MP4.** Frames are not decoded and MP4 has no checksum, so an MP4
   is never `verified`; fragmented MP4 (`moof`) gets no sample check. A file
@@ -232,7 +247,8 @@ behind it where one exists.
   the pixels and tables of one decode check per thread (bounded by
   `--max-validator-memory`), the report itself, thread stacks and allocator
   overhead. Detection reads at most a quarter of `--max-memory` at a time
-  and keeps at most a quarter for free-run maps and FAT tables, so a very
+  (an exFAT allocation bitmap or directory counts as one read, however many
+  runs of clusters it spans) and keeps at most a quarter for free-run maps and FAT tables, so a very
   large or very fragmented volume can need a larger value; it is then
   reported as not parsed. A `--resume` session file may take at most a
   quarter of the pool, and the candidates it keeps another quarter. Files
@@ -248,13 +264,20 @@ behind it where one exists.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the
-  report marks such a stop as `nondeterministic_stop: true`. All of them exit
+  report marks such a stop as `nondeterministic_stop: true`
+  (`--fragment-time-limit` is one limit for `--recover fragments` and
+  `--recover images` together). The PNG chunk-CRC probes of PNG heads that
+  look complete read up to 8 MiB each and have their own allowance of
+  `--fragment-max-candidates` probes, apart from the join attempts, so that
+  clean PNGs cannot use up the joins of broken ones; they are not counted
+  against `--max-work-per-candidate`. All of them exit
   with code 3 and a coded warning. During `--recover metadata` the deadline
   and Ctrl-C are checked between records, directory clusters, log pages and
   4 MiB slices of a long metadata read, not inside one step: the runs of one
   `$MFT` record, and the indexing of a USN journal already read into memory,
   finish before the stop is seen. `--max-work-per-candidate` counts the bytes
-  each analyzer and validator reads; the pixels a JPEG or PNG check decodes
+  each analyzer and validator reads, for a carve and for a deleted file that
+  `--recover metadata` examines alike; the pixels a JPEG or PNG check decodes
   are bounded by `--max-validator-memory` instead.
 - **Panic containment.** A panic in one candidate's analysis is contained and
   reported (`CANDIDATE_PANIC`, exit 3). This is defence in depth, not a

@@ -5,8 +5,7 @@
 //! placed by contiguity only.
 
 use super::space::{Space, MAX_SWEEP_HITS};
-use super::walk::{Locator, Plan};
-use super::*;
+use super::walk::{Clock, Locator, Plan};
 use crate::signatures::mp4::{box_head, moov_len, nal_prefix_ok, sample_layout, SampleAt};
 
 /// Top-level boxes followed from the head.
@@ -188,7 +187,7 @@ fn payload(space: &Space<'_>, head: u64, top: &Top) -> Option<u64> {
 pub(super) fn plan(
     space: &Space<'_>,
     head: u64,
-    deadline: Instant,
+    clock: Clock<'_>,
     caps: IndexCaps,
 ) -> Option<Mp4Plan> {
     let extent = space.extent_of(head)?;
@@ -222,13 +221,7 @@ pub(super) fn plan(
             ambiguous_index: false,
         });
     }
-    tail_plan(
-        space,
-        head,
-        room,
-        (media_start, media_end),
-        (deadline, caps),
-    )
+    tail_plan(space, head, room, (media_start, media_end), (clock, caps))
 }
 
 /// Index last: find the `moov` box that starts where the media data ends,
@@ -238,19 +231,23 @@ fn tail_plan(
     head: u64,
     room: u64,
     (media_start, media_end): (u64, u64),
-    (deadline, caps): (Instant, IndexCaps),
+    (clock, caps): (Clock<'_>, IndexCaps),
 ) -> Option<Mp4Plan> {
     let cs = space.cs;
     let head_end = head + room;
     let skip = |start: u64| start >= head && start < head_end && start - head < media_end.min(room);
     let hit = |window: &[u8]| moov_len(window).is_some();
-    let places = space.sweep(media_end % cs, &skip, &hit, deadline, MAX_SWEEP_HITS)?;
+    // D-721 (review N1): the sweep ends at the stop too; the caller tells
+    // the endings apart by the clock.
+    let places = space
+        .sweep(media_end % cs, &skip, &hit, clock, MAX_SWEEP_HITS)
+        .ok()?;
     best_tail(
         space,
         (head, room),
         (media_start, media_end),
         &places,
-        (deadline, caps),
+        (clock, caps),
     )
 }
 
@@ -265,7 +262,7 @@ fn best_tail(
     (head, room): (u64, u64),
     (media_start, media_end): (u64, u64),
     places: &[u64],
-    (deadline, caps): (Instant, IndexCaps),
+    (clock, caps): (Clock<'_>, IndexCaps),
 ) -> Option<Mp4Plan> {
     let cs = space.cs;
     // D-282: only the best candidate is kept; a tie with different bytes
@@ -273,7 +270,7 @@ fn best_tail(
     let mut best: Option<(usize, u64, Vec<u8>, Vec<SampleAt>)> = None;
     let mut ambiguous_index = false;
     for &cluster in places {
-        if Instant::now() >= deadline {
+        if clock.over() {
             return None;
         }
         let at = cluster.checked_add(media_end % cs)?;
@@ -299,7 +296,7 @@ fn best_tail(
         {
             continue;
         }
-        let score = head_score(space, (head, room), &samples, deadline);
+        let score = head_score(space, (head, room), &samples, clock);
         if score == 0 {
             continue;
         }
@@ -326,16 +323,17 @@ fn best_tail(
 }
 
 /// How many video samples from the first one the head's own bytes hold
-/// exactly as the index says. D-628: the count ends at the deadline.
+/// exactly as the index says. D-628: the count ends at the deadline (and,
+/// D-721, at the stop).
 fn head_score(
     space: &Space<'_>,
     (head, room): (u64, u64),
     samples: &[SampleAt],
-    deadline: Instant,
+    clock: Clock<'_>,
 ) -> usize {
     let mut score = 0;
     for s in samples.iter().filter(|s| s.nal_len.is_some()).take(64) {
-        if Instant::now() >= deadline {
+        if clock.over() {
             break;
         }
         let Some(len_size) = s.nal_len else { break };
@@ -379,6 +377,7 @@ fn last_unit_header(sample: &[u8], len_size: u8) -> u64 {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
+    use super::super::*;
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -425,8 +424,15 @@ mod tests {
         };
         let places: Vec<u64> = (8..64).map(|c| c * 512).collect();
         let reads = || source.reads.load(Ordering::SeqCst);
-        let later = Instant::now() + Duration::from_secs(600);
-        let expired = Instant::now();
+        let never = Stop::never();
+        let later = Clock {
+            deadline: Instant::now() + Duration::from_secs(600),
+            stop: &never,
+        };
+        let expired = Clock {
+            deadline: Instant::now(),
+            stop: &never,
+        };
 
         assert!(best_tail(&space, (0, 4096), (64, 4096), &places, (later, caps)).is_none());
         let before = reads();
@@ -447,5 +453,43 @@ mod tests {
         assert!(before > places.len() as u64);
         assert_eq!(head_score(&space, (0, 4096), &samples, expired), 0);
         assert_eq!(reads(), before, "nothing is read past the deadline");
+    }
+
+    /// D-721 (review N1): the tail sweep, the moov boxes it finds and the
+    /// head score end at the run's stop, not only at the head's deadline.
+    #[test]
+    fn d721_mp4_tail_plan_ends_at_the_stop() {
+        let source = CountingSource {
+            data: vec![0u8; 64 * 512],
+            reads: AtomicU64::new(0),
+        };
+        let space = Space {
+            source: &source,
+            cs: 512,
+            base: 0,
+            extents: vec![Extent {
+                offset: 0,
+                len: 64 * 512,
+            }],
+        };
+        let caps = IndexCaps {
+            moov: MAX_MOOV,
+            samples: MAX_SAMPLES,
+        };
+        let interrupt = crate::scan::interrupt::Interrupt::new();
+        let stop = Stop::new(Instant::now(), Duration::ZERO, Some(interrupt.clone()));
+        interrupt.request();
+        let clock = Clock {
+            deadline: Instant::now() + Duration::from_secs(600),
+            stop: &stop,
+        };
+        let places: Vec<u64> = (8..64).map(|c| c * 512).collect();
+        assert!(tail_plan(&space, 0, 4096, (64, 4096), (clock, caps)).is_none());
+        assert!(best_tail(&space, (0, 4096), (64, 4096), &places, (clock, caps)).is_none());
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            0,
+            "nothing is read after a stop"
+        );
     }
 }

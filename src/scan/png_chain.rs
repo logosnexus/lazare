@@ -617,7 +617,7 @@ fn chain_carved_data(
         sha256_original: None,
         repaired: false,
         repair_suffix: Vec::new(),
-        crop_repair: false,
+        crop_repair: None,
         recovered_rows: None,
         total_rows: None,
         validation,
@@ -656,7 +656,11 @@ pub(super) fn attempt_png_chain(
         frag_deadline,
         ..
     } = *ctx;
-    if cand.kind != FileType::Png
+    // D-723 (review P10): the time check comes first, so that a head of
+    // another kind that reaches this fallback past the deadline still marks
+    // the stage timed out (it was skipped by the kind check before).
+    if state.time_exhausted(opts)
+        || cand.kind != FileType::Png
         || opts.max_fragments < 3
         || opts.validate != ValidationMode::Decode
         // Fragment starts are cluster-aligned; a head at an odd offset is not
@@ -664,7 +668,6 @@ pub(super) fn attempt_png_chain(
         || !super::is_cluster_boundary(cand.offset, fs)
         || stop.check()
         || state.work_exhausted(state.work_budget(opts))
-        || state.time_exhausted(opts)
     {
         return Ok(None);
     }

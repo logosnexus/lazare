@@ -24,8 +24,9 @@ pub struct JournalCopy {
 pub struct Overlay {
     pub blocks: BTreeMap<u64, JournalCopy>,
     /// D-476: replay stopped before the end of the log, at the read budget,
-    /// the transaction cap, the deadline or an interrupt, so later
-    /// transactions a mount would apply are missing.
+    /// the transaction cap, the deadline or an interrupt, or (D-686) at a
+    /// log block the journal inode's map does not reach or that could not
+    /// be read, so later transactions a mount would apply may be missing.
     pub capped: bool,
     /// D-476: copies left out because their tag checksum failed (a mount
     /// refuses such a journal).

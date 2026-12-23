@@ -19,8 +19,8 @@
 //! is bounded by [`MetadataLimits`](crate::fs::MetadataLimits).
 
 use super::{
-    logfile, open_mft_scan, parse_deleted_attrs, previous_sequence, record_entry, scan_mft_record,
-    usn, vss, MftScan, RecordOutcome, RecordSpec, Run, FIRST_USER_RECORD,
+    logfile, open_mft_scan, parse_deleted_attrs, piece_units, previous_sequence, record_entry,
+    scan_mft_record, usn, vss, MftScan, RecordOutcome, RecordSpec, Run, FIRST_USER_RECORD,
 };
 use crate::fs::{
     sanitize_name, DeletedEntry, HistoryStats, MetadataPiece, MetadataPieceKind, VolumeCtx,
@@ -288,22 +288,42 @@ fn logfile_entries(
 }
 
 /// Rewrite the snapshot-coordinate pieces of `entry` as image pieces.
+///
+/// D-703 (review 2026-12-23, P5): one snapshot piece becomes one image piece
+/// per run the snapshot keeps elsewhere (up to one per 16 KiB block), so the
+/// entry may hold at most `room` piece units ([`piece_units`]); the pieces
+/// past that are cut and the entry is marked as truncated, as when the scan's
+/// piece budget runs out in a live record (D-605).
 fn snapshot_to_image(
     view: &vss::SnapshotView<'_>,
     volume_offset: u64,
     entry: &mut DeletedEntry,
+    room: u64,
 ) -> Option<()> {
     let mut pieces = Vec::with_capacity(entry.pieces.len());
-    for piece in &entry.pieces {
+    let mut used = 0u64;
+    let mut clipped = false;
+    'pieces: for piece in &entry.pieces {
         let Some(start) = piece
             .physical_start
             .filter(|_| piece.kind == MetadataPieceKind::Physical)
         else {
+            let cost = piece_units(std::slice::from_ref(piece));
+            if used.saturating_add(cost) > room {
+                clipped = true;
+                break;
+            }
+            used = used.saturating_add(cost);
             pieces.push(piece.clone());
             continue;
         };
         let mut file_offset = piece.volume_offset;
         for (at, len) in view.map_range(start, piece.length)? {
+            if used >= room {
+                clipped = true;
+                break 'pieces;
+            }
+            used = used.saturating_add(1);
             pieces.push(MetadataPiece {
                 kind: MetadataPieceKind::Physical,
                 physical_start: Some(volume_offset.checked_add(at)?),
@@ -312,6 +332,13 @@ fn snapshot_to_image(
                 resident_bytes: None,
             });
             file_offset = file_offset.checked_add(len)?;
+        }
+    }
+    if clipped {
+        let whole = entry.total_length();
+        entry.clipped_from = entry.clipped_from.or(Some(whole));
+        if !entry.notes.iter().any(|n| n == "truncated_by_limits") {
+            entry.notes.push("truncated_by_limits".to_string());
         }
     }
     entry.pieces = pieces;
@@ -401,9 +428,16 @@ fn vss_entries(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistorySta
                 continue;
             }
             let mut entry = *entry;
-            if snapshot_to_image(&view, scan.ctx.offset, &mut entry).is_none() {
+            // D-703: `record_entry` charged the snapshot's pieces; the image
+            // pieces they map to are charged on top, within what is left.
+            let charged = piece_units(&entry.pieces);
+            let room = charged.saturating_add(snap.pieces_left.get());
+            if snapshot_to_image(&view, scan.ctx.offset, &mut entry, room).is_none() {
                 continue;
             }
+            let extra = piece_units(&entry.pieces).saturating_sub(charged);
+            snap.pieces_left
+                .set(snap.pieces_left.get().saturating_sub(extra));
             entry.allocation_unknown = false;
             entry.notes.retain(|n| n != "allocation_state_unknown");
             entry.notes.push("vss_snapshot_copy".to_string());
@@ -599,6 +633,40 @@ fn usn_pass(scan: &MftScan<'_, '_>, found: &mut Found, stats: &mut HistoryStats)
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// D-703 (review 2026-12-23, P5): a snapshot piece maps to one image
+    /// piece per run the snapshot keeps elsewhere; the mapped pieces are held
+    /// within `room`, and an entry cut there says so.
+    #[test]
+    fn d703_snapshot_pieces_are_bounded_once_mapped() {
+        const BLOCK: u64 = 16 * 1024;
+        // Blocks 0 and 2 of the snapshot live elsewhere, so the file's four
+        // blocks map to four separate runs.
+        let stores = [vss::Store::with_copies(
+            1 << 20,
+            &[(0, 40 * BLOCK), (2 * BLOCK, 50 * BLOCK)],
+        )];
+        let view = vss::SnapshotView::new(&stores, 0, 1 << 20);
+        let mut entry = DeletedEntry::new(VSS_SOURCE);
+        entry.pieces.push(MetadataPiece {
+            kind: MetadataPieceKind::Physical,
+            physical_start: Some(0),
+            volume_offset: 0,
+            length: 4 * BLOCK,
+            resident_bytes: None,
+        });
+        let mut whole = entry.clone();
+        snapshot_to_image(&view, 0, &mut whole, 16).unwrap();
+        assert_eq!(whole.pieces.len(), 4, "{:?}", whole.pieces);
+        assert_eq!(whole.total_length(), 4 * BLOCK);
+        assert!(whole.clipped_from.is_none());
+
+        snapshot_to_image(&view, 0, &mut entry, 2).unwrap();
+        assert_eq!(entry.pieces.len(), 2);
+        assert_eq!(entry.total_length(), 2 * BLOCK);
+        assert_eq!(entry.clipped_from, Some(4 * BLOCK));
+        assert!(entry.notes.iter().any(|n| n == "truncated_by_limits"));
+    }
 
     #[test]
     fn piece_keys_tell_physical_and_sparse_pieces_apart() {

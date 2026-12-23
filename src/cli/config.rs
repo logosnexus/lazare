@@ -871,6 +871,21 @@ mod tests {
         }
     }
 
+    /// D-789: the example shows the work limit a run gets by default, which
+    /// follows `--max-size`, not the 256 MiB floor.
+    #[test]
+    fn d789_the_example_shows_the_default_work_limit() {
+        let options = example_options();
+        let value = |key: &str| {
+            let (_, _, value) = options.iter().find(|(_, k, _)| k == key).unwrap();
+            crate::util::parse_size(value.trim_matches('"')).unwrap()
+        };
+        assert_eq!(
+            value("max-work-per-candidate"),
+            crate::scan::default_max_work_per_candidate(value("max-size"))
+        );
+    }
+
     /// The example lists every option, each once, under its own section.
     #[test]
     fn d158_the_example_lists_every_option_once() {

@@ -200,7 +200,8 @@ raw; its regions carry `may_contain_allocated: true`.
 
 When a volume parses but its allocation map cannot be used (an NTFS `$Bitmap`
 or exFAT allocation bitmap that is too short, or that marks the volume's own
-metadata as free, as a zeroed map does), the volume is kept and no cluster in
+metadata as free, as a zeroed map does, or FAT copies that disagree about
+which clusters are in use), the volume is kept and no cluster in
 it is counted as free. `info` and `scan` say so with
 `VOLUME_ALLOCATION_UNKNOWN` and exit 3. `--mode auto` then scans the whole
 volume, live files included, and its region carries
@@ -422,7 +423,9 @@ usage error (exit 2), not a silent no-op.
   reassembles JPEG and PNG files split into any number of fragments with other
   data between them, by how well the picture continues across each cluster
   boundary. JPEG results are always `suspect`; PNG results are kept only when
-  every chunk CRC matches. `--fragment-max-gap` and the other `--fragment-*` limits bound it.
+  every chunk CRC matches. `--fragment-max-gap` and the other `--fragment-*` limits bound it;
+  `--fragment-time-limit` covers `--recover fragments` and `--recover images` together,
+  not each of them.
 - **`--recover free-stream`** adds a pass over one volume's free space read as a single
   stream of concatenated free extents, to catch files fragmented in ascending
   order. It needs exactly one selected volume and never reads allocated
@@ -524,7 +527,8 @@ EWF-E01 segment.
   the copied part is read back and must match its saved SHA-256, then it is
   compared with the source (16 sampled 1 MiB windows, or every byte with
   `--resume-check full`), and a source of another size, format or modification
-  time is refused. The finished image, its hashes and an E01's sections are
+  time is refused. Ranges the state records as unreadable must hold the zeroes
+  the copy wrote there, or the resume is refused. The finished image, its hashes and an E01's sections are
   the same as those of an uninterrupted copy. A run without `--resume` refuses
   to start over an interrupted copy unless `--force` is given, which discards
   it. A lock file keeps two runs from writing the same output. The saved

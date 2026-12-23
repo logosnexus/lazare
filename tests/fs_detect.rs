@@ -328,3 +328,137 @@ fn d493_fat32_root_cluster_outside_the_data_area_is_refused() {
         );
     }
 }
+
+/// A FAT32 volume with two FAT copies in which clusters 3 to 10 hold one
+/// file's chain, written to both copies; returns the image and one copy's
+/// length in bytes.
+fn fat32_two_copies_with_a_file() -> (Vec<u8>, usize) {
+    let mut volume = fat32_volume_sectors(4096);
+    let fat_len = ((4096usize * 4 + 1024).div_ceil(512)) * 512;
+    volume[0x10] = 2;
+    for cluster in 3..=10usize {
+        let next: u32 = if cluster == 10 {
+            0x0FFF_FFFF
+        } else {
+            cluster as u32 + 1
+        };
+        volume[512 + cluster * 4..512 + cluster * 4 + 4].copy_from_slice(&next.to_le_bytes());
+    }
+    let first: Vec<u8> = volume[512..512 + fat_len].to_vec();
+    volume[512 + fat_len..512 + 2 * fat_len].copy_from_slice(&first);
+    (volume, fat_len)
+}
+
+fn probe_volume(volume: &[u8]) -> fs::FsInfo {
+    let src = MemSource::new(volume.to_vec());
+    fs::probe(&src, 0, src.len(), None, None)
+        .unwrap()
+        .expect("the volume is detected")
+}
+
+/// D-700 (review 2026-12-23, N3): only the first FAT copy was read, and a
+/// copy that kept its media descriptor and root entry was trusted even when
+/// the rest of its chains were gone, so a damaged first FAT reported live
+/// files as free space. Every copy is now read and compared: copies that
+/// disagree keep the volume with allocation unknown instead of trusting
+/// one of them.
+#[test]
+fn d700_fat32_copies_that_disagree_leave_allocation_unknown() {
+    let (mut volume, fat_len) = fat32_two_copies_with_a_file();
+    let agreed = probe_volume(&volume);
+    assert!(!agreed.allocation_unknown(), "{:?}", agreed.details);
+    assert_eq!(agreed.free_clusters, agreed.total_clusters - 9);
+
+    // The first copy loses the file's chain but keeps entries 0, 1 and the root.
+    volume[512 + 12..512 + 44].fill(0);
+    let info = probe_volume(&volume);
+    assert!(info.allocation_unknown(), "{:?}", info.details);
+    assert!(info.free_extents.is_empty());
+    assert_eq!(info.free_clusters, 0);
+    assert!(
+        info.details["warning"].contains("FAT copies 1 and 2 disagree on 8 cluster"),
+        "{:?}",
+        info.details
+    );
+
+    // A second copy that is no FAT at all cannot contradict the first.
+    let (mut volume, fat_len2) = fat32_two_copies_with_a_file();
+    assert_eq!(fat_len, fat_len2);
+    volume[512 + fat_len..512 + 2 * fat_len].fill(0);
+    let info = probe_volume(&volume);
+    assert!(!info.allocation_unknown(), "{:?}", info.details);
+    assert_eq!(info.free_clusters, info.total_clusters - 9);
+}
+
+/// D-700: with mirroring disabled (`BPB_ExtFlags` bit 7) only the active FAT
+/// is kept up to date, so it is the one read and the others are not
+/// compared with it.
+#[test]
+fn d700_fat32_with_mirroring_disabled_reads_the_active_copy() {
+    let (mut volume, _) = fat32_two_copies_with_a_file();
+    volume[512 + 12..512 + 44].fill(0);
+    volume[0x28..0x2A].copy_from_slice(&0x0080u16.to_le_bytes());
+    let info = probe_volume(&volume);
+    assert!(!info.allocation_unknown(), "{:?}", info.details);
+    assert_eq!(info.free_clusters, info.total_clusters - 1);
+    assert!(!info.details.contains_key("fat_copy"));
+
+    volume[0x28..0x2A].copy_from_slice(&0x0081u16.to_le_bytes());
+    let info = probe_volume(&volume);
+    assert!(!info.allocation_unknown(), "{:?}", info.details);
+    assert_eq!(info.free_clusters, info.total_clusters - 9);
+    assert!(
+        info.details["fat_copy"].contains("copy 2"),
+        "{:?}",
+        info.details
+    );
+}
+
+/// D-704 (review 2026-12-23, N13): the coverage map let the row that starts
+/// first win where volumes overlap (D-172 gave allocated rows priority only
+/// at an equal start), so a free row of the first volume covered the second
+/// volume's boot sector and FAT and was reported as free and scanned,
+/// although the scan plan leaves those bytes out. Allocated rows now win
+/// wherever they overlap a free row, and every scanned row is in the plan.
+#[test]
+fn d704_a_free_row_never_covers_another_volumes_allocated_bytes() {
+    let image = mbr_image(&[
+        (2048, 0x0C, &fat32_volume_sectors(4096)),
+        (4096, 0x0C, &fat32_volume_sectors(1024)),
+    ]);
+    let src = MemSource::new(image);
+    let set = fs::detect_all(&src, src.len()).unwrap();
+    assert_eq!(set.volumes.len(), 2, "{:?}", set.errors);
+    let (_, plan) = lazare::scan::plan_extents(
+        lazare::scan::ScanMode::Unallocated,
+        &set.volumes,
+        &[],
+        src.len(),
+    )
+    .unwrap();
+    let regions = set.regions_with_plan(fs::RegionPlanSpec {
+        selected: &set.volumes,
+        whole_image_scanned: false,
+        scans_free: true,
+        scans_allocated: false,
+        include_gaps: false,
+        scans_unknown: false,
+        plan: &plan,
+        max_regions: 0,
+    });
+    let second = &set.volumes[1];
+    let boot = second.offset;
+    let at_boot = regions
+        .iter()
+        .find(|r| r.offset <= boot && boot < r.offset + r.len)
+        .unwrap();
+    assert_eq!(at_boot.kind, RegionKind::Allocated, "{at_boot:?}");
+    assert!(!at_boot.scanned);
+    for region in regions.iter().filter(|r| r.scanned) {
+        assert!(
+            plan.iter()
+                .any(|e| e.offset <= region.offset && region.offset + region.len <= e.end()),
+            "{region:?} is reported scanned but is not in the plan {plan:?}"
+        );
+    }
+}

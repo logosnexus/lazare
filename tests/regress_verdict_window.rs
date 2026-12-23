@@ -582,9 +582,13 @@ fn corpus_analysis_at_limit_matches_the_pre_h47_oracle() {
 #[test]
 #[ignore = "10,000-mutation differential; run with --release -- --ignored"]
 fn corpus_and_10000_mutations_match_the_pre_h47_oracle() {
+    // D-790: re-pinned after D-275. Three mutated PNGs differ from the
+    // 8d98a3c text, all by that decision: two chunk lengths between 256 MiB
+    // and 2^31-1 are now cut chunks (truncated, not refused), and one above
+    // 2^31-1 is refused with the new reason. Every other line is unchanged.
     assert_eq!(
         sha256_hex(analysis_text(true).as_bytes()),
-        "7bdbecbd84ca2451985a19efef6dcaf3812f3f7ec5e8313c9a2c086c26fa2098"
+        "e7ebefc3291b2ab984aaa28439e6bb212e5cb1175331b005fdad86469ed597d0"
     );
 }
 
