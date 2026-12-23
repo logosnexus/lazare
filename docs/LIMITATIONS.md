@@ -176,7 +176,10 @@ behind it where one exists.
   self-extracting stubs are not carved (the archive inside an SFX is). Each
   volume of a multi-volume RAR set is carved on its own; split files are not
   checked. A RAR 2.x archive has no end-of-archive block, so it ends where its
-  blocks stop. A plain ZIP that is a DOCX, XLSX or PPTX package is carved
+  blocks stop; it is complete only when nothing follows or the next bytes are
+  not a block, so a damaged header after it (or one cut short) leaves it
+  incomplete, and in rare cases other data that looks like a block header
+  makes a whole archive read as damaged. A plain ZIP that is a DOCX, XLSX or PPTX package is carved
   only as that type, so `--types zip` alone skips Office files.
 - **MP4.** Frames are not decoded and MP4 has no checksum, so an MP4
   is never `verified`; fragmented MP4 (`moof`) gets no sample check. A file

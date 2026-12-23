@@ -567,7 +567,8 @@ fn conservative_truncated_end(
     }
 
     let mut bound_note = None;
-    if let Some((stream_start, stream, filter)) = last_open_stream(prefix, search_end, work)? {
+    let open = last_open_stream(prefix, search_end, work)?;
+    if let Some((stream_start, stream, filter)) = open {
         let consumed = match filter {
             StreamFilter::Flate => super::zlib_prefix(&[stream], limits.max_validator_memory)
                 .map(|(_, consumed)| consumed),
@@ -598,14 +599,62 @@ fn conservative_truncated_end(
     if end < 8 {
         end = 8.min(prefix.len());
     }
-    if let Some(pos) = memchr::memmem::rfind(prefix, b" obj") {
-        charge(b" obj".len() as u64)?;
-        let candidate = pos.saturating_add(b" obj".len());
-        if candidate > end && candidate <= search_end {
-            end = candidate;
+    // D-763 (review N8): an end set by a verified stream boundary stays
+    // there; any `" obj"` after it is stream data or padding. Otherwise only
+    // a real `N G obj` header that lies before the open stream's data (which
+    // runs to the cut) extends the structural end.
+    if bound_note.is_none() {
+        let limit = open.map_or(search_end, |(start, _, _)| start.min(search_end));
+        for pos in memchr::memmem::rfind_iter(prefix, b" obj") {
+            charge(b" obj".len() as u64)?;
+            let candidate = pos.saturating_add(b" obj".len());
+            if candidate <= end {
+                break;
+            }
+            if candidate <= limit && is_object_header(prefix, pos) {
+                end = candidate;
+                break;
+            }
         }
     }
     Ok((end, bound_note))
+}
+
+/// D-763: whether the `" obj"` at `space` ends an `N G obj` header: digits,
+/// whitespace and digits before it, a delimiter (or the start) before the
+/// object number and a delimiter (or the end) after `obj`.
+fn is_object_header(data: &[u8], space: usize) -> bool {
+    let after = space.saturating_add(b" obj".len());
+    if data
+        .get(after)
+        .is_some_and(|b| !(b.is_ascii_whitespace() || b"<[(/%".contains(b)))
+    {
+        return false;
+    }
+    let digits_back = |end: usize| {
+        let mut at = end;
+        while at > 0 && data.get(at - 1).is_some_and(u8::is_ascii_digit) {
+            at -= 1;
+        }
+        (at < end).then_some(at)
+    };
+    let Some(generation) = digits_back(space) else {
+        return false;
+    };
+    let mut gap = generation;
+    while gap > 0 && data.get(gap - 1).is_some_and(u8::is_ascii_whitespace) {
+        gap -= 1;
+    }
+    if gap == generation {
+        return false;
+    }
+    let Some(number) = digits_back(gap) else {
+        return false;
+    };
+    number == 0
+        || data
+            .get(number - 1)
+            .is_some_and(|b| b.is_ascii_whitespace() || b"<>[]()/%".contains(b))
 }
 
 #[derive(Clone, Copy)]
@@ -856,6 +905,69 @@ mod tests {
         let s = String::from_utf8_lossy(base);
         let pos = s.rfind("startxref\n").unwrap() + "startxref\n".len();
         s[pos..].lines().next().unwrap().trim().parse().unwrap()
+    }
+
+    /// A footerless PDF cut after the data of a `FlateDecode` stream, before
+    /// its `endstream`, followed by padding; and where the padding starts.
+    fn cut_flate_pdf(padding: &[u8]) -> (Vec<u8>, usize) {
+        use std::io::Write;
+        let mut d = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        d.extend_from_slice(b"2 0 obj\n<< /Filter /FlateDecode /Length 99999 >>\nstream\n");
+        let text: Vec<u8> = (0..4000u32)
+            .flat_map(|i| (i * 7919).to_le_bytes())
+            .collect();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&text).unwrap();
+        let z = z.finish().unwrap();
+        // The whole zlib stream, but neither `endstream` nor `endobj`: the
+        // inflater stops at its end, which is the verified boundary.
+        d.extend_from_slice(&z);
+        let pad = d.len();
+        d.extend_from_slice(padding);
+        (d, pad)
+    }
+
+    /// D-763 (review N8): once the end of a cut PDF is the last verifiable
+    /// byte of its open stream, a later `" obj"` (in the stream data or the
+    /// padding) does not move it further, and only a real `N G obj` header
+    /// before the open stream extends a structural end.
+    #[test]
+    fn d763_a_later_obj_does_not_move_a_stream_bounded_end() {
+        let (d, pad) = cut_flate_pdf(b"\n%% padding line, 12 0 obj in text, more text\n");
+        let Need::Analyzed(a) = analyze(&d, true, PdfEofMode::Smart) else {
+            panic!("expected an analysis");
+        };
+        assert!(!a.complete);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("last verifiable FlateDecode")),
+            "{:?}",
+            a.notes
+        );
+        let obj = memchr::memmem::find(&d[pad..], b" obj").unwrap() + pad;
+        assert_eq!(a.end, pad);
+        assert!(
+            a.end <= obj,
+            "end {} past the padding's obj at {obj}",
+            a.end
+        );
+
+        // With no stream bound, `" obj"` that is not a header is ignored.
+        let mut d = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        let floor = d.len();
+        d.extend_from_slice(b"(a string that says the obj word) x obj y\n");
+        let Need::Analyzed(a) = analyze(&d, true, PdfEofMode::Smart) else {
+            panic!("expected an analysis");
+        };
+        assert_eq!(a.end, floor);
+        // A real header after the last endobj still extends the end.
+        d.extend_from_slice(b"7 0 obj\n<< /Cut");
+        let header = d.len() - b"\n<< /Cut".len();
+        let Need::Analyzed(a) = analyze(&d, true, PdfEofMode::Smart) else {
+            panic!("expected an analysis");
+        };
+        assert_eq!(a.end, header);
     }
 
     #[test]

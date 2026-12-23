@@ -1384,16 +1384,22 @@ fn validate_png(
     let mut saw_ihdr = false;
     let mut saw_iend = false;
     let mut bad_crcs: Vec<String> = Vec::new();
+    let mut bad_crc_count = 0usize;
     let mut inflate: Option<PngInflate> = None;
     while pos + 12 <= data.len() {
         let Some(chunk) = read_validation_png_chunk(data, pos) else {
             break;
         };
         if !chunk.crc_ok {
-            bad_crcs.push(format!(
-                "PNG chunk {} has CRC mismatch",
-                String::from_utf8_lossy(chunk.ctype)
-            ));
+            // D-767 (review N12): one note per bad chunk up to the bound the
+            // structural parser uses; the rest are counted in one note.
+            bad_crc_count += 1;
+            if bad_crc_count <= png::MAX_CRC_CHECKS {
+                bad_crcs.push(format!(
+                    "PNG chunk {} has CRC mismatch",
+                    String::from_utf8_lossy(chunk.ctype)
+                ));
+            }
         }
         match chunk.ctype {
             b"IHDR" if chunk.chunk_data.len() >= 13 => {
@@ -1442,6 +1448,12 @@ fn validate_png(
     }
     if !bad_crcs.is_empty() {
         let mut notes = bad_crcs;
+        if bad_crc_count > png::MAX_CRC_CHECKS {
+            notes.push(format!(
+                "{bad_crc_count} PNG chunks have CRC mismatches; the first {} are listed",
+                png::MAX_CRC_CHECKS
+            ));
+        }
         notes.push(format!(
             "inflated {} bytes of PNG image data but chunk CRCs failed",
             state.expected
@@ -1525,7 +1537,10 @@ fn png_crc_scan(data: &[u8]) -> (Vec<ValidationCheck>, u64) {
             }
         } else {
             crc_failed = true;
-            checks.push(png_chunk_crc_check(ctype, pos));
+            // D-767 (review N12): bounded as the structural parser's checks.
+            if checks.len() < png::MAX_CRC_CHECKS {
+                checks.push(png_chunk_crc_check(ctype, pos));
+            }
         }
         pos = chunk_end;
     }
@@ -1950,6 +1965,60 @@ mod tests {
             );
             assert_eq!(ample.used(), 8192, "{kind:?}");
         }
+    }
+
+    fn d767_chunk(kind: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(kind);
+        hasher.update(body);
+        out.extend_from_slice(&hasher.finalize().to_be_bytes());
+        out
+    }
+
+    /// D-767 (review N12): decode validation keeps a bounded number of
+    /// bad-CRC notes and checks, as the structural parser does, and counts
+    /// the rest, so a flood of tiny bad chunks cannot grow them with the file.
+    #[test]
+    fn d767_decode_crc_notes_and_checks_are_bounded() {
+        use std::io::Write;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(d767_chunk(
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0],
+        ));
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[0, 0]).unwrap();
+        png.extend(d767_chunk(b"IDAT", &z.finish().unwrap()));
+        for _ in 0..500 {
+            let mut bad = d767_chunk(b"tEXt", b"k\0v");
+            let n = bad.len();
+            bad[n - 1] ^= 0xff;
+            png.extend(bad);
+        }
+        png.extend(d767_chunk(b"IEND", b""));
+        let Need::Analyzed(analysis) = png::analyze(&png, true) else {
+            panic!("expected an analysis");
+        };
+        let detail = validate_png_detail(&png, &analysis, ValidationLimits::default());
+        assert_eq!(detail.validation, Validation::Partial);
+        assert!(
+            detail.notes.len() <= png::MAX_CRC_CHECKS + 2,
+            "{:?}",
+            detail.notes
+        );
+        assert!(
+            detail.checks.len() <= png::MAX_CRC_CHECKS,
+            "{}",
+            detail.checks.len()
+        );
+        assert!(
+            detail.notes.iter().any(|n| n.contains("500 PNG chunks")),
+            "{:?}",
+            detail.notes
+        );
     }
 
     /// D-184 (M11): a 1x1 interlaced gray8 PNG has one non-empty pass, so

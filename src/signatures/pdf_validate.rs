@@ -41,6 +41,13 @@ enum StreamKind {
 #[derive(Debug)]
 struct Section {
     entries: Vec<(u64, ObjEntry)>,
+    /// D-760 (review N4): object numbers this section marks free (`f` in a
+    /// classic table, type 0 in a stream). They are tombstones in the
+    /// newest-first merge, so an older revision cannot bring a freed object
+    /// back.
+    free: Vec<u64>,
+    /// D-761: a classic section whose `/XRefStm` stream was merged into it.
+    hybrid: bool,
     size: Option<u64>,
     root: Option<(u64, u16)>,
     prev: Option<u64>,
@@ -159,8 +166,8 @@ fn collect_xref_sections(
             break;
         }
         match parse_section(selected, target, limits, work, room) {
-            Ok(section) => {
-                room = room.saturating_sub(section.entries.len());
+            Ok(mut section) => {
+                room = room.saturating_sub(section.entries.len() + section.free.len());
                 out.pass(
                     "startxref_target",
                     format!("startxref target validated at byte {target}"),
@@ -168,8 +175,8 @@ fn collect_xref_sections(
                 if let Some(stream_target) = section.xref_stm {
                     match parse_section(selected, stream_target, limits, work, room) {
                         Ok(stream) if stream.kind == StreamKind::Xref => {
-                            room = room.saturating_sub(stream.entries.len());
-                            sections.push(stream);
+                            room = room.saturating_sub(stream.entries.len() + stream.free.len());
+                            merge_hybrid(&mut section, stream);
                         }
                         Ok(_) => out.fail(
                             "xref_stream",
@@ -201,6 +208,24 @@ fn collect_xref_sections(
         }
     }
     Ok(sections)
+}
+
+/// D-761 (review N6): ISO 32000-1 7.5.8.4. In a hybrid-reference file the
+/// classic trailer is the document trailer, so `/Root`, `/Size`, `/Prev` and
+/// `/Encrypt` stay the classic section's. The stream named by `/XRefStm`
+/// belongs to the same update section and is read before `/Prev`; a reader
+/// that supports streams finds the objects it holds there, typically objects
+/// in object streams that the table leaves out or marks free. Its in-use
+/// entries are therefore placed first, and within the section an in-use
+/// entry, from either part, outranks a free one. `/Encrypt` in either part
+/// flags the file.
+fn merge_hybrid(section: &mut Section, stream: Section) {
+    let classic = std::mem::take(&mut section.entries);
+    section.entries = stream.entries;
+    section.entries.extend(classic);
+    section.free.extend(stream.free);
+    section.encrypt |= stream.encrypt;
+    section.hybrid = true;
 }
 
 /// H-44: validation with the candidate's work budget. `Err` means the budget,
@@ -257,10 +282,11 @@ fn validate_inner(
     };
 
     check_size(&mut out, newest, &sections);
+    let has_stream = newest.kind == StreamKind::Xref || newest.hybrid;
     out.record(
         "xref_stream",
         Some(true),
-        if newest.kind == StreamKind::Xref {
+        if has_stream {
             "xref stream parsed with bounded inflation"
         } else {
             "classic xref table parsed; no xref stream present"
@@ -269,7 +295,7 @@ fn validate_inner(
     out.record(
         "stream_length",
         Some(true),
-        if newest.kind == StreamKind::Xref {
+        if has_stream {
             "direct /Length matched the endstream position"
         } else {
             "classic xref has no xref stream length to check"
@@ -294,7 +320,11 @@ fn validate_inner(
     }
 
     // P13a: newest-first merge with a set instead of a linear scan per entry.
-    // The order (first occurrence wins) is unchanged.
+    // The order (first occurrence wins) is unchanged. D-760 (review N4): a
+    // section's free entries come after its in-use ones and only mark the
+    // number as seen, so an older revision's entry for an object a newer one
+    // freed is discarded instead of resurrected. The tombstone holds for any
+    // generation: a freed object's older generations are gone too.
     let mut entries: Vec<(u64, ObjEntry)> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     let mut lookup: HashMap<u64, usize> = HashMap::new();
@@ -305,6 +335,10 @@ fn validate_inner(
                 lookup.insert(*number, entries.len());
                 entries.push((*number, entry.clone()));
             }
+        }
+        for number in &section.free {
+            charge(work, 16)?;
+            seen.insert(*number);
         }
     }
     let mut cache = StreamCache::new(limits);
@@ -553,6 +587,19 @@ fn check_root(
         );
         return Ok(());
     };
+    // D-760: a reference names one generation of the object. A compressed
+    // object has generation zero (ISO 32000-1 7.5.7).
+    let held = match entry {
+        ObjEntry::Uncompressed { generation, .. } => *generation,
+        ObjEntry::Compressed { .. } => 0,
+    };
+    if held != generation {
+        out.fail(
+            "root_catalog",
+            format!("/Root {number} {generation} R names generation {generation}, but the xref holds generation {held}"),
+        );
+        return Ok(());
+    }
     let body = match object_bytes(view, number, entry, cache, work) {
         Ok(body) => body,
         Err(ValidatorAbort::Work(_)) => return Err(WorkExhausted),
@@ -615,6 +662,7 @@ fn parse_classic(
 ) -> Result<Section, ValidatorAbort> {
     let mut pos = start + b"xref".len();
     let mut entries = Vec::new();
+    let mut free = Vec::new();
     let mut max_entries = room;
     loop {
         pos = skip_ws(data, pos);
@@ -696,7 +744,10 @@ fn parse_classic(
                 // so a huge classic table meets the work budget.
                 charge(work, 16u64.saturating_add(scanned))?;
                 entries.push((object_number, ObjEntry::Uncompressed { offset, generation }));
-            } else if kind != b'f' {
+            } else if kind == b'f' {
+                // D-760: kept as a tombstone for the revision merge.
+                free.push(object_number);
+            } else {
                 return Err(Issue::fail(
                     "xref_entries",
                     format!("xref entry {object_number} has invalid type byte"),
@@ -711,7 +762,12 @@ fn parse_classic(
     let dict_end = find_token(data, trailer, data.len(), b"startxref")
         .unwrap_or_else(|| data.len().min(trailer.saturating_add(MAX_OBJECT_SCAN)));
     let dict = trailer + b"trailer".len()..dict_end;
-    Ok(common_fields(data, dict, entries, StreamKind::Classic)?)
+    Ok(common_fields(
+        data,
+        dict,
+        (entries, free),
+        StreamKind::Classic,
+    )?)
 }
 
 struct XrefStreamHeader {
@@ -803,9 +859,10 @@ fn decode_xref_entries(
     widths: (u64, u64, u64),
     room: usize,
     work: Option<&WorkMeter>,
-) -> Result<Vec<(u64, ObjEntry)>, ValidatorAbort> {
+) -> Result<XrefEntries, ValidatorAbort> {
     let (w1, w2, w3) = widths;
     let mut entries = Vec::new();
+    let mut free = Vec::new();
     let mut budget = room;
     let mut cursor = 0usize;
     for pair in index.chunks(2) {
@@ -866,7 +923,8 @@ fn decode_xref_entries(
             let (field_three, next) = read_be(payload, next, w3);
             cursor = next;
             match field_type {
-                0 => {}
+                // D-760: a free entry is a tombstone for the revision merge.
+                0 => free.push(number),
                 1 => {
                     let offset = usize::try_from(field_two).map_err(|_| {
                         Issue::fail(
@@ -917,8 +975,11 @@ fn decode_xref_entries(
             }
         }
     }
-    Ok(entries)
+    Ok((entries, free))
 }
+
+/// The in-use entries and the free object numbers of one xref section.
+type XrefEntries = (Vec<(u64, ObjEntry)>, Vec<u64>);
 
 fn parse_xref_stream(
     data: &[u8],
@@ -946,7 +1007,7 @@ fn parse_xref_stream(
 fn common_fields(
     data: &[u8],
     dict: std::ops::Range<usize>,
-    entries: Vec<(u64, ObjEntry)>,
+    (entries, free): XrefEntries,
     kind: StreamKind,
 ) -> Result<Section, Issue> {
     let type_name = name_value(data, dict.clone(), b"/Type");
@@ -961,11 +1022,13 @@ fn common_fields(
     }
     let size = direct_int(data, dict.clone(), b"/Size");
     let root = ref_value(data, dict.clone(), b"/Root");
-    let prev = direct_int(data, dict.clone(), b"/Prev");
-    let xref_stm = direct_int(data, dict.clone(), b"/XRefStm");
+    let prev = direct_offset(data, &dict, b"/Prev", "prev_chain")?;
+    let xref_stm = direct_offset(data, &dict, b"/XRefStm", "xref_stream")?;
     let encrypt = find_key(data, dict.start, dict.end, b"/Encrypt").is_some();
     Ok(Section {
         entries,
+        free,
+        hybrid: false,
         size,
         root,
         prev,
@@ -973,6 +1036,31 @@ fn common_fields(
         encrypt,
         kind,
     })
+}
+
+/// D-762: a byte offset key of a trailer (`/Prev`, `/XRefStm`). Absent is
+/// `None`; present but not a direct integer (an indirect reference, say) is
+/// unsupported rather than silently taken as absent.
+fn direct_offset(
+    data: &[u8],
+    dict: &std::ops::Range<usize>,
+    key: &[u8],
+    check: &'static str,
+) -> Result<Option<u64>, Issue> {
+    if find_key(data, dict.start, dict.end, key).is_none() {
+        return Ok(None);
+    }
+    direct_int(data, dict.clone(), key)
+        .map(Some)
+        .ok_or_else(|| {
+            Issue::unsupported(
+                check,
+                format!(
+                    "trailer {} is not a direct integer",
+                    String::from_utf8_lossy(key)
+                ),
+            )
+        })
 }
 
 fn object_header(data: &[u8], offset: usize) -> Result<(u64, u16, usize), Issue> {
@@ -1843,7 +1931,14 @@ fn name_value<'a>(data: &'a [u8], dict: std::ops::Range<usize>, key: &[u8]) -> O
 
 fn direct_int(data: &[u8], dict: std::ops::Range<usize>, key: &[u8]) -> Option<u64> {
     let pos = find_key(data, dict.start, dict.end, key)?;
-    let (value, _) = parse_uint(data, skip_ws_comments(data, pos, dict.end))?;
+    let (value, next) = parse_uint(data, skip_ws_comments(data, pos, dict.end))?;
+    // D-762 (review N10): `12 0 R` is an indirect reference to object 12,
+    // not the integer 12.
+    if let Some((_, after)) = parse_uint(data, next).filter(|&(_, at)| at <= dict.end) {
+        if starts_token(data, skip_ws(data, after), b"R") {
+            return None;
+        }
+    }
     Some(value)
 }
 
@@ -1914,6 +2009,240 @@ fn array_refs(data: &[u8], dict: std::ops::Range<usize>, key: &[u8]) -> Option<V
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A PDF under construction: objects are appended and their offsets kept.
+    struct Builder {
+        data: Vec<u8>,
+        offsets: HashMap<u64, usize>,
+    }
+
+    impl Builder {
+        fn new() -> Self {
+            Self {
+                data: b"%PDF-1.5\n".to_vec(),
+                offsets: HashMap::new(),
+            }
+        }
+
+        fn obj(&mut self, number: u64, generation: u16, body: &[u8]) -> usize {
+            let at = self.data.len();
+            self.offsets.insert(number, at);
+            self.data
+                .extend_from_slice(format!("{number} {generation} obj\n").as_bytes());
+            self.data.extend_from_slice(body);
+            self.data.extend_from_slice(b"\nendobj\n");
+            at
+        }
+
+        /// A classic table, one subsection per entry: `Some(generation)` is
+        /// an in-use entry at the object's offset, `None` a free one.
+        fn classic(&mut self, entries: &[(u64, Option<u16>)], trailer: &str) -> usize {
+            let at = self.data.len();
+            self.data.extend_from_slice(b"xref\n");
+            for (number, entry) in entries {
+                let line = match entry {
+                    Some(generation) => format!(
+                        "{number} 1\n{:010} {generation:05} n \n",
+                        self.offsets[number]
+                    ),
+                    None => format!("{number} 1\n0000000000 65535 f \n"),
+                };
+                self.data.extend_from_slice(line.as_bytes());
+            }
+            self.data
+                .extend_from_slice(format!("trailer\n<< {trailer} >>\n").as_bytes());
+            at
+        }
+
+        /// An xref stream object with a raw `/W [1 2 1]` payload.
+        fn xref_stream(&mut self, number: u64, rows: &[(u8, u16, u8)], dict: &str) -> usize {
+            let mut payload = Vec::new();
+            for (kind, two, three) in rows {
+                payload.push(*kind);
+                payload.extend_from_slice(&two.to_be_bytes());
+                payload.push(*three);
+            }
+            let mut body = format!(
+                "<< /Type /XRef /W [1 2 1] {dict} /Length {} >>\nstream\n",
+                payload.len()
+            )
+            .into_bytes();
+            body.extend_from_slice(&payload);
+            body.extend_from_slice(b"\nendstream");
+            self.obj(number, 0, &body)
+        }
+
+        fn footer(&mut self, startxref: usize) {
+            self.data
+                .extend_from_slice(format!("startxref\n{startxref}\n%%EOF\n").as_bytes());
+        }
+
+        fn offset(&self, number: u64) -> u16 {
+            u16::try_from(self.offsets[&number]).unwrap()
+        }
+    }
+
+    fn validate_pdf(data: &[u8]) -> ValidationDetail {
+        let analysis = Analysis {
+            end: data.len(),
+            complete: true,
+            score: 100,
+            width: None,
+            height: None,
+            notes: Vec::new(),
+            repair_suffix: &[],
+            integrity_checks: Vec::new(),
+            validated_prefix: 0,
+        };
+        validate_meter(data, &analysis, ValidationLimits::default(), None).unwrap()
+    }
+
+    fn check_ok(detail: &ValidationDetail, name: &str) -> Option<bool> {
+        detail
+            .checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no {name} check: {:?}", detail.checks))
+            .ok
+    }
+
+    /// The first revision of a two-revision file: object 5 is the catalog.
+    fn first_revision() -> (Builder, usize) {
+        let mut pdf = Builder::new();
+        pdf.obj(2, 0, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        pdf.obj(5, 0, b"<< /Type /Catalog /Pages 2 0 R >>");
+        let xref = pdf.classic(
+            &[(0, None), (2, Some(0)), (5, Some(0))],
+            "/Size 6 /Root 5 0 R",
+        );
+        pdf.footer(xref);
+        (pdf, xref)
+    }
+
+    /// D-760 (review N4): a free entry in a newer revision is a tombstone. An
+    /// older revision's in-use entry for the same object is no longer the
+    /// object, so a `/Root` the newest table frees is absent, in a classic
+    /// table and in an xref stream (type 0) alike.
+    #[test]
+    fn d760_an_object_freed_by_a_newer_revision_is_not_resurrected() {
+        let (mut pdf, prev) = first_revision();
+        let xref = pdf.classic(&[(5, None)], &format!("/Size 6 /Root 5 0 R /Prev {prev}"));
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Partial, "{:?}", detail.notes);
+        assert_eq!(check_ok(&detail, "root_catalog"), Some(false));
+
+        let (mut pdf, prev) = first_revision();
+        let xref = pdf.xref_stream(
+            6,
+            &[(0, 0, 1)],
+            &format!("/Size 7 /Index [5 1] /Root 5 0 R /Prev {prev}"),
+        );
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Partial, "{:?}", detail.notes);
+        assert_eq!(check_ok(&detail, "root_catalog"), Some(false));
+
+        // A newer revision that frees another object leaves the root alone.
+        let (mut pdf, prev) = first_revision();
+        let xref = pdf.classic(&[(3, None)], &format!("/Size 6 /Root 5 0 R /Prev {prev}"));
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+    }
+
+    /// D-760: the generation of the `/Root` reference is the generation of
+    /// the object the xref holds; `5 0 R` does not name `5 1 obj`.
+    #[test]
+    fn d760_root_reference_generation_must_match_the_xref() {
+        let mut pdf = Builder::new();
+        pdf.obj(2, 0, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        pdf.obj(5, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        let xref = pdf.classic(
+            &[(0, None), (2, Some(0)), (5, Some(1))],
+            "/Size 6 /Root 5 0 R",
+        );
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(
+            check_ok(&detail, "root_catalog"),
+            Some(false),
+            "{:?}",
+            detail.notes
+        );
+        let fixed = String::from_utf8(pdf.data.clone())
+            .unwrap()
+            .replace("/Root 5 0 R", "/Root 5 1 R");
+        let detail = validate_pdf(fixed.as_bytes());
+        assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+    }
+
+    /// A hybrid-reference file: the classic table marks object 2 free and
+    /// the stream named by `/XRefStm` holds it.
+    fn hybrid(trailer_extra: &str) -> Vec<u8> {
+        let mut pdf = Builder::new();
+        pdf.obj(1, 0, b"<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.obj(2, 0, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        let two = pdf.offset(2);
+        let stream = pdf.xref_stream(3, &[(1, two, 0)], "/Size 4 /Index [2 1]");
+        let xref = pdf.classic(
+            &[(0, None), (1, Some(0)), (2, None), (3, Some(0))],
+            &format!("/Size 4 /Root 1 0 R /XRefStm {stream} {trailer_extra}"),
+        );
+        pdf.footer(xref);
+        pdf.data
+    }
+
+    /// D-761 (review N6): in a hybrid-reference file the classic trailer is
+    /// the document trailer, so `/Root`, `/Size` and `/Encrypt` come from it
+    /// even when the stream does not repeat them; the stream's entries take
+    /// precedence over the table's for the same section.
+    #[test]
+    fn d761_hybrid_file_uses_the_classic_trailer() {
+        let detail = validate_pdf(&hybrid(""));
+        assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+        let detail = validate_pdf(&hybrid("/Encrypt 9 0 R"));
+        let encrypt = detail.checks.iter().find(|c| c.name == "encrypt").unwrap();
+        assert!(
+            encrypt.note.contains("encrypted PDF flagged"),
+            "{encrypt:?}"
+        );
+    }
+
+    /// D-762 (review N10): an indirect reference is not a direct integer;
+    /// `/Length 8 0 R` used to read as 8.
+    #[test]
+    fn d762_direct_int_refuses_an_indirect_reference() {
+        let dict = b"<< /Length 12 0 R /Size 7 /N 3 /First 0 R >>";
+        let range = 0..dict.len();
+        assert_eq!(direct_int(dict, range.clone(), b"/Length"), None);
+        assert_eq!(direct_int(dict, range.clone(), b"/Size"), Some(7));
+        assert_eq!(direct_int(dict, range, b"/N"), Some(3));
+
+        let mut pdf = Builder::new();
+        pdf.obj(1, 0, b"<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.obj(2, 0, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        let (one, two) = (pdf.offset(1), pdf.offset(2));
+        let xref = pdf.xref_stream(
+            3,
+            &[(1, one, 0), (1, two, 0)],
+            "/Size 4 /Index [1 2] /Root 1 0 R",
+        );
+        pdf.footer(xref);
+        let direct = pdf.data.clone();
+        assert_eq!(validate_pdf(&direct).validation, Validation::Decoded);
+        let indirect = String::from_utf8(direct)
+            .unwrap()
+            .replace("/Length 8 >>", "/Length 8 0 R >>");
+        let detail = validate_pdf(indirect.as_bytes());
+        assert_eq!(
+            detail.validation,
+            Validation::Unverified,
+            "{:?}",
+            detail.notes
+        );
+        assert_eq!(check_ok(&detail, "stream_length"), None);
+    }
 
     /// D-219 (Low 18): each in-use entry of a classic xref table is charged
     /// to the work meter, so a table of many entries meets the work budget.
@@ -1990,7 +2319,7 @@ mod tests {
         let payload = [1u8, 0, 9, 0];
         let ample = WorkMeter::new(1 << 20);
         let entries = decode_xref_entries(data, &payload, &[1, 1], (1, 2, 1), 10, Some(&ample));
-        assert!(matches!(entries, Ok(ref e) if e.len() == 1));
+        assert!(matches!(entries, Ok(ref e) if e.0.len() == 1));
         let tight = WorkMeter::new(8);
         assert!(matches!(
             decode_xref_entries(data, &payload, &[1, 1], (1, 2, 1), 10, Some(&tight)),

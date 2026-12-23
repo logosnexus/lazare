@@ -902,7 +902,9 @@ pub(crate) fn validate_meter(
 /// have to make sense, and freelist trunks. `head_len` is where the first
 /// fragment ends. Overflow pages are followed by their link only, and nothing
 /// reads a freelist leaf, so a stitch that meets one at the junction could
-/// have lost or replaced its bytes and still pass the walk.
+/// have lost or replaced its bytes and still pass the walk. A junction
+/// inside a page needs that page and the next one, the first that is wholly
+/// the second fragment's, parsed (D-766).
 pub(crate) fn junction_checked(
     data: &[u8],
     head_len: u64,
@@ -931,7 +933,19 @@ pub(crate) fn junction_checked(
     let Ok(walked) = walk(data, header, PageMaps::UsedAndChecked, work)? else {
         return Ok(false);
     };
-    Ok(walked.walker.is_checked(before) && walked.walker.is_checked(after))
+    if before != after {
+        return Ok(walked.walker.is_checked(before) && walked.walker.is_checked(after));
+    }
+    // D-766 (review N11): a seam inside one page makes `before` and `after`
+    // the same page, so checking it alone only proves that the mixed page
+    // parsed. Its start (the page header and what the walk reads first) is
+    // the head's, but the tail's bytes in it may be bytes nothing reads, such
+    // as a trunk past its leaf list. The tail side then needs the next page,
+    // which is wholly the tail's, parsed as well.
+    let tail_side = after
+        .checked_add(1)
+        .is_some_and(|p| walked.walker.is_checked(p));
+    Ok(walked.walker.is_checked(before) && tail_side)
 }
 
 fn bit_set(map: &[u64], page: u32) -> bool {
@@ -1278,6 +1292,25 @@ mod tests {
         for head_len in [0, 2048, 2049, u64::MAX] {
             assert!(!junction(&db, head_len), "junction at {head_len}");
         }
+    }
+
+    /// D-766 (review N11): a junction inside one page leaves that page as the
+    /// only one checked, and the bytes the second fragment gives it may be
+    /// bytes nothing reads. Here the seam is inside the freelist trunk past
+    /// its leaf list, and the first whole page of the second fragment is the
+    /// leaf, which nothing reads either, so the stitch is not proven. An
+    /// in-page seam needs the next page, wholly the second fragment's, parsed.
+    #[test]
+    fn d766_in_page_junction_needs_the_next_whole_page_parsed() {
+        let db = db_with_freelist();
+        // Inside the trunk (page 3), with the unread leaf (page 4) after it.
+        assert!(!junction(&db, 1024 + 300));
+        // Inside the last page: no whole page of the second fragment.
+        assert!(!junction(&db, 1536 + 300));
+        // Inside page 2, followed by the parsed trunk (page 3).
+        assert!(junction(&db, 512 + 300));
+        // Inside page 1, followed by the parsed b-tree page 2.
+        assert!(junction(&db, 300));
     }
 
     #[test]
