@@ -546,6 +546,9 @@ pub(super) struct ScanArgs {
         default_value_t = DEFAULT_MAX_FRAGMENTS as u64
     )]
     pub(super) max_fragments: u64,
+    /// Whether the config file gave `--recover`, not the command line.
+    #[arg(skip)]
+    pub(super) recover_from_config: bool,
     /// Set from `--recover` by [`ScanArgs::finish`].
     #[arg(skip)]
     pub(super) metadata: bool,

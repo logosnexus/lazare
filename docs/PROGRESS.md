@@ -5502,3 +5502,13 @@ e01_hostile, e01_exact_reads and e01::tests d803_*, write_durability d804_*,
 publish_tests, write_durability, regress_e01_safety, free_stream, metadata,
 fragment_recovery and fragment_kinds d805_*.
 ```
+
+### Production fixes, phase 3 — D-806 (2026-12-25, branch `fix/production-phase-1`)
+
+```text
+Task: owner: fix phase 3 of the same plan (errors and reports that mislead),
+one commit per fix, no push.
+Done: D-806 a pass from the config file that cannot run on an image is left
+out with a warning instead of ending the run.
+Tests: free_stream d806_*, d188_exit_three_set.
+```

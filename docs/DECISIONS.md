@@ -10295,3 +10295,20 @@ deciding in batches with deciding at once on 400 random sets), `d805_*` in
 `write_durability`, `regress_e01_safety`, `free_stream` and `metadata`, and
 for the files that wait in `fragment_recovery` and `fragment_kinds`, with
 `image_reassembly`.
+
+## D-806. A pass from the config file that cannot run is left out (2026-12-25)
+
+D-255 refuses `--recover metadata` without a volume, and `free-stream` without
+exactly one, before the scan. That is right for a method that was typed: the
+user finds the mistake at once. A config file, however, serves every image of a
+case. With `recover = ["metadata", "fragments"]` in it, 20 of the 37 benchmark
+images ended with exit 1 and no files, only because they hold no file system.
+
+When the list comes from the file, the pass is now left out, the scan runs, and
+the report says so with `METADATA_SKIPPED` or `FREE_STREAM_SKIPPED`. Both are
+in the exit-3 set, like `FRAGMENT_RECOVERY_SKIPPED`: something that was asked
+for did not run. A typed list replaces the file's, so it is refused as before.
+Refusals of the command line itself (`metadata` with `--no-fs` or `--mode
+allocated`) do not depend on the image and stay errors.
+
+Tests: `free_stream::d806_*`, `d188_exit_three_set`.

@@ -211,6 +211,7 @@ Common warning codes:
 | `FRAGMENT_CANDIDATE_LIMIT`, `FRAGMENT_TIME_LIMIT` | Fragment recovery stopped at its budget. |
 | `IMAGE_REASSEMBLY_LIMIT` | `--recover images` stopped some JPEG or PNG heads at a stop, its time limit or a per-head limit before they were finished. |
 | `FRAGMENT_RECOVERY_SKIPPED`, `INDEX_REASSEMBLY_SKIPPED` | `--recover fragments`, `images` or `index` was asked for, but no volume with cluster boundaries was found (for example with `--no-fs`), so that method did not run. |
+| `METADATA_SKIPPED`, `FREE_STREAM_SKIPPED` | The `--config` file asked for `--recover metadata`, `ntfs-history` or `free-stream`, but the image has no volume for it (`free-stream` needs exactly one selected volume), so that pass did not run. Typed on the command line, the same method is refused (exit 1). |
 | `FRAGMENT_JOIN_FAILED`, `IMAGE_REASSEMBLY_FAILED` | Some fragment joins or image reassembly attempts failed with an error, such as a read error, and were skipped. Informational: they do not change the exit code. |
 | `FORMAT_DETECTION_UNREADABLE` | With `--on-read-error skip` or `zero-fill`, part of the first bytes of the image could not be read while its format was detected; those bytes were read as zeros. Pass `--input-format` if the detected format is wrong. |
 | `FRAGMENT_FOOTER_SCAN_FAILED` | The footer scan for fragment recovery failed, so no footer-based join was tried. Heads that declare their own length are still joined. |

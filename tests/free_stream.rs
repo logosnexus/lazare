@@ -445,3 +445,55 @@ fn d255_a_post_pass_without_a_volume_is_refused_before_output() {
         assert!(!json.exists(), "{recover}: a report was written");
     }
 }
+
+/// D-806: a config file serves every image of a case. A pass it asks for that
+/// cannot run on this image is left out with a warning, and the scan goes on;
+/// typed on the command line, it is still refused.
+#[test]
+fn d806_a_pass_from_the_config_file_that_cannot_run_is_left_out() {
+    let picture = corpus("jpeg/jpeg_04_grayscale_512x512.jpg");
+    let two_volumes = common::mbr_two_fat32(&picture, &picture);
+    for (image, method, code) in [
+        (&picture, "metadata", "METADATA_SKIPPED"),
+        (&picture, "ntfs-history", "METADATA_SKIPPED"),
+        (&picture, "free-stream", "FREE_STREAM_SKIPPED"),
+        (&two_volumes, "free-stream", "FREE_STREAM_SKIPPED"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (img, config) = (path("card.img"), path("case.toml"));
+        fs::write(&img, image).unwrap();
+        fs::write(&config, format!("[scan]\nrecover = [\"{method}\"]\n")).unwrap();
+        let run = |out: &str, json: &str, extra: &[&str]| {
+            let mut scan = Command::new(env!("CARGO_BIN_EXE_lazare"));
+            scan.args(["scan", &img, "--config", &config, "-o", out, "--quiet"]);
+            scan.args(["--json-report", json]).args(extra);
+            scan.output().unwrap()
+        };
+
+        let (out, json) = (path("out"), path("report.json"));
+        let done = run(&out, &json, &[]);
+        assert_eq!(done.status.code(), Some(3), "{method}: {done:?}");
+        let report: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        let warnings = report["warnings"].as_array().unwrap().iter();
+        let skipped: Vec<_> = warnings.filter(|w| w["code"] == code).collect();
+        assert_eq!(skipped.len(), 1, "{method}: {report}");
+        let message = skipped[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("--recover {method} ")),
+            "{message}"
+        );
+        assert!(!paths(&report).is_empty(), "{method}: {report}");
+
+        let (out, json) = (path("typed-out"), path("typed.json"));
+        let typed = run(&out, &json, &[&format!("--recover={method}")]);
+        assert_eq!(typed.status.code(), Some(1), "{method}: {typed:?}");
+        let stderr = String::from_utf8_lossy(&typed.stderr);
+        assert!(
+            stderr.contains(&format!("--recover {method} requires")),
+            "{stderr}"
+        );
+        assert!(!Path::new(&out).exists(), "{method}: -o was created");
+        assert!(!Path::new(&json).exists(), "{method}: a report was written");
+    }
+}

@@ -678,6 +678,11 @@ lazare --config case.toml scan disk.img -o recovered --types pdf   # replaces th
   (exit 2) that names the file, the key and its line. The tables of the other
   commands are checked for names and shapes too, so a typo in `[image]` is
   found by a `scan` run.
+- **One file for every image.** `metadata`, `ntfs-history` and `free-stream`
+  need a volume (`free-stream` exactly one). On an image without it, the file's
+  `recover` list does not stop the scan: that pass is left out, and the run
+  exits 3 with `METADATA_SKIPPED` or `FREE_STREAM_SKIPPED`. Typed on the
+  command line, such a method is refused (exit 1) before anything is written.
 - **What it cannot hold:** the image or source (a positional argument),
   `--help`, `--version` and `--config` itself. The old names are not
   accepted in a file; the error gives the new name.
@@ -729,7 +734,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, when files were written before the error (`SCAN_FAILED`) or `--on-read-error abort` ended the scan (`READ_ABORTED`) |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for a typed `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, when files were written before the error (`SCAN_FAILED`) or `--on-read-error abort` ended the scan (`READ_ABORTED`) |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files written until then. Complete files are written while the carve goes on, truncated ones at the end; the `INTERRUPTED` warning says how many carved files were not written. | Partial, `interrupted: true` |

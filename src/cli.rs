@@ -21,7 +21,7 @@ use crate::signatures::DEFAULT_MAX_VALIDATOR_MEMORY;
 use crate::ui;
 use crate::util::{human_size, Extent};
 use anyhow::{bail, Context, Result};
-use args::{history_sources, Cli, Command, InfoArgs, ScanArgs};
+use args::{history_sources, Cli, Command, InfoArgs, RecoverMethod, ScanArgs};
 use clap::{CommandFactory, FromArgMatches};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -182,6 +182,7 @@ fn parse_from(
     }
     if let (Command::Scan(scan), Some(("scan", sub))) = (&mut cli.command, matches.subcommand()) {
         scan.config_file.clone_from(&cli.general.config);
+        scan.recover_from_config = origins.contains_key("recover");
         if let Err((kind, mut message)) = scan.finish(sub) {
             if let (Some(path), Some(scan_def)) = (&typed.config, command.find_subcommand("scan")) {
                 if let Some(note) = config::note_for(&message, scan_def, path, &origins) {
@@ -2136,20 +2137,50 @@ fn hash_scan_source(
     Ok(Hashed::Done(Some(digest)))
 }
 
-/// D-255: a post-pass that cannot run is refused before the scan writes
-/// anything, not after it.
-fn refuse_unrunnable_post_passes(args: &ScanArgs, volumes: &[FsInfo]) -> Result<()> {
-    if args.free_stream && volumes.len() != 1 {
-        bail!("--recover free-stream requires exactly one selected volume; use --partition <N>");
-    }
-    if args.metadata && volumes.is_empty() {
-        bail!("--recover metadata requires at least one selected volume");
-    }
-    Ok(())
+/// The passes after the scan that were asked for and can run on `volumes`, as
+/// (free-stream, metadata). D-255: one that cannot run is refused before the
+/// scan writes anything, not after it. D-806: one from the config file, which
+/// serves every image of a case, is left out with a warning instead.
+fn runnable_post_passes(
+    args: &ScanArgs,
+    volumes: &[FsInfo],
+    warnings: &mut Vec<Warning>,
+) -> Result<(bool, bool)> {
+    let mut runnable = |method: &str, fits: bool, needs: &str, code: &str| {
+        if fits {
+            return Ok(true);
+        }
+        if !args.recover_from_config {
+            bail!("--recover {method} requires {needs}");
+        }
+        warnings.push(Warning::new(
+            code,
+            format!("--recover {method} from the config file did not run: it requires {needs}"),
+        ));
+        Ok(false)
+    };
+    let free_stream = args.free_stream
+        && runnable(
+            "free-stream",
+            volumes.len() == 1,
+            "exactly one selected volume; use --partition <N>",
+            "FREE_STREAM_SKIPPED",
+        )?;
+    let history = !args.recover.contains(&RecoverMethod::Metadata);
+    let metadata = args.metadata
+        && runnable(
+            if history { "ntfs-history" } else { "metadata" },
+            !volumes.is_empty(),
+            "at least one selected volume",
+            "METADATA_SKIPPED",
+        )?;
+    Ok((free_stream, metadata))
 }
 
 /// The optional passes that follow the scan and add to its report.
 struct PostPasses<'a> {
+    free_stream: bool,
+    metadata: bool,
     args: &'a ScanArgs,
     image: &'a OpenedImage,
     volumes: &'a [FsInfo],
@@ -2168,7 +2199,7 @@ impl PostPasses<'_> {
             return Ok(());
         }
         let source = self.image.source.as_ref();
-        if self.args.free_stream {
+        if self.free_stream {
             // D-254: each post-pass gets what is left of --time-budget now,
             // not what was left when the scan started.
             remaining_time_budget(opts, self.args.time_budget, self.open_started);
@@ -2182,7 +2213,7 @@ impl PostPasses<'_> {
             };
             apply_free_stream_pass(report, spec, self.interrupt.clone())?;
         }
-        if self.args.metadata {
+        if self.metadata {
             remaining_time_budget(opts, self.args.time_budget, self.open_started);
             apply_metadata_pass(
                 report,
@@ -2214,7 +2245,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
     ui::release_log()?;
     let len = image.len;
     let source = image.source.as_ref();
-    let selection = select_scan_regions(&args, source, len)?;
+    let mut selection = select_scan_regions(&args, source, len)?;
     announce_scan(&args, &image, &selection.volumes);
 
     let image_mtime = image
@@ -2242,7 +2273,8 @@ fn scan(args: ScanArgs) -> Result<i32> {
     // H-55: opening counts against --time-budget; a scan that starts after the
     // deadline stops on its first check instead of inheriting a fresh budget.
     remaining_time_budget(&mut opts, args.time_budget, open_started);
-    refuse_unrunnable_post_passes(&args, &selection.volumes)?;
+    let (free_stream, metadata) =
+        runnable_post_passes(&args, &selection.volumes, &mut selection.warnings)?;
     let input = scan::ScanInput {
         source,
         image: &image.display,
@@ -2287,6 +2319,8 @@ fn scan(args: ScanArgs) -> Result<i32> {
     };
     let mut report = report;
     let passes = PostPasses {
+        free_stream,
+        metadata,
         args: &args,
         image: &image,
         volumes: &selection.volumes,

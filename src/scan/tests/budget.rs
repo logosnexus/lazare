@@ -332,6 +332,8 @@ fn d188_exit_three_set() {
         "IMAGE_REASSEMBLY_LIMIT",
         "FRAGMENT_FOOTER_SCAN_FAILED",
         "SCAN_FAILED",
+        "METADATA_SKIPPED",
+        "FREE_STREAM_SKIPPED",
     ] {
         assert!(Warning::new(code, "x").incomplete(), "{code}");
     }

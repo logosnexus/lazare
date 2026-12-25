@@ -75,6 +75,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file that these cannot write, for example on a full disk, now gives the
   warning `OUTPUT_WRITE_FAILED` and exit code 3, as in the scan itself.
 
+- **One config file works for every image of a case.** A config file with
+  `recover = ["metadata"]` ended the run with exit code 1 on an image without
+  a file system, and nothing was recovered. The scan now runs without that
+  pass and says so (`METADATA_SKIPPED`, or `FREE_STREAM_SKIPPED` for
+  `free-stream`, exit code 3). Typed on the command line, a method that cannot
+  run is still refused before anything is written.
+
 ### Behavior changes
 
 - **Complete files are written before truncated ones.** Near `--max-output`,

@@ -400,6 +400,9 @@ impl Warning {
                 // D-263: a recovery method the user asked for did not run.
                 | "FRAGMENT_RECOVERY_SKIPPED"
                 | "INDEX_REASSEMBLY_SKIPPED"
+                // D-806: the config file asked for a pass that could not run.
+                | "METADATA_SKIPPED"
+                | "FREE_STREAM_SKIPPED"
                 // D-411: `--signatures` was asked for and not searched.
                 | "CUSTOM_SIGNATURES_SKIPPED"
                 | "OUTPUT_LIMIT"
