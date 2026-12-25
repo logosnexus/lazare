@@ -10,7 +10,7 @@
 //! on the last, one set identifier), and the reader proves the set is whole
 //! and from one acquisition before it reads a chunk.
 
-use lazare::image::fuzz_support::{build_e01_segment, E01SegmentSpec};
+use lazare::image::fuzz_support::{adler32, build_e01_segment, E01SegmentSpec};
 use lazare::image::{open_image, E01Image, InputFormat, MAX_OPEN_SEGMENTS};
 use lazare::io::ImageSource;
 use std::fs;
@@ -312,4 +312,103 @@ fn a_missing_named_file_is_reported_as_missing() {
         error.contains("does not exist"),
         "unexpected error: {error}"
     );
+}
+
+/// One section with its checksummed descriptor; `next` and `done` point at
+/// themselves.
+fn section(out: &mut Vec<u8>, kind: &str, payload: &[u8]) {
+    let at = out.len() as u64;
+    let size = 76 + payload.len() as u64;
+    let next = if matches!(kind, "next" | "done") {
+        at
+    } else {
+        at + size
+    };
+    let mut descriptor = [0u8; 76];
+    descriptor[..kind.len()].copy_from_slice(kind.as_bytes());
+    descriptor[16..24].copy_from_slice(&next.to_le_bytes());
+    descriptor[24..32].copy_from_slice(&size.to_le_bytes());
+    let sum = adler32(&descriptor[..72]);
+    descriptor[72..].copy_from_slice(&sum.to_le_bytes());
+    out.extend_from_slice(&descriptor);
+    out.extend_from_slice(payload);
+}
+
+/// D-793: segment `number` in the original EWF and the SMART layout, section
+/// by section as `ewfacquire -f ewf` and `-f smart` write it: the chunks lie
+/// inside the table section right after its entries, every checksum the layout
+/// has is stored, and later segments hold only their table.
+fn table_layout_segment(media: &[u8], number: usize, segments: usize) -> Vec<u8> {
+    use std::io::Write;
+    const CHUNKS: usize = 3;
+    let mut out = b"EVF\x09\x0d\x0a\xff\x00\x01".to_vec();
+    out.extend_from_slice(&u16::try_from(number).unwrap().to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    if number == 1 {
+        let mut volume = vec![0u8; 94];
+        let chunks = u32::try_from(media.len() / CHUNK).unwrap();
+        for (at, value) in [(0, 1), (4, chunks), (8, 1), (12, 512), (16, chunks)] {
+            volume[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let sum = adler32(&volume[..90]);
+        volume[90..].copy_from_slice(&sum.to_le_bytes());
+        section(&mut out, "volume", &volume);
+    }
+    let first = (number - 1) * CHUNKS * CHUNK;
+    let packed: Vec<Vec<u8>> = media[first..]
+        .chunks(CHUNK)
+        .take(CHUNKS)
+        .map(|chunk| {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(chunk).unwrap();
+            encoder.finish().unwrap()
+        })
+        .collect();
+    let mut table = vec![0u8; 24];
+    table[..4].copy_from_slice(&u32::try_from(packed.len()).unwrap().to_le_bytes());
+    let sum = adler32(&table[..20]);
+    table[20..].copy_from_slice(&sum.to_le_bytes());
+    let mut at = out.len() + 76 + 24 + 4 * packed.len();
+    for chunk in &packed {
+        table.extend_from_slice(&(u32::try_from(at).unwrap() | 0x8000_0000).to_le_bytes());
+        at += chunk.len();
+    }
+    packed
+        .iter()
+        .for_each(|chunk| table.extend_from_slice(chunk));
+    section(&mut out, "table", &table);
+    section(
+        &mut out,
+        if number == segments { "done" } else { "next" },
+        &[],
+    );
+    out
+}
+
+/// D-793: sets of one and of several segments in that layout open and read
+/// back byte for byte, under both of its extensions.
+#[test]
+fn d793_tables_that_hold_their_chunks_open() {
+    for base in ['e', 's'] {
+        for segments in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let media = media(segments * 3, 7);
+            for number in 1..=segments {
+                let name = format!("case.{}", extension(base, number));
+                fs::write(
+                    dir.path().join(name),
+                    table_layout_segment(&media, number, segments),
+                )
+                .unwrap();
+            }
+            let first = dir.path().join(format!("case.{}", extension(base, 1)));
+            let opened = open_image(&first, InputFormat::Auto)
+                .unwrap_or_else(|e| panic!("{base}, {segments} segment(s): {e:#}"));
+            let mut read = vec![0u8; media.len()];
+            assert_eq!(opened.source.len(), media.len() as u64);
+            lazare::io::read_exact_at(opened.source.as_ref(), &mut read, 0).unwrap();
+            assert!(read == media, "{base}, {segments} segment(s)");
+        }
+    }
 }

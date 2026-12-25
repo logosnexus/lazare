@@ -5461,13 +5461,14 @@ an ext backup superblock still raises no FS_BOOT_BACKUP_USED warning (now
 documented); historical records (REPORT, VALIDATION, BENCHMARK, CFREDS).
 ```
 
-### Production fixes, phase 1 — D-792 (2026-12-24, branch `fix/production-phase-1`)
+### Production fixes, phase 1 — D-792, D-793 (2026-12-24, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 1 of the plan drawn up from the lz1 benchmark (files
 lost or mislabelled on real case images).
-Done: D-792 the ZIP data-descriptor search charges the bytes it searched.
-Tests: work_budgets d792_*.
+Done: D-792 the ZIP data-descriptor search charges the bytes it searched,
+D-793 E01 tables that hold their own chunks (ewfacquire -f ewf, -f smart).
+Tests: work_budgets d792_*, imaging_e01 and e01_segments d793_*.
 Not changed: every entry inside an intact archive is still walked to the
 archive's end before it is rejected; partial copies of a cut archive.
 ```

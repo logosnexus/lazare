@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files and for archives written to a pipe) used up `--max-work-per-candidate`
   after a few hundred entries and was reported as `WORK_LIMIT` instead of
   being written. The limit now counts the bytes actually searched.
+- **E01 images in the original EWF and the SMART layout open.** Images
+  written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
+  were refused with "EWF table entries … Adler-32", although `ewfverify`
+  accepts them. These layouts store no checksum there.
 
 ## [0.1.0] — 2026-12-23
 

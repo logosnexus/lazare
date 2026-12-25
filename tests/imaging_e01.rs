@@ -679,3 +679,26 @@ fn d447_an_ewfacquire_e01_has_its_stored_hashes_checked() {
     assert_eq!(stored["sha1"], "10ee56f794f142f12fa4badb632d0e0d5b4e3f1f");
     assert_eq!(stored["sha1_matches"], true);
 }
+
+/// D-793: `ewfacquire -f ewf` and `-f smart` keep the chunks inside the table
+/// section and store no checksum after its entries. The reader took the first
+/// chunk's bytes for that checksum and refused both layouts.
+#[test]
+fn d793_ewfacquire_ewf_and_smart_layouts_are_read() {
+    // tests/fixtures/make_d793.sh; ewfverify reports SUCCESS for both.
+    for name in ["d793_ewfacquire_ewf.e01", "d793_ewfacquire_smart.s01"] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let o = run(&["image", path(&fixture), "--hash-only", "--json"]);
+        assert_eq!(o.status.code(), Some(0), "{name}: {}", text(&o.stderr));
+        let doc = json_of(&o);
+        assert_eq!(doc["size"], 131_072, "{name}");
+        assert_eq!(doc["md5"], "0047af38ccc1eec5d648e72034c481aa", "{name}");
+        assert_eq!(
+            doc["sha256"], "181a1da3473c54c5dfb1fb5c2cc9652dd25ff4b7ef9367927ecd644668155c04",
+            "{name}"
+        );
+        assert_eq!(doc["source_stored_hashes"]["md5_matches"], true, "{name}");
+    }
+}

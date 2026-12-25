@@ -66,7 +66,7 @@ container is detected from magic bytes and segment names; pass
 |---|---|---|
 | Raw or dd image | `raw` | A single file, read directly. |
 | Split raw image | `split` | Concatenated segments `disk.001`, `disk.002`, … Open any segment. |
-| EnCase E01 set | `e01` | Segments `.E01` … `.E99`, then `.EAA` … `.ZZZ` (up to 14 971 files). Open any segment; at most 64 segment files are open at once. |
+| EnCase E01 set | `e01` | Segments `.E01` … `.E99`, then `.EAA` … `.ZZZ` (up to 14 971 files), or a SMART set (`.s01` …). Open any segment; at most 64 segment files are open at once. |
 | VHD | `vhd` | Fixed or dynamic. The dynamic reader uses the block allocation table; `--vhd-sector-bitmap honour` also applies the per-sector bitmap. |
 | VMDK | `vmdk` | A descriptor with flat or sparse extents. Extents outside the descriptor's directory are refused unless you pass `--allow-external-extents`. |
 | Standard input | `stdin` (or `-`) | Spooled to a temporary file (random access is required) and removed when the command exits. Limit with `--max-stdin-bytes`, place with `--spool-dir`. |

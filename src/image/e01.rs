@@ -1230,6 +1230,30 @@ fn check_entries_adler(
     Ok(())
 }
 
+/// D-793: the check above for a table whose entries are relative to `base`.
+/// The original EWF layout and the SMART one (`ewfacquire -f ewf`, `-f smart`)
+/// keep the chunks inside the table section and store no checksum after the
+/// entries: the first chunk starts right there, and its first bytes are not
+/// an Adler-32. Every other layout keeps all chunks before the table.
+fn check_entries(
+    file: &RawFile,
+    entries: &[u8],
+    (entries_offset, base): (u64, u64),
+    section_end: u64,
+    seen: &mut Checksums,
+) -> Result<()> {
+    let (offsets, _) = entries.as_chunks::<4>();
+    let first_chunk = offsets
+        .iter()
+        .map(|raw| u64::from(u32::from_le_bytes(*raw) & 0x7fff_ffff))
+        .min()
+        .and_then(|relative| base.checked_add(relative));
+    if first_chunk == entries_offset.checked_add(entries.len() as u64) {
+        return Ok(());
+    }
+    check_entries_adler(file, entries, entries_offset, section_end, seen)
+}
+
 /// D-240: the `error2` section's header and run array carry their own
 /// Adler-32 checksums, like the table's.
 fn check_error2(
@@ -1316,12 +1340,12 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
             let count = le_u32(&header, 0, "EWF table entry count")? as usize;
             let base = le_u64(&header, 8, "EWF table base offset")?;
             if count != 0 {
-                let entries_offset = data_offset
+                let entries_at = data_offset
                     .checked_add(24)
                     .context("EWF table offset overflow")?;
                 let entries_len = count.checked_mul(4).context("EWF table size overflow")?;
                 check_chunk_budget((chunks.len() as u64).saturating_add(count as u64), limits)?;
-                if entries_offset
+                if entries_at
                     .checked_add(entries_len as u64)
                     .context("EWF table range overflow")?
                     > file_len
@@ -1331,8 +1355,8 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
                 chunks
                     .try_reserve_exact(count)
                     .map_err(|_| anyhow!("cannot reserve E01 chunk table"))?;
-                let entries = read_vec_at(file, entries_offset, entries_len)?;
-                check_entries_adler(file, &entries, entries_offset, section_end, &mut seen)?;
+                let entries = read_vec_at(file, entries_at, entries_len)?;
+                check_entries(file, &entries, (entries_at, base), section_end, &mut seen)?;
                 for i in 0..count {
                     if i % 4096 == 0 && open_stopped(limits) {
                         return Err(OpenStopped.into());

@@ -9899,3 +9899,23 @@ known entries of an archive already carved is left to the work on partial
 archives. Tests:
 `work_budgets::d792_a_zip_of_many_streamed_entries_fits_the_default_work_limit`,
 `work_budgets::d792_a_missing_zip_descriptor_is_still_charged`.
+
+## D-793. An E01 table that holds its chunks stores no entry checksum (2026-12-24)
+
+`check_entries_adler` read the four bytes after a `table` section's entries
+as their Adler-32. The original EWF layout and the SMART one (`ewfacquire -f
+ewf`, `-f smart`) have no such checksum: their chunks lie inside the table
+section and the first one starts right after the entries. Its bytes were
+taken for a checksum, and the image was refused although `ewfverify` accepts
+it. The entries are now checked unless the lowest chunk offset they name is
+exactly that position. The lowest offset separates the layouts in all 13
+that `ewfacquire` writes; in the others every chunk lies before the table,
+so one damaged entry cannot switch the check off, and a permuted table is
+still refused (D-182). A skipped check is not counted as an empty checksum
+(D-239). In the two layouts a permutation of the entries cannot be seen at
+open; the stored MD5 finds it. Measured with `lazare image --hash-only`: 13
+one-segment images and six sets of 3 to 11 segments read back with the
+SHA-256 of their source (13 of 19 before). Fixtures:
+`tests/fixtures/make_d793.sh`. Tests:
+`imaging_e01::d793_ewfacquire_ewf_and_smart_layouts_are_read`,
+`e01_segments::d793_tables_that_hold_their_chunks_open`.
