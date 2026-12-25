@@ -125,6 +125,53 @@ fn output_limit_reports_the_skipped_candidate_count() {
     );
 }
 
+/// D-802: complete files are written before truncated ones. A cut archive in
+/// front of two photos used to take all of `--max-output`, and the photos
+/// were not written. A file keeps the name it has without the limit.
+#[test]
+fn d802_complete_files_are_written_before_truncated_ones() {
+    let mut image = streamed_zip(3, 20_000);
+    image.truncate(50_000);
+    for _ in 0..2 {
+        image.extend_from_slice(&[0u8; 4096]);
+        image.extend_from_slice(JPEG_1X1);
+    }
+    let mut opts = scan_options(vec![FileType::Zip, FileType::Jpeg], ScanMode::Raw);
+    opts.min_size = 1;
+
+    let all = run_raw(image.clone(), &opts).unwrap();
+    let names: Vec<&str> = all.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names[0].starts_with("00001_zip"), "{names:?}");
+
+    let photos = 2 * JPEG_1X1.len() as u64;
+    opts.max_output = all.files[0].size;
+    let report = run_raw(image.clone(), &opts).unwrap();
+    let kept: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(kept, names[1..]);
+    assert_eq!(report.stats.bytes_written, photos);
+    let limit = |report: &ScanReport| {
+        let mut found = report.warnings.iter().filter(|w| w.code == "OUTPUT_LIMIT");
+        found.next().expect("OUTPUT_LIMIT warning").message.clone()
+    };
+    let message = limit(&report);
+    assert!(
+        message.contains("1 candidate(s) were not written, 0 of them complete"),
+        "{message}"
+    );
+
+    // No room for the second photo: nothing after it is written either.
+    opts.max_output = photos - 1;
+    let report = run_raw(image, &opts).unwrap();
+    let kept: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(kept, names[1..2]);
+    let message = limit(&report);
+    assert!(
+        message.contains("2 candidate(s) were not written, 1 of them complete"),
+        "{message}"
+    );
+}
+
 #[test]
 fn wall_clock_budget_flags_partial_results_as_nondeterministic() {
     let mut opts = scan_options(vec![FileType::Jpeg], ScanMode::Raw);

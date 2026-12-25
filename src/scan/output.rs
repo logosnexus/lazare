@@ -741,6 +741,33 @@ fn reserve_write_buffer<'a>(
     }
 }
 
+/// D-802: the files in the order they are written, each with its place in
+/// `files`, and how many of them are complete. Those go first, so a stop or
+/// `--max-output` costs truncated files before complete ones.
+fn write_order(files: &[CarvedData]) -> (Vec<(usize, &CarvedData)>, usize) {
+    let (mut order, truncated): (Vec<_>, Vec<_>) = files
+        .iter()
+        .enumerate()
+        .partition(|(_, data)| data.analysis.status(data.repaired) != Status::Truncated);
+    let complete = order.len();
+    order.extend(truncated);
+    (order, complete)
+}
+
+/// D-802: `OUTPUT_LIMIT` for the files a scan left out: how many, and how many
+/// of them are complete.
+fn carve_limit_warning(
+    (skipped, complete): (usize, usize),
+    written: u64,
+    output_limit: u64,
+) -> Warning {
+    let mut warning = output_limit_warning(skipped, written, output_limit);
+    warning
+        .message
+        .push_str(&format!(", {complete} of them complete"));
+    warning
+}
+
 fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcome> {
     let WriteCtx(_, out_dir, files, volumes, _, opts, budget, stop, _) = ctx;
     // With more than one scanned volume each file goes into its own
@@ -773,7 +800,7 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     // tracks the bytes already staged so `--max-output` selects the same files
     // as the historical per-file path.
     let mut accepted = 0u64;
-    let mut skipped_output = 0usize;
+    let mut skipped_output = (0usize, 0usize);
     let mut not_written = 0usize;
     let batch_size = if opts.sync == SyncMode::Batch {
         SYNC_BATCH
@@ -796,20 +823,22 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
         };
     }
 
-    for (idx, data) in files.iter().enumerate() {
-        write_status.update_status(idx as u64, 0);
+    let (order, complete) = write_order(files);
+    for (done, (idx, data)) in order.into_iter().enumerate() {
+        write_status.update_status(done as u64, 0);
         if stop.check() {
             // H-28: the current output, if any, is always finished and
             // atomically renamed before the next iteration checks the flag.
             // No partially written file is left behind.
-            not_written = files.len().saturating_sub(idx);
+            not_written = files.len().saturating_sub(done);
             if let Err(e) = flush_pending!() {
                 failure = Some(e);
             }
             break;
         }
         if accepted.saturating_add(data.output_len) > output_limit {
-            skipped_output = files.len().saturating_sub(idx);
+            let left = files.len().saturating_sub(done);
+            skipped_output = (left, complete.saturating_sub(done));
             if let Err(e) = flush_pending!() {
                 failure = Some(e);
             }
@@ -854,9 +883,10 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
             failure = Some(e);
         }
     }
-    if skipped_output > 0 {
-        warnings.push(output_limit_warning(skipped_output, written, output_limit));
+    if skipped_output.0 > 0 {
+        warnings.push(carve_limit_warning(skipped_output, written, output_limit));
     }
+    records.sort_by_key(|record| record.seq);
     if opts.verbose {
         let cleanup_failed = warnings
             .iter()

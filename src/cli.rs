@@ -1607,6 +1607,17 @@ fn add_free_stream_stats(
         .saturating_add(stream_report.stats.repaired);
 }
 
+/// D-802: the number for the next file. A file that was not written keeps its
+/// number, so this is not the count plus one.
+fn next_seq(files: &[scan::CarvedFile]) -> u64 {
+    files
+        .iter()
+        .map(|file| file.seq)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
 /// H-27: translate the free-stream report into physical image coordinates and
 /// merge it into the physical report. Results already produced by the normal
 /// pass are removed by SHA-256, not by name or offset.
@@ -1636,7 +1647,7 @@ fn merge_free_stream_report(
         .iter()
         .map(|file| file.sha256.clone())
         .collect::<HashSet<_>>();
-    let mut seq = report.files.len() as u64 + 1;
+    let mut seq = next_seq(&report.files);
     let mut added = 0usize;
     let mut duplicates = 0usize;
     let mut copied_bytes = 0u64;
@@ -1931,7 +1942,7 @@ fn apply_metadata_pass(
     if volumes.is_empty() {
         bail!("--recover metadata requires at least one selected volume");
     }
-    let start_seq = report.files.len() as u64 + 1;
+    let start_seq = next_seq(&report.files);
     let mut known = report
         .files
         .iter()

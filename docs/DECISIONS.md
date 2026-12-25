@@ -10143,3 +10143,26 @@ same files as before. Tests: `cut_zips`, and the unit tests
 intact, cut, damaged and headless archives. A streamed entry whose descriptor
 never comes is now rejected without a walk, so the D-792 test that such a
 search is charged puts a complete entry in front of it.
+
+## D-802. Complete files are written before truncated ones (2026-12-24)
+
+Files were written in image order until `--max-output` was reached. One long
+truncated file in front could take the room of every complete file behind it,
+as on the benchmark's `workstation.vmdk` (D-801 removed the cause there, not
+the rule). The writer now takes the complete files first (repaired and joined
+ones among them), then the truncated ones, each in image order, and still ends
+at the first file that does not fit. A stop during writing follows the same
+order. The warning says how many of the files left out are complete.
+
+A file keeps the number of its place among all kept files, so its name does
+not depend on the limit, and the report lists files by that number. The gaps
+this leaves were already possible (`SOURCE_CHANGED`), but the free-stream and
+metadata passes continued at the file count plus one, which gave a number
+twice after a gap. They now continue after the highest number.
+
+Alternatives not chosen: going on to smaller files after the first that does
+not fit would use the room better, but the files left out would no longer be
+the last ones. Numbering in writing order would have no gaps, but the same
+file would change its name with the limit.
+
+Tests: `work_budgets::d802_*`, `metadata::d802_*`.

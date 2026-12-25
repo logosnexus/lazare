@@ -1630,6 +1630,41 @@ fn metadata_output_cap_is_reserved_before_a_single_write() {
     assert!(warnings.iter().any(|w| w["code"] == "OUTPUT_LIMIT"));
 }
 
+/// D-802: a file left out by `--max-output` keeps its number, so the files the
+/// metadata pass adds are numbered after the highest one in the report, not
+/// after their count, which would give a number twice.
+#[test]
+fn d802_added_files_are_numbered_after_a_file_that_was_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = png_1x1();
+    // The clusters of the deleted picture are in use again, so only its
+    // directory entry leads to it.
+    let mut image = fat_image_with_reuse(&picture, &[(0, 0x0FFF_FFFF)]);
+    let photo = corpus("jpeg/jpeg_01_baseline_640x480.jpg");
+    let cut = &photo[..photo.len() / 2];
+    let at = DATA_START + 8 * CLUSTER;
+    image[at..at + cut.len()].copy_from_slice(cut);
+    let next = at + cut.len().next_multiple_of(CLUSTER) + CLUSTER;
+    image[next..next + JPEG_1X1.len()].copy_from_slice(JPEG_1X1);
+
+    let limit = cut.len().to_string();
+    let scan = scan_with(&image, dir.path(), true, &["--max-output", &limit]);
+    let files = scan.report["files"].as_array().unwrap();
+    let found: Vec<(u64, &str)> = files
+        .iter()
+        .map(|f| (f["seq"].as_u64().unwrap(), f["sha256"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (2, sha256(JPEG_1X1).as_str()),
+            (3, sha256(&picture).as_str())
+        ],
+        "{}",
+        scan.report
+    );
+}
+
 #[test]
 fn metadata_memory_cap_bounds_materialised_candidate_bytes() {
     let dir = tempfile::tempdir().unwrap();

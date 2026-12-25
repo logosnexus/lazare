@@ -48,8 +48,8 @@ A carve of a custom signature (`--signatures`) uses the definition's name in
 place of the type and its extension, for example
 `00042_tar-ustar_0000000000a00000.tar`.
 
-Sequence numbers can have gaps after nested files are removed; that is
-expected. Names recovered with `--recover metadata` are reported in the JSON report but
+Sequence numbers follow the order on the image. They can have gaps: a file
+left out because of `--max-output` or a stop keeps its number. Names recovered with `--recover metadata` are reported in the JSON report but
 are never used as output paths.
 
 ## Status and validity

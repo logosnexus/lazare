@@ -321,7 +321,7 @@ repaired file records, is explained in [Reports and evidence](REPORTS.md).
 | `--case-number`, `--examiner` | Case details stored in the report (`case_id` in the JSON). |
 | `--report-max-regions N` | Rows of `regions[]` kept in detail before rows of the same state are summarised (default 4096). |
 | `--hash-image` | A SHA-256 of the whole source, streamed (can be slow). |
-| `--max-output` | Cap on bytes written by one scan (default 4 GiB). |
+| `--max-output` | Cap on bytes written by one scan (default 4 GiB). Complete files are written first, then truncated ones. |
 | `--sync each\|batch\|none` | How often outputs are flushed to disk (default `batch`). |
 
 A report, log or session may sit inside `OUT`, but not under the name of a

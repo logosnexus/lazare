@@ -56,6 +56,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Behavior changes
 
+- **Complete files are written before truncated ones.** Near `--max-output`,
+  or when a run is stopped while it writes, truncated files are now the ones
+  left out. The `OUTPUT_LIMIT` warning says how many of the missing files are
+  complete. File names and the order in the reports stay the same; a file that
+  is left out keeps its number, so the numbers can have gaps.
 - **Disk images in a format Lazare does not read are refused.** VHDX, QCOW,
   QCOW2 and VDI images, and a VHD whose footer is damaged or cut off, were
   read as raw data without a warning, which gave partial results at offsets
