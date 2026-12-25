@@ -491,6 +491,34 @@ fn d376_a_wiped_primary_superblock_is_replaced_by_the_backup() {
     assert_eq!(ours, oracle_free("ext4_uninit", 4096, info.cluster_size));
 }
 
+/// D-808: the scan report says that the primary superblock was not usable and
+/// which backup was read, as it does for a backup boot sector.
+#[test]
+fn d808_the_scan_report_names_the_backup_superblock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = image("ext4_uninit");
+    for (name, wiped) in [("whole", false), ("wiped", true)] {
+        if wiped {
+            bytes[1024..2048].fill(0);
+        }
+        let path = dir.path().join(name).with_extension("img");
+        std::fs::write(&path, &bytes).unwrap();
+        let (report, stderr) = scan_report(&path, &dir.path().join(name), &[]);
+        let used = &report["filesystem"]["details"]["superblock"];
+        let warnings = report["warnings"].as_array().unwrap();
+        let said: Vec<&str> = warnings
+            .iter()
+            .filter(|w| w["code"] == "FS_SUPERBLOCK_BACKUP_USED")
+            .filter_map(|w| w["message"].as_str())
+            .collect();
+        assert_eq!(said.len(), usize::from(wiped), "{name}: {stderr}");
+        assert_eq!(used.is_string(), wiped, "{name}: {used}");
+        if wiped {
+            assert!(said[0].contains(used.as_str().unwrap()), "{said:?}");
+        }
+    }
+}
+
 #[test]
 fn d376_stale_backup_descriptors_never_call_used_space_free() {
     // The primary descriptor table is gone too, so only the backup copy,

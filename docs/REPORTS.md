@@ -206,7 +206,7 @@ Common warning codes:
 | `NESTED_KEPT` (note) | Files lie inside a larger complete file at positions where that format stores no files, so they were kept as files of their own. The message counts them by the type of the larger file, which is often damaged or fragmented. Not a reason for exit code 3. |
 | `VOLUME_PARSE_FAILED` | A recognised partition could not be parsed; it was scanned raw. |
 | `VOLUME_ALLOCATION_UNKNOWN` | A volume's allocation map could not be used, so no space in it is known to be free. `auto` scanned the whole volume (live files included), `unallocated` none of it, `allocated` all of it. |
-| `FS_BOOT_BACKUP_USED` | Sector 0 was unusable and the backup boot sector was used. |
+| `FS_BOOT_BACKUP_USED`, `FS_SUPERBLOCK_BACKUP_USED` | The primary boot sector (FAT32, exFAT, NTFS) or superblock (ext2/3/4) of a volume was unusable, so the volume was read through the backup copy that the message names. It does not change the exit code. |
 | `IMAGE_MODIFIED` | The source changed while it was being scanned. |
 | `FRAGMENT_CANDIDATE_LIMIT`, `FRAGMENT_TIME_LIMIT` | Fragment recovery stopped at its budget. |
 | `IMAGE_REASSEMBLY_LIMIT` | `--recover images` stopped some JPEG or PNG heads at a stop, its time limit or a per-head limit before they were finished. |

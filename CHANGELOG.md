@@ -87,6 +87,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   results. It now exits 0 and says that there is nothing to check. An empty
   `SHA256SUMS` by itself is still an error.
 
+- **A damaged ext superblock is reported.** An ext2/3/4 volume read through its
+  backup superblock now gives the warning `FS_SUPERBLOCK_BACKUP_USED` with the
+  position of the backup. Only a detail of the volume said so before. The exit
+  code does not change.
+
 ### Behavior changes
 
 - **Complete files are written before truncated ones.** Near `--max-output`,

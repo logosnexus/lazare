@@ -201,10 +201,11 @@ When the boot sector of a volume is wiped, the backup copy that the format
 keeps is used instead (FAT32 sector 6, exFAT sector 12, NTFS the last sector)
 and the report says so with `FS_BOOT_BACKUP_USED`. An ext2/3/4 volume whose
 primary superblock is unusable is read through the backup in block group 1;
-its `superblock` detail in `info` and in the report says
-`backup in group 1 at byte N`. XFS secondary superblocks are not used. A partition that is
-recognised but cannot be parsed raises `VOLUME_PARSE_FAILED` and is scanned
-raw; its regions carry `may_contain_allocated: true`.
+the report says so with `FS_SUPERBLOCK_BACKUP_USED`, and the `superblock`
+detail in `info` and in the report says `backup in group 1 at byte N`. XFS
+secondary superblocks are not used. A partition that is recognised but cannot
+be parsed raises `VOLUME_PARSE_FAILED` and is scanned raw; its regions carry
+`may_contain_allocated: true`.
 
 When a volume parses but its allocation map cannot be used (an NTFS `$Bitmap`
 or exFAT allocation bitmap that is too short, or that marks the volume's own

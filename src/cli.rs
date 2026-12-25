@@ -1153,16 +1153,22 @@ fn select_scan_regions(
         detect_all_selection(args, source, len, needs_fs, include_gaps)?
     };
 
-    for volume in &selection.volumes {
-        if let Some(note) = volume.details.get("boot_sector") {
-            selection.warnings.push(Warning::new(
-                "FS_BOOT_BACKUP_USED",
-                format!(
-                    "the primary boot sector of the {} volume at byte {} is unusable; \
-                     its metadata was read through the {note}",
-                    volume.kind, volume.offset
-                ),
-            ));
+    // A parser gives this detail only for a backup, with its position.
+    for (detail, name, code) in [
+        ("boot_sector", "boot sector", "FS_BOOT_BACKUP_USED"),
+        ("superblock", "superblock", "FS_SUPERBLOCK_BACKUP_USED"),
+    ] {
+        for volume in &selection.volumes {
+            if let Some(note) = volume.details.get(detail) {
+                selection.warnings.push(Warning::new(
+                    code,
+                    format!(
+                        "the primary {name} of the {} volume at byte {} is unusable; \
+                         its metadata was read through the {note}",
+                        volume.kind, volume.offset
+                    ),
+                ));
+            }
         }
     }
     let raw = args.mode == ScanMode::Raw;

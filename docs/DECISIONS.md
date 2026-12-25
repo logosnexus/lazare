@@ -10330,3 +10330,17 @@ since a manifest that was cut short looks the same, and so does another JSON
 file with an empty `files[]`.
 
 Test: `verify_and_docs::d807_*`.
+
+## D-808. A warning when an ext backup superblock is used (2026-12-25)
+
+A FAT32, exFAT or NTFS volume read through its backup boot sector raises
+`FS_BOOT_BACKUP_USED`. An ext volume read through the backup superblock in
+group 1 (D-376) only had a `superblock` detail in `filesystem` and `info`, so
+the report did not tell the examiner that the primary one is damaged.
+
+It now raises `FS_SUPERBLOCK_BACKUP_USED`, with the group and the byte of the
+backup in the message. A code of its own, because a superblock is no boot
+sector and ext has both. Like the other code it does not change the exit
+status: the volume was read.
+
+Test: `ext4::d808_*`.
