@@ -5484,12 +5484,14 @@ archive's end before it is rejected; partial copies of a cut archive; files
 are still written only after all carving is done.
 ```
 
-### Production fixes, phase 2 — D-800 (2026-12-24, branch `fix/production-phase-1`)
+### Production fixes, phase 2 — D-800 to D-801 (2026-12-24, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 2 of the same plan (output, memory and time on large
 images), one commit per fix, no push.
 Done: D-800 a repaired ZIP covers only the entries it holds, so the intact
-entries behind a damaged one are written.
-Tests: cut_zips.
+entries behind a damaged one are written; D-801 the entries of a ZIP archive
+are followed once, so a cut one is written once and an intact one is not
+walked again from every entry.
+Tests: cut_zips, zip_runs::tests::d801_*.
 ```

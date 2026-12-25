@@ -74,18 +74,32 @@ fn collect_outcomes(
                     ));
                 }
             }
+            CarveOutcome::ZipPart(offset) => {
+                stats.suppressed_zip_parts += 1;
+                if opts.verbose {
+                    crate::ui::negative(format_args!(
+                        "entry at byte {offset} is part of a cut ZIP that is carved already"
+                    ));
+                }
+            }
             CarveOutcome::NotComplete => {
                 stats.skipped_complete_only += 1;
                 if opts.verbose {
                     crate::ui::negative(format_args!("truncated file skipped (--complete-only)"));
                 }
             }
-            CarveOutcome::TooLargeTruncated { offset, kind, size } => {
+            CarveOutcome::TooLargeTruncated {
+                offset,
+                kind,
+                size,
+                note,
+            } => {
                 stats.too_large_truncated += 1;
+                let note = note.map_or_else(String::new, |note| format!("; {note}"));
                 warnings.push(Warning::for_candidate(
                     "TRUNCATED_TOO_LARGE",
                     format!(
-                        "truncated {} at byte {offset} is {size} byte(s), exceeding --max-truncated-size {}",
+                        "truncated {} at byte {offset} is {size} byte(s), exceeding --max-truncated-size {}{note}",
                         kind.label(),
                         opts.max_truncated_size
                     ),

@@ -356,6 +356,128 @@ impl LocalHeader {
     }
 }
 
+/// D-801: the bytes of a local header that [`entry_extent`] looks at.
+pub(crate) const HEADER_SPAN: usize = LOCAL_LEN + MAX_NAME;
+
+/// D-801: how far one local entry reaches, counted from its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryExtent {
+    /// The entry is this long.
+    Known(u64),
+    /// The sizes are in a descriptor behind the data, which starts here.
+    Streamed {
+        data: u64,
+        /// The data is stored as it is, so both sizes must be the same.
+        stored: bool,
+    },
+}
+
+/// D-801: the entry whose header `header` starts with, by the rules for plain
+/// archives; `None` where [`walk`] stops too. `header` holds [`HEADER_SPAN`]
+/// bytes, or all there are.
+pub(crate) fn entry_extent(header: &[u8]) -> Option<EntryExtent> {
+    if le32(header, 0)? != LOCAL_SIG {
+        return None;
+    }
+    let local = LocalHeader::parse(header, 0)?;
+    if local.problem(Profile::Archive).is_some() {
+        return None;
+    }
+    let name = header.get(LOCAL_LEN..LOCAL_LEN + local.name_len)?;
+    if !name_plausible(name) {
+        return None;
+    }
+    let data = (LOCAL_LEN + local.name_len + local.extra_len) as u64;
+    let stored = local.stored_plain();
+    if local.streamed() {
+        return Some(EntryExtent::Streamed { data, stored });
+    }
+    if stored && local.csize != local.usize {
+        return None;
+    }
+    Some(EntryExtent::Known(data + u64::from(local.csize)))
+}
+
+/// D-801: the most bytes before and from a `PK` that [`descriptor_end`]
+/// needs.
+pub(crate) const DESCRIPTOR_REACH: (usize, usize) = (DESCRIPTOR_NOSIG_LEN, DESCRIPTOR_LEN);
+
+/// D-801: the end of an entry whose sizes are behind its data, when the `PK`
+/// at `q` belongs to its descriptor: the index of the first byte after the
+/// entry, and whether the sizes allow it. `rel` is the length of the data in
+/// front of `q`.
+pub(crate) fn descriptor_end(
+    data: &[u8],
+    q: usize,
+    rel: u64,
+    stored: bool,
+) -> Option<(usize, bool)> {
+    let found = descriptor_at(data, q, rel)?;
+    Some((found.next, !stored || found.csize == found.usize))
+}
+
+/// D-801: the bytes [`directory_record`] looks at: a ZIP64 end record.
+pub(crate) const DIRECTORY_SPAN: usize = 56;
+
+/// D-801: one record of a central directory, or what ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryRecord {
+    /// The record of one entry, this long.
+    Entry(u64),
+    /// The end record, this long with its comment. The directory starts
+    /// `offset` bytes after the archive.
+    End { len: u64, offset: u64 },
+    /// The end of a ZIP64 archive that does not say here where it starts.
+    Zip64,
+}
+
+/// D-801: the record that `data` starts with; `None` when it is cut or no
+/// record of a central directory.
+pub(crate) fn directory_record(data: &[u8]) -> Option<DirectoryRecord> {
+    let length = |at: usize| le16(data, at).map(u64::from);
+    match le32(data, 0)? {
+        CENTRAL_SIG if data.len() >= CENTRAL_LEN => Some(DirectoryRecord::Entry(
+            CENTRAL_LEN as u64 + length(28)? + length(30)? + length(32)?,
+        )),
+        EOCD_SIG if data.len() >= EOCD_LEN => {
+            let offset = le32(data, 16)?;
+            if offset == u32::MAX || length(10)? == u64::from(u16::MAX) {
+                return Some(DirectoryRecord::Zip64);
+            }
+            Some(DirectoryRecord::End {
+                len: EOCD_LEN as u64 + length(20)?,
+                offset: u64::from(offset),
+            })
+        }
+        ZIP64_EOCD_SIG => match data.get(48..DIRECTORY_SPAN) {
+            Some(offset) => Some(DirectoryRecord::End {
+                len: DIRECTORY_SPAN as u64,
+                offset: u64::from_le_bytes(<[u8; 8]>::try_from(offset).ok()?),
+            }),
+            None => Some(DirectoryRecord::Zip64),
+        },
+        ZIP64_LOCATOR_SIG => Some(DirectoryRecord::Zip64),
+        _ => None,
+    }
+}
+
+/// D-801: `data` starts with the signature of a local header, or of a central
+/// directory.
+pub(crate) fn goes_on_with(data: &[u8]) -> Option<ZipPart> {
+    match le32(data, 0)? {
+        LOCAL_SIG => Some(ZipPart::Entry),
+        CENTRAL_SIG => Some(ZipPart::Directory),
+        _ => None,
+    }
+}
+
+/// D-801: what follows a complete entry inside an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZipPart {
+    Entry,
+    Directory,
+}
+
 /// Parse one local header at `pos`. `first` decides whether an unsupported
 /// feature rejects the candidate or only marks the archive as damaged.
 fn parse_local(

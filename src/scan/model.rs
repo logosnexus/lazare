@@ -664,6 +664,10 @@ pub struct ScanStats {
     pub duplicate_hashes: usize,
     /// Nested outputs suppressed.
     pub suppressed_nested: usize,
+    /// Entries of a ZIP archive without its end that are already in the file
+    /// carved from an earlier entry. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub suppressed_zip_parts: usize,
     /// Number of truncated outputs.
     pub truncated: usize,
     /// Whether repair was applied.

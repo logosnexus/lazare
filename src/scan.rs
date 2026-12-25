@@ -93,6 +93,7 @@ mod prob_images;
 mod reassemble;
 mod repair;
 mod summary;
+mod zip_runs;
 
 // LZ-13: the scan stages live in the submodules below. Their public items keep
 // their `crate::scan::` paths through these re-exports; the stage-internal
@@ -119,6 +120,7 @@ pub use prob_images::fuzz_image_reassembly;
 pub use reassemble::fuzz_index_reassembly;
 use repair::*;
 pub use summary::*;
+use zip_runs::*;
 
 /// A contained panic in one candidate or fragment-join attempt.
 #[derive(Debug, Clone, Serialize)]
@@ -318,10 +320,15 @@ enum CarveOutcome {
         score: u8,
     },
     NotComplete,
+    /// D-801: an entry, at this offset, of a cut ZIP that is already in the
+    /// file carved from an earlier entry.
+    ZipPart(u64),
     TooLargeTruncated {
         offset: u64,
         kind: FileType,
         size: u64,
+        /// More to say about the file, for the warning.
+        note: Option<String>,
     },
 }
 
@@ -805,7 +812,7 @@ pub fn run_scan(
     // D-740 (review N5): the kept records leave the write buffer free.
     let mut records = HeldCharge::keeping(&budget, WRITE_BUF_LEN);
     let (outcomes, budget) = carve_candidates(
-        source,
+        (source, skip_unreadable.then_some(unreadable_regions)),
         &candidates,
         (opts, thread_count),
         &pool,

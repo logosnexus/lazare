@@ -390,11 +390,13 @@ fn d792_a_zip_of_many_streamed_entries_fits_the_default_work_limit() {
 
 /// D-792: the search for a descriptor that never comes is still charged: the
 /// reads of the growing buffer take 1.6 MB of the 2.5 MB allowed, the search
-/// takes the rest.
+/// takes the rest. The entry in front is complete, since a file without a
+/// complete entry is not carved at all (D-801).
 #[test]
 fn d792_a_missing_zip_descriptor_is_still_charged() {
-    let mut image = streamed_zip(1, 600);
-    image.truncate(300);
+    let mut image = streamed_zip(2, 600);
+    let second = image.windows(4).rposition(|w| w == b"PK\x03\x04").unwrap();
+    image.truncate(second + 300);
     for _ in 0..40_000 {
         // A descriptor signature whose compressed size does not match.
         image.extend_from_slice(b"PK\x07\x08\0\0\0\0\x01\0\0\0\x01\0\0\0");

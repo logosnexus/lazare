@@ -58,6 +58,7 @@ fn strip_v2_fields(value: &mut serde_json::Value) {
         stats.remove("skipped_verified_only");
         stats.remove("too_large_truncated");
         stats.remove("cleanup_failed");
+        stats.remove("suppressed_zip_parts");
     }
     if let Some(files) = obj.get_mut("files").and_then(|v| v.as_array_mut()) {
         for file in files {

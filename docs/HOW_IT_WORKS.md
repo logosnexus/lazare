@@ -165,6 +165,15 @@ it. Files that only lie between its pieces fail these rules and are written on
 their own; the `NESTED_KEPT` note counts them. `--keep-nested` keeps every
 nested file.
 
+Every entry of a ZIP archive starts with the same header as the archive, so
+each one looks like the start of a file. Before carving, Lazare steps from
+entry to entry once to see where they lead. An entry in front of an end record
+belongs to the archive that record describes. Where the end is missing, the
+archive is written once, from its first entry; a later entry is written only
+when no file before it holds it, for example behind a damaged entry at which
+`--repair` had to stop. `stats.suppressed_zip_parts` in the report counts the
+others, also with `--keep-nested`.
+
 ## 8. Fragment recovery (opt-in)
 
 By default a fragmented file is truncated or rejected, because a carver cannot

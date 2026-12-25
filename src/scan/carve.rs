@@ -3,8 +3,10 @@
 
 use super::*;
 
+/// Carve `candidates` in order. `unreadable` holds the regions whose files
+/// are left out, under `--on-read-error skip`.
 pub(super) fn carve_candidates(
-    source: &dyn ImageSource,
+    (source, unreadable): (&dyn ImageSource, Option<&RegionLog>),
     candidates: &[Candidate],
     (opts, thread_count): (&ScanOptions, usize),
     pool: &rayon::ThreadPool,
@@ -24,20 +26,30 @@ pub(super) fn carve_candidates(
     // Results may pin at most half the pool, so the carve buffers of the
     // candidates still to come keep room to work.
     let records_cap = budget.limit() / 2;
-    for batch in candidates.chunks(batch_size.max(1)) {
-        if stop.check() {
-            break;
-        }
-        let batch_out = carve_batch(source, batch, opts, &budget, pool, &carve_progress, stop)?;
+    // D-801: entries of one ZIP archive are not walked again one by one.
+    let mut runs = ZipRuns::follow(
+        (source, candidates),
+        (opts, unreadable),
+        pool,
+        stop,
+        &budget,
+    )?;
+    let mut rest = candidates;
+    while !rest.is_empty() && !stop.check() {
+        let batch = runs.batch(rest, batch_size);
+        rest = rest.get(batch.len..).unwrap_or(&[]);
+        let carve = &batch.carve;
+        let carved = carve_batch(source, carve, opts, &budget, pool, &carve_progress, stop)?;
+        carve_progress
+            .done
+            .fetch_add(batch.settled() as u64, Ordering::Relaxed);
+        let batch_out = runs.finish(batch, carved);
         // D-309: the results stay until the write stage, so they are charged
         // for the rest of the scan. When they no longer fit, the candidates
         // left are not carved and the run says so.
-        let left = candidates
-            .len()
-            .saturating_sub(tally.examined.saturating_add(batch.len()));
         let kept = keep_carve_batch(batch_out, (records, records_cap), &mut outcomes, &mut tally)?;
         if !kept {
-            warnings.push(carve_results_limit_warning(&tally, left));
+            warnings.push(carve_results_limit_warning(&tally, rest.len()));
             break;
         }
     }
@@ -119,9 +131,12 @@ fn outcome_bytes(outcome: &CarveOutcome) -> u64 {
         CarveOutcome::Carved(data) => {
             std::mem::size_of::<CarvedData>() as u64 + record_heap_bytes(data)
         }
-        CarveOutcome::InternalError { message, .. } | CarveOutcome::Rejected(message) => {
-            message.capacity() as u64
-        }
+        CarveOutcome::InternalError { message, .. }
+        | CarveOutcome::Rejected(message)
+        | CarveOutcome::TooLargeTruncated {
+            note: Some(message),
+            ..
+        } => message.capacity() as u64,
         _ => 0,
     };
     own.saturating_add(extra)
@@ -198,7 +213,7 @@ pub(super) fn record_heap_bytes(data: &CarvedData) -> u64 {
 
 fn carve_batch(
     source: &dyn ImageSource,
-    batch: &[Candidate],
+    batch: &[&Candidate],
     opts: &ScanOptions,
     budget: &MemoryBudget,
     pool: &rayon::ThreadPool,
@@ -265,6 +280,7 @@ fn prepare_analysis(
             offset: cand.offset,
             kind: cand.kind,
             size: end as u64,
+            note: None,
         });
     }
     if analysis.score < opts.min_score {

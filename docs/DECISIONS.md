@@ -10086,3 +10086,60 @@ and the intact ones behind it are repaired into an archive of their own.
 `carved_size` and `sha256_original` still describe all bytes read. PNG and
 JPEG repairs are unchanged. Test:
 `cut_zips::a_repaired_zip_does_not_hide_the_entries_behind_a_damaged_one`.
+
+## D-801. The entries of a ZIP archive are followed once (2026-12-24)
+
+Every local header inside a ZIP is a candidate, and each one was carved for
+itself: the carver walked from there to the end of the archive. In an intact
+archive that walk ended at a directory whose offset does not fit, so the
+candidate was rejected, after up to `--max-size` bytes of reading. Where the
+end is missing, or further away than `--max-size`, each walk gave a truncated
+file. On the benchmark's `workstation.vmdk` this wrote 777 truncated files,
+323 of them copies of one 15 MiB piece, 3.84 GiB together; they used up
+`--max-output`, and 38 of the 44 complete files on the disk were not written.
+
+Before anything is carved, a parallel pass now steps from every ZIP candidate
+to the next entry and resolves where each run of entries leads
+(`src/scan/zip_runs.rs`). It applies the analyzer's own rules for headers and
+data descriptors (shared code in `src/signatures/zip.rs`) and reads each byte
+at most once: the header of an entry, and the data only where the sizes stand
+behind it. Then, for a candidate at offset `o`:
+
+- No complete entry at `o`: rejected without a walk.
+- The run leads to an end record within `--max-size` of `o`: rejected without
+  a walk, unless the record says that the archive starts at `o`.
+- The run is cut, or its end record is further away: carved, unless a file
+  carved from an earlier entry of the same run holds `o` already. Those are
+  counted in `stats.suppressed_zip_parts`.
+- Not known (work limit, read error, ZIP64 without a start, no memory for the
+  list): carved, as before.
+
+What a file holds is taken from its outcome: a repaired one ends at its last
+entry (D-800). With `--repair`, a file that could not be repaired hides no
+later entry that can be, only copies of the damaged rest. A cut archive over
+`--max-truncated-size` is reported once for all entries further from its end
+than that limit. Under `--on-read-error skip`, a file that will be left out
+for an unreadable region hides the entries in front of that region only. The
+types that share one header are each carved, whatever the others gave, so the
+result does not depend on the batches and the thread count.
+
+An archive that is complete but longer than `--max-size` is not cut, and the
+report said it was. The pass knows its length, so the `TRUNCATED_TOO_LARGE`
+warning, or the note of the first piece, now gives it and names the limit.
+
+Alternatives not chosen: recording the entries that a carve's own walk passes
+costs nothing extra, but such a walk ends at `--max-size`, and a complete
+archive that starts right behind a stale entry could be dropped as a part of
+it. Comparing the finished files afterwards still writes nothing twice, but
+pays for every walk.
+
+Measured: a cut archive of 1,645 entries (5 MB) gave 1,645 files of 4.1 GB in
+13.9 s and gives one in 0.1 s; an intact one of 2,000 entries (200 MB) took
+more than 25 s and takes 0.3 s. On `workstation.vmdk` the default scan writes
+636 files of 209 MB, all 44 complete ones among them. Every file it no longer
+writes lies inside one that it writes. The other benchmark images give the
+same files as before. Tests: `cut_zips`, and the unit tests
+`zip_runs::tests::d801_*`, which compare the pass with the analyzer on 600
+intact, cut, damaged and headless archives. A streamed entry whose descriptor
+never comes is now rejected without a walk, so the D-792 test that such a
+search is charged puts a complete entry in front of it.

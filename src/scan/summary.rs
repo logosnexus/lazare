@@ -118,6 +118,7 @@ fn footer_rows(report: &ScanReport) -> Vec<crate::ui::Row> {
         ("too-large-truncated", stats.too_large_truncated),
         ("duplicate-hash", stats.duplicate_hashes),
         ("nested", stats.suppressed_nested),
+        ("zip-parts", stats.suppressed_zip_parts),
     ]
     .iter()
     .filter(|(_, count)| *count > 0)

@@ -181,6 +181,9 @@ behind it where one exists.
 - **Archives.** Lazare does not decompress RAR data or ZIP methods
   other than stored and deflate. Only stored RAR files and stored/deflated
   ZIP entries are checked by CRC; others leave the archive `structural`.
+  A ZIP archive longer than `--max-size` comes in pieces of at most that size,
+  or not at all when they exceed `--max-truncated-size`; the first piece's
+  note, or the warning, gives the length to raise `--max-size` to.
   RAR archives with encrypted headers, RAR 1.4 (`RE~^`) archives and
   self-extracting stubs are not carved (the archive inside an SFX is). Each
   volume of a multi-volume RAR set is carved on its own; split files are not

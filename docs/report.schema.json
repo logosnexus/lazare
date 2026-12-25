@@ -335,6 +335,7 @@
         "too_large_truncated": { "type": "integer", "minimum": 0 },
         "duplicate_hashes": { "type": "integer", "minimum": 0 },
         "suppressed_nested": { "type": "integer", "minimum": 0 },
+        "suppressed_zip_parts": { "type": "integer", "minimum": 1, "description": "Entries of a ZIP archive without its end that are already in the file carved from an earlier entry; absent when zero" },
         "truncated": { "type": "integer", "minimum": 0 },
         "repaired": { "type": "integer", "minimum": 0 },
         "bytes_written": { "type": "integer", "minimum": 0 },

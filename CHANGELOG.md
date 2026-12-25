@@ -31,6 +31,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
   in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
   note `NESTED_KEPT` counts the files that are kept for this reason.
+- **A cut ZIP is written once.** Every entry of a ZIP archive without its end
+  became a file of its own that ran to the same cut, so an archive of 300
+  entries gave up to 300 files, and on one disk image such copies used up
+  `--max-output` before most complete files were written. The archive is now
+  written once, from its first entry. `stats.suppressed_zip_parts` in the JSON
+  report counts the entries left out.
+- **ZIP archives with many entries are carved much faster.** The rest of the
+  archive was read again from every entry. A 200 MB archive of 2,000 entries
+  takes 0.3 s instead of more than 25 s.
+- **A ZIP longer than `--max-size` is named as such.** The `TRUNCATED_TOO_LARGE`
+  warning, or the note of the first piece, now says that the archive is
+  complete and how long it is.
 - **`--repair` no longer loses the end of a damaged ZIP.** A cut ZIP, DOCX,
   XLSX or PPTX is repaired from the entries in front of the first damaged one.
   The intact entries behind it were then dropped as if they were part of the
