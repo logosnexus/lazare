@@ -184,3 +184,21 @@ fn cleanup_failure_is_reported() {
         "no cleanup warning: {warnings:?}"
     );
 }
+
+/// D-804: small files wait for a full batch. Large ones go out sooner, but
+/// never before `SYNC_BATCH_MIN` files are staged, as before.
+#[test]
+fn d804_a_batch_is_due_by_count_or_by_data() {
+    use output::{batch_is_due, SYNC_BATCH_BYTES, SYNC_BATCH_MAX, SYNC_BATCH_MIN};
+    let due = |files, bytes| batch_is_due(SyncMode::Batch, files, bytes);
+    assert!(due(SYNC_BATCH_MAX, 0));
+    assert!(due(SYNC_BATCH_MIN, SYNC_BATCH_BYTES));
+    assert!(!due(SYNC_BATCH_MIN - 1, u64::MAX));
+    assert_eq!(
+        due(SYNC_BATCH_MIN, SYNC_BATCH_BYTES - 1),
+        SYNC_BATCH_MAX == SYNC_BATCH_MIN
+    );
+    // The other modes rename every file as soon as it is written.
+    assert!(batch_is_due(SyncMode::Each, 1, 0));
+    assert!(batch_is_due(SyncMode::None, 1, 0));
+}

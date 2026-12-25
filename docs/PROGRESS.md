@@ -5484,7 +5484,7 @@ archive's end before it is rejected; partial copies of a cut archive; files
 are still written only after all carving is done.
 ```
 
-### Production fixes, phase 2 — D-800 to D-803 (2026-12-24, branch `fix/production-phase-1`)
+### Production fixes, phase 2 — D-800 to D-804 (2026-12-24/25, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 2 of the same plan (output, memory and time on large
@@ -5494,7 +5494,8 @@ entries behind a damaged one are written; D-801 the entries of a ZIP archive
 are followed once, so a cut one is written once and an intact one is not
 walked again from every entry; D-802 complete files are written before
 truncated ones; D-803 the E01 chunk tables are kept as stored, 4 bytes per
-chunk instead of 40.
+chunk instead of 40; D-804 small files are flushed once per 1,024 instead of
+once per 64.
 Tests: cut_zips, zip_runs::tests::d801_*, work_budgets and metadata d802_*,
-e01_hostile, e01_exact_reads and e01::tests d803_*.
+e01_hostile, e01_exact_reads and e01::tests d803_*, write_durability d804_*.
 ```

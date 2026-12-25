@@ -96,7 +96,7 @@ fn assert_no_temps(files: &BTreeMap<String, Vec<u8>>) {
 }
 
 /// The output files, their bytes and the manifest must not depend on how the
-/// writes are flushed. Batch mode crosses its 256-file boundary as well.
+/// writes are flushed.
 #[test]
 fn sync_modes_write_identical_outputs_and_manifest() {
     let image = jpeg_grid(300, 4096);
@@ -123,6 +123,22 @@ fn sync_modes_write_identical_outputs_and_manifest() {
             }
         }
     }
+}
+
+/// D-804: more files than one batch holds, on every platform.
+#[test]
+fn d804_several_batches_write_what_unflushed_output_does() {
+    let image = jpeg_grid(1_100, 1024);
+    let (batch_dir, batch) = run(image.clone(), &raw_jpeg_options(SyncMode::Batch), "a.img");
+    let (none_dir, none) = run(image, &raw_jpeg_options(SyncMode::None), "a.img");
+    assert_eq!(batch.files.len(), 1_100);
+    assert_eq!(
+        serde_json::to_value(&batch.files).unwrap(),
+        serde_json::to_value(&none.files).unwrap()
+    );
+    let written = collect_files(batch_dir.path());
+    assert_no_temps(&written);
+    assert_eq!(written, collect_files(none_dir.path()));
 }
 
 /// `--threads` must not change the selected candidates or the written bytes.
@@ -569,6 +585,36 @@ mod strace_order {
         }
     }
 
+    /// D-804: one `syncfs` costs nearly the same for 64 small files as for a
+    /// thousand, so a run with many of them must not pay it every 64 files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn d804_small_files_share_one_flush() {
+        if !strace_available() {
+            eprintln!("strace not available; skipping the flush count");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.img");
+        fs::write(&image, jpeg_grid(300, 1024)).unwrap();
+        let log = dir.path().join("trace.log");
+        let status = Command::new("strace")
+            .args(["-f", "-qq", "-e", "trace=syncfs", "-o"])
+            .arg(&log)
+            .arg(env!("CARGO_BIN_EXE_lazare"))
+            .arg("scan")
+            .arg(&image)
+            .arg("-o")
+            .arg(dir.path().join("out"))
+            .args(["--mode", "raw", "--no-fs", "--types", "jpeg", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+        assert_eq!(collect_files(&dir.path().join("out")).len(), 300);
+        let log = fs::read_to_string(&log).unwrap();
+        assert_eq!(log.matches("syncfs(").count(), 1, "{log}");
+    }
+
     /// D-144 (LZ-15): the JSON, CSV and HTML reports follow `--sync` like the
     /// carved files: under `each` and `batch` each report is flushed before
     /// its rename and its directory after; under `none` neither happens.
@@ -663,6 +709,35 @@ mod strace_order {
             }
         }
     }
+}
+
+/// D-804: a batch may hold more files than a process may keep open (1,024 by
+/// default on many systems), so a staged file is closed at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn d804_a_batch_does_not_keep_its_files_open() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image.img");
+    fs::write(&image, jpeg_grid(300, 1024)).unwrap();
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -n 40 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_lazare"))
+        .arg("scan")
+        .arg(&image)
+        .arg("-o")
+        .arg(dir.path().join("out"))
+        .args(["--mode", "raw", "--no-fs", "--types", "jpeg", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(collect_files(&dir.path().join("out")).len(), 300);
 }
 
 /// H-58: the historical temp name was `<final>.tmp<pid>-<seq>`, and

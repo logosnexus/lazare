@@ -405,16 +405,35 @@ pub(super) struct WriteCtx<'a>(
     pub(super) &'a rayon::ThreadPool,
 );
 
-/// H-51: the data fsyncs of a batch are serialised by the file system's
-/// journal. Measured on ext4, 64 staged files per batch keeps the durable
-/// default near `--sync none` (about 1.1x; 256 measured about 1.3x) while
-/// still amortising the directory flush over a batch.
-const SYNC_BATCH: usize = 64;
+/// H-51: a batch is never flushed before it holds this many files.
+pub(super) const SYNC_BATCH_MIN: usize = 64;
+
+/// D-804: the most staged files in a batch. On Linux one `syncfs` flushes a
+/// batch and costs nearly the same for 64 small files as for a thousand.
+/// Elsewhere every file is flushed on its own, which a larger batch does not
+/// make cheaper, and has to stay open until then.
+pub(super) const SYNC_BATCH_MAX: usize = if cfg!(target_os = "linux") {
+    1024
+} else {
+    SYNC_BATCH_MIN
+};
+
+/// D-804: with this much data staged a batch does not wait to fill up.
+pub(super) const SYNC_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `files` staged outputs of `bytes` in all are to be flushed and
+/// renamed into place now.
+pub(super) fn batch_is_due(sync: SyncMode, files: usize, bytes: u64) -> bool {
+    sync != SyncMode::Batch
+        || files >= SYNC_BATCH_MAX
+        || (files >= SYNC_BATCH_MIN && bytes >= SYNC_BATCH_BYTES)
+}
 
 struct PendingOutput {
     paths: OutputPaths,
     record: CarvedFile,
     output_len: u64,
+    /// The staged file, while a flush through its own handle is still to come.
     file: Option<File>,
     /// D-201: removes the temporary file if this output is dropped unpublished.
     tmp_guard: TmpGuard,
@@ -654,11 +673,15 @@ fn stage_output(
         return Ok(None);
     }
     let record = build_carved_file(paths.seq, data, paths.rel_path.clone(), volumes, mode, opts);
+    // D-804: `syncfs` needs no handle, and a batch may hold more files than a
+    // process may keep open.
+    let flushed_by_handle = opts.sync == SyncMode::Each
+        || (opts.sync == SyncMode::Batch && cfg!(not(target_os = "linux")));
     Ok(Some(PendingOutput {
         paths,
         record,
         output_len: data.output_len,
-        file: Some(file),
+        file: flushed_by_handle.then_some(file),
         tmp_guard,
     }))
 }
@@ -802,11 +825,6 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     let mut accepted = 0u64;
     let mut skipped_output = (0usize, 0usize);
     let mut not_written = 0usize;
-    let batch_size = if opts.sync == SyncMode::Batch {
-        SYNC_BATCH
-    } else {
-        1
-    };
     let mut pending: Vec<PendingOutput> = Vec::new();
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut failure: Option<anyhow::Error> = None;
@@ -871,7 +889,7 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
         };
         accepted = accepted.saturating_add(item.output_len);
         pending.push(item);
-        if pending.len() >= batch_size {
+        if batch_is_due(opts.sync, pending.len(), accepted.saturating_sub(written)) {
             if let Err(e) = flush_pending!() {
                 failure = Some(e);
                 break;

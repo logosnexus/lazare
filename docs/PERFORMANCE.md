@@ -194,11 +194,12 @@ rejected: `Cargo.toml` and `Cargo.lock` keep `flate2`'s default
 
 ## 9. H-51 write cadence and thread scaling (2026-12-10)
 
-The write stage now publishes 64 staged files per batch instead of 256
-(`SYNC_BATCH`, now in `src/scan/output.rs`). At the time of H-51 each file was still fsynced
-before its rename and the touched directory was flushed once per batch (D-90);
-`each` stays serial and `batch` stays the default. H-56 later replaced the
-Linux per-file data fsync with one `syncfs` per batch (below).
+The write stage publishes 64 staged files per batch instead of 256. At the
+time of H-51 each file was still fsynced before its rename and the touched
+directory was flushed once per batch (D-90); `each` stays serial and `batch`
+stays the default. H-56 later replaced the Linux per-file data fsync with one
+`syncfs` per batch (below), and D-804 raised the Linux batch to 1,024 small
+files, because one `syncfs` costs nearly the same for them as for 64.
 
 Measured on ext4 (`/dev/sda1`, VMware, 4 vCPUs) with the raw twin of
 `DeletedImage` (261,628,416 bytes), `bench/perf/bench_o.py --reps 5`,

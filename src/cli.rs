@@ -654,25 +654,27 @@ fn refuse_carved_name(args: &ScanArgs, flag: &str, path: &Path) -> Result<()> {
 }
 
 /// D-650: the exact check, once the carved files are known: a report is
-/// never published over one of them.
-fn refuse_report_over_carved(
-    report: &scan::ScanReport,
+/// never published over one of them. The `carved` paths are relative to the
+/// output directory.
+fn refuse_report_over_carved<'a>(
+    mut carved: impl Iterator<Item = &'a str>,
     out_dir: &Path,
     flag: &str,
     path: &Path,
 ) -> Result<()> {
     let target = imaging::resolve_for_compare(path);
-    // `files[].path` is relative to the output directory.
-    let carved = report
-        .files
-        .iter()
-        .find(|file| imaging::resolve_for_compare(&out_dir.join(&file.path)) == target);
-    if let Some(file) = carved {
+    // D-804: a carved file is not a link, so only one with the target's own
+    // name can be the target. Resolving the path of every file took nearly as
+    // long as writing the report.
+    let same = carved.find(|file| {
+        Path::new(file).file_name() == target.file_name()
+            && imaging::resolve_for_compare(&out_dir.join(file)) == target
+    });
+    if let Some(file) = same {
         bail!(
-            "{flag} '{}' is the carved file '{}'; it was not replaced and the report was not \
+            "{flag} '{}' is the carved file '{file}'; it was not replaced and the report was not \
              written; choose another name",
-            path.display(),
-            file.path
+            path.display()
         );
     }
     Ok(())
@@ -788,7 +790,8 @@ fn write_reports(report: &scan::ScanReport, args: &ScanArgs) -> Result<()> {
         ("--html-report", &args.html_report),
     ] {
         if let Some(path) = path {
-            refuse_report_over_carved(report, &args.output, flag, path)?;
+            let carved = report.files.iter().map(|file| file.path.as_str());
+            refuse_report_over_carved(carved, &args.output, flag, path)?;
         }
     }
     if let Some(path) = &args.json_report {
@@ -2440,8 +2443,35 @@ mod display_flag_tests {
         }
     }
 
-    /// D-646: the HTML page's preview source and camera-line reads stay
-    /// within `--max-memory`, and keep their own bounds below it.
+    /// D-650, D-804: a report path that leads to a carved file is refused
+    /// however it is spelled; the same name in another folder is fine.
+    #[cfg(unix)]
+    #[test]
+    fn d804_a_report_over_a_carved_file_is_refused_by_any_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let part = out.join("part2");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("b.jpg"), b"carved").unwrap();
+        std::os::unix::fs::symlink(&part, dir.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(part.join("b.jpg"), dir.path().join("r.json")).unwrap();
+        let refused = |path: &Path| {
+            let carved = ["a.jpg", "part2/b.jpg"].into_iter();
+            refuse_report_over_carved(carved, &out, "--json-report", path).is_err()
+        };
+        for path in [
+            "out/part2/b.jpg",
+            "out/./part2/../part2/b.jpg",
+            "link/b.jpg",
+            "r.json",
+        ] {
+            assert!(refused(&dir.path().join(path)), "{path}");
+        }
+        for path in ["b.jpg", "out/b.jpg", "out/part2/r.json", "missing/b.jpg"] {
+            assert!(!refused(&dir.path().join(path)), "{path}");
+        }
+    }
+
     #[test]
     fn d650_carved_names_are_recognised() {
         for name in [
@@ -2463,6 +2493,8 @@ mod display_flag_tests {
         }
     }
 
+    /// D-646: the HTML page's preview source and camera-line reads stay
+    /// within `--max-memory`, and keep their own bounds below it.
     #[test]
     fn d646_html_reads_stay_within_max_memory() {
         let defaults = crate::html::HtmlOptions::default();

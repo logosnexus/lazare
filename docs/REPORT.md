@@ -312,9 +312,10 @@ Only a task whose quota exceeds its stored list is re-read. On the A.5 dense
 fixture the chunk reads fall from 504.0 to 252.0 MiB; the residual small reads
 are validator/write-stage re-reads of each candidate. `--sync {each,batch,none}`
 selects the output policy: on Linux `batch` (the default after §9 Q14) stages
-up to 64 temporary files, issues one `syncfs` on the output file system,
-renames the batch, then flushes each touched directory once; non-Linux
-keeps one `fsync` per file before the renames. `each` keeps the
+up to 1,024 temporary files (64 once they hold 64 MiB), issues one `syncfs` on
+the output file system, renames the batch, then flushes each touched directory
+once; non-Linux keeps one `fsync` per file before the renames, 64 files at a
+time. `each` keeps the
 historical flush-before-rename order for every file and `none` is an explicit
 opt-out. A crash can therefore lose only un-renamed batch temporaries, never
 publish a short renamed output. The manifest and atomic report share the same
@@ -322,7 +323,7 @@ publish a short renamed output. The manifest and atomic report share the same
 POSIX `rename` replaces the destination without a preceding
 `exists()`/`remove_file()`, and a failed temporary-file cleanup emits
 `OUTPUT_CLEANUP_FAILED`. On the A.5 fixture `--sync each` issues 3,000 data
-fsyncs, the Linux default replaces them with one `syncfs` per 64-file batch,
+fsyncs, the Linux default replaces them with one `syncfs` per batch,
 and `--sync none` issues 0.
 `mkdir` falls from 3,001 to 2 calls and `statx` from 6,005 to 6; on ext4 the
 four-worker batch flush takes 2.4 s versus 5.8 s for the serial mechanism. The

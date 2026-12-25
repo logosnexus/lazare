@@ -56,6 +56,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   table needs …" unless `--max-memory` was raised. The default now allows
   about 8 TB with 32 KiB chunks. When the limit is too low, the message names
   the memory that the whole image needs.
+- **Images with many small files are scanned much faster on Linux.** With the
+  default `--sync batch` the output was flushed to disk after every 64 files.
+  Small files are now flushed once per 1,024: 24,225 files of a 512 MiB image
+  take 7.8 s instead of 13.6 s, no longer than with `--sync none`. Files still
+  reach the disk before they get their final name.
 - **A stopped run says what it did not write.** Carved files are written at
   the end of a run, so a Ctrl-C or `--time-budget` before that leaves none of
   them, while the exit code table said that the files already written are

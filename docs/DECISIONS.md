@@ -10199,3 +10199,39 @@ about 8 TB. Tests: `e01_hostile::d803_*` (the table of a 1 TB
 disk), `e01_exact_reads::d803_*`, and the unit tests `e01::tests::d803_*`,
 which compare every looked-up chunk with the definition of its extent on 600
 seeded segment sets, ordered and not, with equal starts.
+
+## D-804. A batch of small files is flushed once per 1,024 files (2026-12-25)
+
+`--sync batch` flushed and renamed its output every 64 files. D-99 chose that
+number when every file had an `fsync` of its own, where larger batches were
+slower. Since D-111 one `syncfs` flushes a batch on Linux, and it costs nearly
+the same for 64 small files as for a thousand, but the number had stayed. An
+image with many small files spent most of its time there.
+
+Median of five runs on 512 MiB with 24,225 files (ext4, warm cache, 4 threads,
+glibc build), by the most files in a batch:
+
+| 64 | 256 | 1,024 | 4,096 | `--sync none` |
+|---|---|---|---|---|
+| 13.36 s | 9.64 s | 8.41 s | 8.13 s | 8.22 s |
+
+On Linux a batch now goes out at 1,024 files, or at 64 files once they hold
+64 MiB, so a run with large files flushes no later than after that much data
+and no more often than before. Other systems flush every file through its own
+handle and stay at 64 files. The order is unchanged: data, rename, directory.
+A cooperative stop still publishes what is staged; a crash or power loss can
+now cost up to 1,024 small files that were staged instead of 64.
+
+A staged file was kept open until its batch was flushed, which `syncfs` does
+not need. It is now closed at once: 1,024 open files are the default limit of
+a process on many systems, and with a limit of 40 even the old batch failed.
+
+The check that no report replaces a carved file (D-650) resolved the path of
+every carved file, 0.5 s here. It now resolves only those with the report's
+own file name; a carved file is never a link, so no other can be the target.
+
+Measured with all of it, seven alternating rounds: 13.58 s before, 7.81 s now,
+7.79 s with `--sync none`. The benchmark of D-99 and D-113 (`DeletedImage`,
+292 files today) goes from 0.393 s to 0.339 s with one thread and from 0.272 s
+to 0.205 s with four, with the same output digest. Tests:
+`write_durability::d804_*`, and the unit tests `d804_*`.
