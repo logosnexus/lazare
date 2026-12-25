@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`nested_in` in the JSON report.** For a file written although it lies
+  inside a larger complete one (the note `NESTED_KEPT`, or `--keep-nested`),
+  the field now holds the sequence number of that file. It was always `null`.
+
 ### Fixed
 
 - **ZIP archives of many streamed entries are carved again.** An intact

@@ -874,7 +874,8 @@ pub(super) fn publish_scan_outputs(
 ) -> Result<Vec<CarvedFile>> {
     let WriteCtx(_, out_dir, kept, volumes, _, opts, _, _, _) = ctx;
     warnings.extend(extent_end_hint(kept, opts, volumes));
-    let outcome = write_outputs(ctx, stats)?;
+    let mut outcome = write_outputs(ctx, stats)?;
+    link_nested(&mut outcome.files);
     warnings.extend(outcome.warnings);
     update_output_stats(stats, &outcome.files);
     if let Some(error) = outcome.error {

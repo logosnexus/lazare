@@ -9983,3 +9983,15 @@ has no real case behind it: the eight nested pictures seen in databases are
 stored values and stay dropped. An inline image of a PDF is not in a stream
 of its own and is now written. Tests: `nested_files::*`; the older
 `scan_integration::nested_images_are_suppressed_before_writing` is unchanged.
+
+## D-796. `nested_in` is filled (2026-12-24)
+
+The schema has described `nested_in` as the sequence of the containing output
+since schema 2, but every record said `null`. Now that files inside a larger
+one are written by default (D-795), the field says which one. It is computed
+from the written records, by one sweep over their source ranges, and names
+the innermost complete file: a sequence number exists only for a file that
+was written, so a parent dropped by a filter leaves `null`. A truncated file
+is no parent, because where it ends is not known. Joined, custom-signature
+and metadata records keep `null`. Test:
+`nested_files::nested_in_names_the_innermost_complete_file`.

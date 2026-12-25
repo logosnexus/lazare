@@ -112,6 +112,37 @@ fn sqlite_page_size(source: &dyn ImageSource, start: u64) -> Option<u64> {
     }
 }
 
+/// D-796: fill `nested_in` with the innermost complete file that surrounds
+/// each written one. A joined file has no single range, so it takes no part.
+pub(super) fn link_nested(files: &mut [CarvedFile]) {
+    let mut order: Vec<(u64, u64, usize)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.source == file_source::CARVE)
+        .map(|(index, file)| (file.offset, file.carved_size, index))
+        .collect();
+    order.sort_by_key(|&(start, len, index)| (start, std::cmp::Reverse(len), index));
+    // The complete files around the current one: end, length, sequence.
+    let mut around: Vec<(u64, u64, u64)> = Vec::new();
+    for (start, len, index) in order {
+        let end = start.saturating_add(len);
+        while around.last().is_some_and(|&(last, _, _)| last <= start) {
+            around.pop();
+        }
+        let Some(file) = files.get_mut(index) else {
+            continue;
+        };
+        file.nested_in = around
+            .iter()
+            .rev()
+            .find(|&&(outer_end, outer_len, _)| outer_end >= end && outer_len > len)
+            .map(|&(_, _, seq)| seq);
+        if file.status == Status::Complete {
+            around.push((end, len, file.seq));
+        }
+    }
+}
+
 /// How many files inside a larger complete one were kept, by its type.
 #[derive(Default)]
 pub(super) struct KeptInside(BTreeMap<&'static str, u64>);

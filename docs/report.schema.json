@@ -396,7 +396,7 @@
         "validity_reason": { "type": "string", "description": "Short machine-readable reason for the validity label" },
         "tail_trimmed_bytes": { "type": "integer", "minimum": 0, "description": "Trailing zero bytes removed from a salvaged prefix" },
         "aligned": { "type": "boolean", "description": "Whether the candidate offset satisfied the effective alignment mode" },
-        "nested_in": { "type": ["integer", "null"], "minimum": 1, "description": "Sequence of the containing output when nested files are retained" },
+        "nested_in": { "type": ["integer", "null"], "minimum": 1, "description": "Sequence of the innermost complete output that surrounds this file, for a file that was kept inside a larger one (note NESTED_KEPT, or --keep-nested); null when no written file surrounds it, and for joined, custom-signature and metadata files" },
         "sha256_output": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "Final output digest when repair changed the carved bytes" },
         "repair_validated": { "type": "boolean", "description": "True only when a repair passed the deep validator and changed the output" },
         "recovered_rows": { "type": ["integer", "null"], "minimum": 0, "description": "Rows retained by a validated PNG/JPEG crop repair" },

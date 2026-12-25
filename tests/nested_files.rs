@@ -182,6 +182,38 @@ fn a_file_stored_in_a_larger_one_is_not_written() {
     }
 }
 
+/// D-796: `nested_in` names the innermost complete file around a file, both
+/// for a file kept by its position and under `--keep-nested`.
+#[test]
+fn nested_in_names_the_innermost_complete_file() {
+    let photo = jpeg_with_thumbnail(JPEG_1X1);
+    let report = scan(&pdf_with_stream(&photo, "\n"), true);
+    let links: Vec<_> = report
+        .files
+        .iter()
+        .map(|f| (f.file_type, f.seq, f.nested_in))
+        .collect();
+    let [(FileType::Pdf, pdf, None), (FileType::Jpeg, jpeg, in_pdf), (FileType::Jpeg, _, in_jpeg)] =
+        links[..]
+    else {
+        panic!("{links:?}");
+    };
+    assert_eq!((in_pdf, in_jpeg), (Some(pdf), Some(jpeg)));
+
+    let split = split_around(&pdf_with_cluster_split(512), 512, JPEG_1X1);
+    let report = scan(&split, false);
+    assert_eq!(report.files[0].nested_in, None);
+    assert_eq!(report.files[1].nested_in, Some(report.files[0].seq));
+
+    // A cut file has no known end, so nothing is said to be inside it.
+    let mut cut = jpeg_with_thumbnail(JPEG_1X1);
+    cut.truncate(cut.len() - 2);
+    let report = scan(&cut, false);
+    assert_eq!(report.files.len(), 2, "{:?}", written(&report));
+    assert_ne!(report.files[0].status, Status::Complete);
+    assert_eq!(report.files[1].nested_in, None);
+}
+
 /// D-795: `endstream` ends an object, so what follows it is not stored data.
 #[test]
 fn a_file_after_the_end_of_a_pdf_stream_is_written() {

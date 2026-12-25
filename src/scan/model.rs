@@ -555,7 +555,8 @@ pub struct CarvedFile {
     pub tail_trimmed_bytes: u64,
     /// Whether the candidate offset satisfied the effective alignment mode.
     pub aligned: bool,
-    /// Sequence of the containing file when nested output is retained.
+    /// Sequence of the innermost complete output around this file, when files
+    /// inside a larger one are written.
     pub nested_in: Option<u64>,
     /// Final output digest when repair changed the carved bytes.
     pub sha256_output: Option<String>,
