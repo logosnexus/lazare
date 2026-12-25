@@ -760,6 +760,90 @@ fn recharge_records(
     Ok(())
 }
 
+/// What the stages after header discovery work with.
+struct CarveRun<'a> {
+    input: &'a ScanInput<'a>,
+    opts: &'a ScanOptions,
+    plan: &'a ScanPlan,
+    candidates: &'a [Candidate],
+    thread_count: usize,
+    pool: &'a rayon::ThreadPool,
+    stop: &'a Stop,
+    budget: &'a Arc<MemoryBudget>,
+}
+
+/// From the candidates to the files on disk: carve, filter, join split files,
+/// check the result against the unreadable regions, write. Returns the files
+/// and whether fragment recovery stopped on the clock.
+fn carve_and_write(
+    run: &CarveRun<'_>,
+    stats: &mut ScanStats,
+    warnings: &mut Vec<Warning>,
+    internal_errors: &mut Vec<InternalError>,
+) -> Result<(Vec<CarvedFile>, bool)> {
+    let CarveRun {
+        input,
+        opts,
+        plan,
+        candidates,
+        stop,
+        budget,
+        ..
+    } = *run;
+    let ScanInput {
+        source,
+        volumes,
+        unreadable_regions,
+        skip_unreadable,
+        ..
+    } = *input;
+    // D-740 (review N5): the kept records leave the write buffer free.
+    let mut records = HeldCharge::keeping(budget, WRITE_BUF_LEN);
+    // The filter works on descriptors only; no carved bytes are retained.
+    let mut filter = FileFilter::new(source, opts);
+    let outcomes = carve_candidates(run, &mut records, warnings)?;
+    filter.add(outcomes, stats, internal_errors);
+    let kept = filter.finish(stats, warnings);
+    // D-309: only the kept records stay charged until the write stage.
+    records.shrink_to(kept_record_bytes(&kept, kept.capacity()));
+    let fragment_ctx = FragmentRecoveryCtx {
+        source,
+        candidates,
+        extents: &plan.extents,
+        volumes,
+        opts,
+        budget,
+        stop,
+    };
+    let (mut kept, fragment_nondeterministic) = rejoin_split_files(
+        &fragment_ctx,
+        (kept, &mut records),
+        stats,
+        warnings,
+        internal_errors,
+    )?;
+    let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);
+    flag_unreadable_outputs(
+        (&mut kept, &mut records),
+        &unreadable_snapshot,
+        skip_unreadable,
+        stats,
+        warnings,
+    )?;
+    let write_ctx = WriteCtx {
+        source,
+        out_dir: input.out_dir,
+        volumes,
+        mode: plan.mode,
+        opts,
+        budget,
+        stop,
+        pool: run.pool,
+    };
+    let files = publish_scan_outputs(write_ctx, &kept, stats, warnings);
+    Ok((files, fragment_nondeterministic))
+}
+
 /// Scan an image and write carved files plus a report.
 ///
 /// `input.volumes` are the selected filesystem volumes to scan (empty when the
@@ -773,16 +857,13 @@ pub fn run_scan(
     validate_scan_options(opts)?;
     let interrupt = input.interrupt.clone();
     let ScanInput {
-        source,
         image,
         image_identity,
         image_len,
         volumes,
-        extra_extents: _,
         out_dir,
         unreadable_regions,
-        skip_unreadable,
-        interrupt: _,
+        ..
     } = *input;
     let started = unix_timestamp();
     let t0 = Instant::now();
@@ -809,56 +890,18 @@ pub fn run_scan(
         &mut warnings,
     )?;
     let mut stats = ScanStats::for_plan(&plan, candidates.len());
-    // D-740 (review N5): the kept records leave the write buffer free.
-    let mut records = HeldCharge::keeping(&budget, WRITE_BUF_LEN);
-    let (outcomes, budget) = carve_candidates(
-        (source, skip_unreadable.then_some(unreadable_regions)),
-        &candidates,
-        (opts, thread_count),
-        &pool,
-        &stop,
-        (budget, &mut records),
-        &mut warnings,
-    )?;
-    // Postfilter works on descriptors only; no carved bytes are retained.
-    let kept = postfilter(
-        source,
-        outcomes,
+    let run = CarveRun {
+        input,
         opts,
-        &mut stats,
-        &mut warnings,
-        &mut internal_errors,
-    );
-    // D-309: only the kept records stay charged until the write stage.
-    records.shrink_to(kept_record_bytes(&kept, kept.capacity()));
-    let fragment_ctx = FragmentRecoveryCtx {
-        source,
+        plan: &plan,
         candidates: &candidates,
-        extents: &plan.extents,
-        volumes,
-        opts,
-        budget: &budget,
+        thread_count,
+        pool: &pool,
         stop: &stop,
+        budget: &budget,
     };
-    let (mut kept, fragment_nondeterministic) = rejoin_split_files(
-        &fragment_ctx,
-        (kept, &mut records),
-        &mut stats,
-        &mut warnings,
-        &mut internal_errors,
-    )?;
-    let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);
-    flag_unreadable_outputs(
-        (&mut kept, &mut records),
-        &unreadable_snapshot,
-        skip_unreadable,
-        &mut stats,
-        &mut warnings,
-    )?;
-    let write_ctx = WriteCtx(
-        source, out_dir, &kept, volumes, plan.mode, opts, &budget, &stop, &pool,
-    );
-    let files = publish_scan_outputs(write_ctx, &mut stats, &mut warnings)?;
+    let (files, fragment_nondeterministic) =
+        carve_and_write(&run, &mut stats, &mut warnings, &mut internal_errors)?;
     // D-193 (B8): writing re-reads the source, so the report takes the log
     // again; the earlier snapshot only decided which carves to flag.
     let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);

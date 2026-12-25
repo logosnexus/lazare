@@ -3,17 +3,22 @@
 
 use super::*;
 
-/// Carve `candidates` in order. `unreadable` holds the regions whose files
-/// are left out, under `--on-read-error skip`.
+/// Carve the candidates in order.
 pub(super) fn carve_candidates(
-    (source, unreadable): (&dyn ImageSource, Option<&RegionLog>),
-    candidates: &[Candidate],
-    (opts, thread_count): (&ScanOptions, usize),
-    pool: &rayon::ThreadPool,
-    stop: &Stop,
-    (budget, records): (Arc<MemoryBudget>, &mut HeldCharge),
+    run: &CarveRun<'_>,
+    records: &mut HeldCharge,
     warnings: &mut Vec<Warning>,
-) -> Result<(Vec<CarveOutcome>, Arc<MemoryBudget>)> {
+) -> Result<Vec<CarveOutcome>> {
+    let CarveRun {
+        input,
+        opts,
+        candidates,
+        pool,
+        stop,
+        budget,
+        ..
+    } = *run;
+    let source = input.source;
     let carve_progress = Arc::new(Progress::new(candidates.len() as u64));
     crate::ui::info(format_args!("carving {} candidate(s)", candidates.len()));
     let carve_phase = track_progress(&carve_progress, "Carving", crate::ui::Unit::Items, None);
@@ -21,25 +26,21 @@ pub(super) fn carve_candidates(
     // Batching is only a scheduling aid now: the budget itself bounds
     // concurrent buffers. A fixed multiple of the thread count keeps result
     // order deterministic (`par_iter().collect()` preserves input order).
-    let batch_size = thread_count.max(1).saturating_mul(4);
+    let batch_size = run.thread_count.max(1).saturating_mul(4);
     let mut tally = KeptTally::default();
     // Results may pin at most half the pool, so the carve buffers of the
     // candidates still to come keep room to work.
     let records_cap = budget.limit() / 2;
+    // The regions whose files are left out, under `--on-read-error skip`.
+    let unreadable = input.skip_unreadable.then_some(input.unreadable_regions);
     // D-801: entries of one ZIP archive are not walked again one by one.
-    let mut runs = ZipRuns::follow(
-        (source, candidates),
-        (opts, unreadable),
-        pool,
-        stop,
-        &budget,
-    )?;
+    let mut runs = ZipRuns::follow((source, candidates), (opts, unreadable), pool, stop, budget)?;
     let mut rest = candidates;
     while !rest.is_empty() && !stop.check() {
         let batch = runs.batch(rest, batch_size);
         rest = rest.get(batch.len..).unwrap_or(&[]);
         let carve = &batch.carve;
-        let carved = carve_batch(source, carve, opts, &budget, pool, &carve_progress, stop)?;
+        let carved = carve_batch(source, carve, opts, budget, pool, &carve_progress, stop)?;
         carve_progress
             .done
             .fetch_add(batch.settled() as u64, Ordering::Relaxed);
@@ -54,7 +55,7 @@ pub(super) fn carve_candidates(
         }
     }
     drop(carve_phase);
-    Ok((outcomes, budget))
+    Ok(outcomes)
 }
 
 /// D-746 (review N26): what the carve stage kept, for its `CANDIDATE_LIMIT`
@@ -142,7 +143,7 @@ fn outcome_bytes(outcome: &CarveOutcome) -> u64 {
     own.saturating_add(extra)
 }
 
-/// D-309: what the kept records hold from the postfilter to the write stage.
+/// D-309: what the kept records hold from the filter to the write stage.
 ///
 /// D-626 (review R20): the list's own allocation is counted by its capacity,
 /// not its length: a list that grew by doubling holds up to twice the

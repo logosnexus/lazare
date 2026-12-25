@@ -42,21 +42,17 @@ struct OutputPaths {
     tmp: PathBuf,
 }
 
-fn output_paths(
-    idx: usize,
-    data: &CarvedData,
-    volumes: &[FsInfo],
-    multi: bool,
-    out_dir: &Path,
-) -> OutputPaths {
-    let seq = idx as u64 + 1;
+fn output_paths(seq: u64, data: &CarvedData, volumes: &[FsInfo], out_dir: &Path) -> OutputPaths {
     // D-411: a custom carve is named after its definition and extension.
     let (tag, ext) = data.custom.as_ref().map_or_else(
         || (data.candidate.kind.ext(), data.candidate.kind.ext()),
         |custom| (custom.name.as_str(), custom.extension.as_str()),
     );
     let filename = format!("{seq:05}_{tag}_{:016x}.{ext}", data.candidate.offset);
-    let rel_path = if multi {
+    // With more than one scanned volume each file goes into its own
+    // `part<N>/` sub-directory so outputs of different partitions cannot be
+    // confused (A-07 `--partition all`).
+    let rel_path = if volumes.len() > 1 {
         let part = volumes
             .iter()
             .position(|v| {
@@ -389,21 +385,18 @@ pub(super) fn output_limit_warning(
     )
 }
 
-/// Shared inputs for output writing. The tuple form keeps the call site short
-/// while the mutable stats object stays explicit; byte and rejection counts are
-/// updated at the same points as before.
+/// What writing the carved files needs from the scan.
 #[derive(Clone, Copy)]
-pub(super) struct WriteCtx<'a>(
-    pub(super) &'a dyn ImageSource,
-    pub(super) &'a Path,
-    pub(super) &'a [CarvedData],
-    pub(super) &'a [FsInfo],
-    pub(super) ScanMode,
-    pub(super) &'a ScanOptions,
-    pub(super) &'a MemoryBudget,
-    pub(super) &'a Stop,
-    pub(super) &'a rayon::ThreadPool,
-);
+pub(super) struct WriteCtx<'a> {
+    pub(super) source: &'a dyn ImageSource,
+    pub(super) out_dir: &'a Path,
+    pub(super) volumes: &'a [FsInfo],
+    pub(super) mode: ScanMode,
+    pub(super) opts: &'a ScanOptions,
+    pub(super) budget: &'a MemoryBudget,
+    pub(super) stop: &'a Stop,
+    pub(super) pool: &'a rayon::ThreadPool,
+}
 
 /// H-51: a batch is never flushed before it holds this many files.
 pub(super) const SYNC_BATCH_MIN: usize = 64;
@@ -519,173 +512,6 @@ fn flush_pending_files(
     Ok(())
 }
 
-/// H-38/H-56: publish a batch of finished temporary files under one durability
-/// policy. `each` (batch size 1) keeps the historical flush-then-rename order;
-/// `batch` flushes every temporary (one `syncfs` on Linux) before any rename,
-/// then flushes the touched directories once; `none` skips both explicit
-/// flushes.
-fn flush_output_batch(
-    ctx: WriteCtx<'_>,
-    pending: &mut Vec<PendingOutput>,
-    records: &mut Vec<CarvedFile>,
-    written: &mut u64,
-    stats: &mut ScanStats,
-    warnings: &mut Vec<Warning>,
-) -> Result<()> {
-    // The durability policy, the pool and the output directory come from the
-    // write context (H-22, D-124); the four sinks stay explicit.
-    let WriteCtx(_, out_dir, _, _, _, opts, _, _, pool) = ctx;
-    let sync = opts.sync;
-    if pending.is_empty() {
-        return Ok(());
-    }
-    // H-56: batch durability is paid once for the whole batch. The directory
-    // that holds the temporary files is the `syncfs` target; sub-directories
-    // live on the same file system, so one handle covers them.
-    let sync_dir = out_dir;
-    if let Err(e) = flush_pending_files(pending, sync, pool, sync_dir) {
-        for item in pending.drain(..) {
-            discard_output_tmp(&item.paths.tmp, warnings, stats);
-        }
-        return Err(e);
-    }
-    let mut dirs: HashSet<PathBuf> = HashSet::new();
-    let mut failure: Option<anyhow::Error> = None;
-    let mut published: Vec<PendingOutput> = Vec::with_capacity(pending.len());
-    let mut items = std::mem::take(pending).into_iter();
-    while let Some(item) = items.next() {
-        let mut item = item;
-        match publish_file(&item.paths.tmp, &item.paths.path) {
-            Ok(()) => {
-                item.tmp_guard.armed = false;
-                if sync == SyncMode::Batch {
-                    if let Some(parent) = item.paths.path.parent() {
-                        dirs.insert(parent.to_path_buf());
-                    }
-                }
-                published.push(item);
-            }
-            Err(e) => {
-                discard_output_tmp(&item.paths.tmp, warnings, stats);
-                failure = Some(e);
-                // H-57: never delete an already renamed output, but remove
-                // every temporary of the rest of this batch.
-                for rest in items {
-                    discard_output_tmp(&rest.paths.tmp, warnings, stats);
-                }
-                break;
-            }
-        }
-    }
-    if failure.is_none() && sync == SyncMode::Batch {
-        for dir in &dirs {
-            if let Err(e) = sync_directory(dir) {
-                failure = Some(e);
-                break;
-            }
-        }
-    }
-    // H-57: the report is the index of the evidence, so every successful
-    // rename is recorded even when a later rename or directory flush fails.
-    for item in published {
-        *written = written.saturating_add(item.output_len);
-        stats.bytes_written = stats.bytes_written.saturating_add(item.output_len);
-        crate::ui::finding(&ui_finding(&item.record));
-        records.push(item.record);
-    }
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// H-38: create the output parent once per run; later files reuse the cache.
-fn ensure_output_parent(
-    out_dir: &Path,
-    paths: &OutputPaths,
-    created_dirs: &mut HashSet<PathBuf>,
-) -> Result<()> {
-    let Some(parent) = paths.path.parent() else {
-        return Ok(());
-    };
-    if created_dirs.contains(parent) {
-        return Ok(());
-    }
-    crate::util::create_dir_beneath(out_dir, parent)
-        .with_context(|| format!("cannot create output directory '{}'", parent.display()))?;
-    created_dirs.insert(parent.to_path_buf());
-    Ok(())
-}
-
-/// H-38: write, verify and stage one carved output. `None` means the source
-/// changed under the scan and the temporary file was discarded; the caller
-/// keeps going (historical behaviour).
-fn stage_output(
-    ctx: WriteCtx<'_>,
-    data: &CarvedData,
-    paths: OutputPaths,
-    scratch: &mut [u8],
-    created_dirs: &mut HashSet<PathBuf>,
-    warnings: &mut Vec<Warning>,
-    stats: &mut ScanStats,
-) -> Result<Option<PendingOutput>> {
-    let WriteCtx(source, out_dir, _files, volumes, mode, opts, budget, stop, _pool) = ctx;
-    // D-310: a crop repair is rebuilt here, under the pool, instead of being
-    // held from carving to writing. The guard covers the prefix and the
-    // rebuilt bytes until the file is written.
-    let (_crop_guard, replacement) = if let Some(CropRepair { limits, .. }) = data.crop_repair {
-        // D-340: a stop while waiting for the memory skips this file; the
-        // write loop then ends at its next stop check.
-        let Some((guard, bytes)) = rebuild_crop_repair(source, data, (limits, stop), budget)?
-        else {
-            return Ok(None);
-        };
-        (Some(guard), Some(bytes))
-    } else {
-        (None, None)
-    };
-    ensure_output_parent(out_dir, &paths, created_dirs)?;
-    let (tmp, file) = create_private_temp(&paths.path)?;
-    // D-266: the guard exists from the moment the file does, so a panic
-    // while streaming (caught per batch) still removes the temporary file.
-    let mut tmp_guard = TmpGuard {
-        path: tmp.clone(),
-        armed: true,
-    };
-    let mut paths = paths;
-    paths.tmp = tmp;
-    let fail_after = injected_write_limit(&paths.rel_path);
-    let streamed = (data, replacement.as_deref());
-    let (digest, file) = match stream_file_digest(source, file, streamed, scratch, fail_after) {
-        Ok(result) => result,
-        Err(e) => {
-            discard_output_tmp(&paths.tmp, warnings, stats);
-            tmp_guard.armed = false;
-            return Err(e);
-        }
-    };
-    if digest != data.sha256 {
-        drop(file);
-        discard_output_tmp(&paths.tmp, warnings, stats);
-        tmp_guard.armed = false;
-        stats.rejected = stats.rejected.saturating_add(1);
-        warnings.push(source_changed_warning(data, &paths.rel_path, &digest));
-        return Ok(None);
-    }
-    let record = build_carved_file(paths.seq, data, paths.rel_path.clone(), volumes, mode, opts);
-    // D-804: `syncfs` needs no handle, and a batch may hold more files than a
-    // process may keep open.
-    let flushed_by_handle = opts.sync == SyncMode::Each
-        || (opts.sync == SyncMode::Batch && cfg!(not(target_os = "linux")));
-    Ok(Some(PendingOutput {
-        paths,
-        record,
-        output_len: data.output_len,
-        file: flushed_by_handle.then_some(file),
-        tmp_guard,
-    }))
-}
-
 /// D-310: rebuild a crop repair from the carved prefix, as the carve stage
 /// built it (same kind, bytes and validator limits). A source that changed
 /// since carving yields other bytes or none; the digest check that follows
@@ -728,53 +554,368 @@ pub(super) fn rebuild_crop_repair<'b>(
     Ok(Some((guard, rebuilt)))
 }
 
-/// H-57: the write stage returns the files it managed to publish together
-/// with the first failure, so the caller can still build a report and manifest.
-struct WriteOutcome {
-    files: Vec<CarvedFile>,
-    warnings: Vec<Warning>,
-    /// D-797: carved files that a stop left unwritten.
-    not_written: usize,
-    error: Option<anyhow::Error>,
+/// H-38: create the output parent once per run; later files reuse the cache.
+fn ensure_output_parent(
+    out_dir: &Path,
+    paths: &OutputPaths,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let Some(parent) = paths.path.parent() else {
+        return Ok(());
+    };
+    if created_dirs.contains(parent) {
+        return Ok(());
+    }
+    crate::util::create_dir_beneath(out_dir, parent)
+        .with_context(|| format!("cannot create output directory '{}'", parent.display()))?;
+    created_dirs.insert(parent.to_path_buf());
+    Ok(())
 }
 
 /// The one buffer the write stage streams every carved file through. D-740:
 /// the kept records never pin these bytes of the pool, so it always fits.
 pub(super) const WRITE_BUF_LEN: u64 = 64 * 1024;
 
-/// Reserves the write buffer (D-340, D-740). A stop while waiting ends the
-/// stage before its first file; a buffer that cannot fit is the stage's
-/// failure, returned as an outcome with no files, so the report of the
-/// finished scan is still written.
-fn reserve_write_buffer<'a>(
-    budget: &'a MemoryBudget,
-    stop: &Stop,
-    kept: usize,
-) -> std::result::Result<BudgetGuard<'a>, WriteOutcome> {
-    let ended = |not_written, error| WriteOutcome {
-        files: Vec::new(),
-        warnings: Vec::new(),
-        not_written,
-        error,
-    };
-    match BudgetGuard::reserve_or_stop(budget, WRITE_BUF_LEN, "allocating the write buffer", stop) {
-        Ok(Some(guard)) => Ok(guard),
-        Ok(None) => Err(ended(kept, None)),
-        Err(error) => Err(ended(0, Some(error))),
+/// Why no more files are taken.
+#[derive(Clone, Copy)]
+enum End {
+    /// The next file did not fit in `--max-output`.
+    Full,
+    /// Ctrl-C or `--time-budget`.
+    Stopped,
+}
+
+/// Writes carved files in the order they are given and keeps the report rows
+/// of those that are in place.
+pub(super) struct FileWriter<'a> {
+    ctx: WriteCtx<'a>,
+    output_limit: u64,
+    /// Written under temporary names, not flushed and renamed yet.
+    pending: Vec<PendingOutput>,
+    created_dirs: HashSet<PathBuf>,
+    /// Bytes of the files in place.
+    written: u64,
+    /// The same with the pending files, so that `--max-output` selects the
+    /// same files in every `--sync` mode.
+    accepted: u64,
+    rows: Vec<CarvedFile>,
+    warnings: Vec<Warning>,
+    end: Option<End>,
+    /// H-57: a file could not be written. The report still lists those that
+    /// were.
+    failure: Option<anyhow::Error>,
+    /// Files given after the end, and how many of them are complete.
+    left_out: (usize, usize),
+}
+
+impl<'a> FileWriter<'a> {
+    pub(super) fn new(ctx: WriteCtx<'a>) -> Self {
+        Self {
+            ctx,
+            output_limit: effective_max_output(ctx.opts),
+            pending: Vec::new(),
+            created_dirs: HashSet::new(),
+            written: 0,
+            accepted: 0,
+            rows: Vec::new(),
+            warnings: Vec::new(),
+            end: None,
+            failure: None,
+            left_out: (0, 0),
+        }
+    }
+
+    /// Write `files`, each given with its number. Once the run is stopped,
+    /// `--max-output` is reached or a write fails, the rest is only counted.
+    pub(super) fn write<'d>(
+        &mut self,
+        files: impl Iterator<Item = (u64, &'d CarvedData)>,
+        stats: &mut ScanStats,
+    ) {
+        let WriteCtx { budget, stop, .. } = self.ctx;
+        let mut buffer = None;
+        for (seq, data) in files {
+            if self.is_open() && buffer.is_none() {
+                // D-340: a stop while waiting for the buffer ends the stage as
+                // the stop check below would. D-740 (review N5): a buffer that
+                // cannot fit is the stage's failure, not the run's, so the
+                // report of the finished scan is still written.
+                let what = "allocating the write buffer";
+                match BudgetGuard::reserve_or_stop(budget, WRITE_BUF_LEN, what, stop) {
+                    Ok(Some(guard)) => buffer = Some((guard, vec![0u8; WRITE_BUF_LEN as usize])),
+                    Ok(None) => self.end = Some(End::Stopped),
+                    Err(error) => self.failure = Some(error),
+                }
+            }
+            if self.is_open() {
+                // H-28: a file is always finished before the stop is checked
+                // again, so no partly written one is left behind.
+                if stop.check() {
+                    self.end = Some(End::Stopped);
+                } else if self.accepted.saturating_add(data.output_len) > self.output_limit {
+                    self.end = Some(End::Full);
+                }
+            }
+            match &mut buffer {
+                Some((_, scratch)) if self.is_open() => {
+                    self.failure = self.put(seq, data, scratch, stats).err();
+                }
+                _ => {
+                    self.left_out.0 += 1;
+                    if is_whole(data) {
+                        self.left_out.1 += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.end.is_none() && self.failure.is_none()
+    }
+
+    /// Write one file and, when enough of them are waiting, move them into
+    /// place.
+    fn put(
+        &mut self,
+        seq: u64,
+        data: &CarvedData,
+        scratch: &mut [u8],
+        stats: &mut ScanStats,
+    ) -> Result<()> {
+        let paths = output_paths(seq, data, self.ctx.volumes, self.ctx.out_dir);
+        let staged = match self.stage(data, paths, scratch, stats) {
+            Ok(staged) => staged,
+            Err(error) => {
+                // H-57: the finished files of this batch are still published.
+                self.flush(stats)?;
+                return Err(error);
+            }
+        };
+        let Some(item) = staged else {
+            return Ok(());
+        };
+        self.accepted = self.accepted.saturating_add(item.output_len);
+        self.pending.push(item);
+        let waiting = self.accepted.saturating_sub(self.written);
+        if batch_is_due(self.ctx.opts.sync, self.pending.len(), waiting) {
+            self.flush(stats)?;
+        }
+        Ok(())
+    }
+
+    /// H-38/H-56: publish a batch of finished temporary files under one durability
+    /// policy. `each` (batch size 1) keeps the historical flush-then-rename order;
+    /// `batch` flushes every temporary (one `syncfs` on Linux) before any rename,
+    /// then flushes the touched directories once; `none` skips both explicit
+    /// flushes.
+    fn flush(&mut self, stats: &mut ScanStats) -> Result<()> {
+        let WriteCtx {
+            out_dir,
+            opts,
+            pool,
+            ..
+        } = self.ctx;
+        let sync = opts.sync;
+        let mut pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let warnings = &mut self.warnings;
+        // H-56: batch durability is paid once for the whole batch. The directory
+        // that holds the temporary files is the `syncfs` target; sub-directories
+        // live on the same file system, so one handle covers them.
+        let sync_dir = out_dir;
+        if let Err(e) = flush_pending_files(&mut pending, sync, pool, sync_dir) {
+            for item in pending {
+                discard_output_tmp(&item.paths.tmp, warnings, stats);
+            }
+            return Err(e);
+        }
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let mut failure: Option<anyhow::Error> = None;
+        let mut published: Vec<PendingOutput> = Vec::with_capacity(pending.len());
+        let mut items = pending.into_iter();
+        while let Some(item) = items.next() {
+            let mut item = item;
+            match publish_file(&item.paths.tmp, &item.paths.path) {
+                Ok(()) => {
+                    item.tmp_guard.armed = false;
+                    if sync == SyncMode::Batch {
+                        if let Some(parent) = item.paths.path.parent() {
+                            dirs.insert(parent.to_path_buf());
+                        }
+                    }
+                    published.push(item);
+                }
+                Err(e) => {
+                    discard_output_tmp(&item.paths.tmp, warnings, stats);
+                    failure = Some(e);
+                    // H-57: never delete an already renamed output, but remove
+                    // every temporary of the rest of this batch.
+                    for rest in items {
+                        discard_output_tmp(&rest.paths.tmp, warnings, stats);
+                    }
+                    break;
+                }
+            }
+        }
+        if failure.is_none() && sync == SyncMode::Batch {
+            for dir in &dirs {
+                if let Err(e) = sync_directory(dir) {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        // H-57: the report is the index of the evidence, so every successful
+        // rename is recorded even when a later rename or directory flush fails.
+        for item in published {
+            self.written = self.written.saturating_add(item.output_len);
+            stats.bytes_written = stats.bytes_written.saturating_add(item.output_len);
+            crate::ui::finding(&ui_finding(&item.record));
+            self.rows.push(item.record);
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// H-38: write, verify and stage one carved output. `None` means the source
+    /// changed under the scan and the temporary file was discarded; the caller
+    /// keeps going (historical behaviour).
+    fn stage(
+        &mut self,
+        data: &CarvedData,
+        paths: OutputPaths,
+        scratch: &mut [u8],
+        stats: &mut ScanStats,
+    ) -> Result<Option<PendingOutput>> {
+        let WriteCtx {
+            source,
+            out_dir,
+            volumes,
+            mode,
+            opts,
+            budget,
+            stop,
+            ..
+        } = self.ctx;
+        let warnings = &mut self.warnings;
+        // D-310: a crop repair is rebuilt here, under the pool, instead of being
+        // held from carving to writing. The guard covers the prefix and the
+        // rebuilt bytes until the file is written.
+        let (_crop_guard, replacement) = if let Some(CropRepair { limits, .. }) = data.crop_repair {
+            // D-340: a stop while waiting for the memory skips this file; the
+            // write loop then ends at its next stop check.
+            let Some((guard, bytes)) = rebuild_crop_repair(source, data, (limits, stop), budget)?
+            else {
+                return Ok(None);
+            };
+            (Some(guard), Some(bytes))
+        } else {
+            (None, None)
+        };
+        ensure_output_parent(out_dir, &paths, &mut self.created_dirs)?;
+        let (tmp, file) = create_private_temp(&paths.path)?;
+        // D-266: the guard exists from the moment the file does, so a panic
+        // while streaming (caught per batch) still removes the temporary file.
+        let mut tmp_guard = TmpGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
+        let mut paths = paths;
+        paths.tmp = tmp;
+        let fail_after = injected_write_limit(&paths.rel_path);
+        let streamed = (data, replacement.as_deref());
+        let (digest, file) = match stream_file_digest(source, file, streamed, scratch, fail_after) {
+            Ok(result) => result,
+            Err(e) => {
+                discard_output_tmp(&paths.tmp, warnings, stats);
+                tmp_guard.armed = false;
+                return Err(e);
+            }
+        };
+        if digest != data.sha256 {
+            drop(file);
+            discard_output_tmp(&paths.tmp, warnings, stats);
+            tmp_guard.armed = false;
+            stats.rejected = stats.rejected.saturating_add(1);
+            warnings.push(source_changed_warning(data, &paths.rel_path, &digest));
+            return Ok(None);
+        }
+        let record =
+            build_carved_file(paths.seq, data, paths.rel_path.clone(), volumes, mode, opts);
+        // D-804: `syncfs` needs no handle, and a batch may hold more files than a
+        // process may keep open.
+        let flushed_by_handle = opts.sync == SyncMode::Each
+            || (opts.sync == SyncMode::Batch && cfg!(not(target_os = "linux")));
+        Ok(Some(PendingOutput {
+            paths,
+            record,
+            output_len: data.output_len,
+            file: flushed_by_handle.then_some(file),
+            tmp_guard,
+        }))
+    }
+
+    /// Move the last files into place and return the rows of all of them, by
+    /// number. The warnings follow in the order of the events they report.
+    fn finish(mut self, stats: &mut ScanStats, warnings: &mut Vec<Warning>) -> Vec<CarvedFile> {
+        if let Err(error) = self.flush(stats) {
+            self.failure = Some(error);
+        }
+        if self.ctx.opts.verbose {
+            let cleanup_failed = self
+                .warnings
+                .iter()
+                .filter(|warning| warning.code == "OUTPUT_CLEANUP_FAILED")
+                .count();
+            if cleanup_failed > 0 {
+                crate::ui::negative(format_args!(
+                    "{cleanup_failed} temporary output file(s) could not be removed"
+                ));
+            }
+        }
+        self.rows.sort_by_key(|row| row.seq);
+        link_nested(&mut self.rows);
+        warnings.append(&mut self.warnings);
+        match self.end {
+            Some(End::Full) => warnings.push(carve_limit_warning(
+                self.left_out,
+                self.written,
+                self.output_limit,
+            )),
+            Some(End::Stopped) => {
+                warnings.extend(stop_warnings(self.ctx.stop, self.left_out.0));
+            }
+            None => {}
+        }
+        if let Some(error) = self.failure {
+            // H-57: exit 3 with the partial index rather than losing the
+            // report.
+            warnings.push(Warning::new("OUTPUT_WRITE_FAILED", format!("{error:#}")));
+        }
+        self.rows
     }
 }
 
+/// Complete, repaired or joined: anything but a truncated prefix.
+fn is_whole(data: &CarvedData) -> bool {
+    data.analysis.status(data.repaired) != Status::Truncated
+}
+
 /// D-802: the files in the order they are written, each with its place in
-/// `files`, and how many of them are complete. Those go first, so a stop or
-/// `--max-output` costs truncated files before complete ones.
-fn write_order(files: &[CarvedData]) -> (Vec<(usize, &CarvedData)>, usize) {
+/// `files`. The complete ones go first, so a stop or `--max-output` costs
+/// truncated files before complete ones.
+fn write_order(files: &[CarvedData]) -> Vec<(usize, &CarvedData)> {
     let (mut order, truncated): (Vec<_>, Vec<_>) = files
         .iter()
         .enumerate()
-        .partition(|(_, data)| data.analysis.status(data.repaired) != Status::Truncated);
-    let complete = order.len();
+        .partition(|(_, data)| is_whole(data));
     order.extend(truncated);
-    (order, complete)
+    order
 }
 
 /// D-802: `OUTPUT_LIMIT` for the files a scan left out: how many, and how many
@@ -789,139 +930,6 @@ fn carve_limit_warning(
         .message
         .push_str(&format!(", {complete} of them complete"));
     warning
-}
-
-fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcome> {
-    let WriteCtx(_, out_dir, files, volumes, _, opts, budget, stop, _) = ctx;
-    // With more than one scanned volume each file goes into its own
-    // `part<N>/` sub-directory so outputs of different partitions cannot be
-    // confused (A-07 `--partition all`).
-    let multi = volumes.len() > 1;
-    // D-340: a stop while waiting for the buffer ends the stage before its
-    // first file, as the stop check at the top of the loop would.
-    // D-740 (review N5): a buffer that cannot fit is the stage's failure,
-    // not the run's, so the report of the finished scan is still written.
-    let _write_guard = match reserve_write_buffer(budget, stop, files.len()) {
-        Ok(guard) => guard,
-        Err(ended) => return Ok(ended),
-    };
-    let mut scratch = vec![0u8; WRITE_BUF_LEN as usize];
-    let mut records = Vec::with_capacity(files.len());
-    let mut warnings = Vec::new();
-    if !files.is_empty() {
-        crate::ui::info(format_args!("writing {} file(s)", files.len()));
-    }
-    let write_status = crate::ui::status(crate::ui::PhaseSpec {
-        label: "Writing",
-        unit: crate::ui::Unit::Items,
-        total: files.len() as u64,
-        hits_label: None,
-    });
-    let output_limit = effective_max_output(opts);
-    let mut written = 0u64;
-    // Batch mode publishes `written` only when a batch flushes; `accepted`
-    // tracks the bytes already staged so `--max-output` selects the same files
-    // as the historical per-file path.
-    let mut accepted = 0u64;
-    let mut skipped_output = (0usize, 0usize);
-    let mut not_written = 0usize;
-    let mut pending: Vec<PendingOutput> = Vec::new();
-    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut failure: Option<anyhow::Error> = None;
-    macro_rules! flush_pending {
-        () => {
-            flush_output_batch(
-                ctx,
-                &mut pending,
-                &mut records,
-                &mut written,
-                stats,
-                &mut warnings,
-            )
-        };
-    }
-
-    let (order, complete) = write_order(files);
-    for (done, (idx, data)) in order.into_iter().enumerate() {
-        write_status.update_status(done as u64, 0);
-        if stop.check() {
-            // H-28: the current output, if any, is always finished and
-            // atomically renamed before the next iteration checks the flag.
-            // No partially written file is left behind.
-            not_written = files.len().saturating_sub(done);
-            if let Err(e) = flush_pending!() {
-                failure = Some(e);
-            }
-            break;
-        }
-        if accepted.saturating_add(data.output_len) > output_limit {
-            let left = files.len().saturating_sub(done);
-            skipped_output = (left, complete.saturating_sub(done));
-            if let Err(e) = flush_pending!() {
-                failure = Some(e);
-            }
-            break;
-        }
-        let paths = output_paths(idx, data, volumes, multi, out_dir);
-        let staged = stage_output(
-            ctx,
-            data,
-            paths,
-            &mut scratch,
-            &mut created_dirs,
-            &mut warnings,
-            stats,
-        );
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(e) => {
-                // H-57: publish the finished files of this batch, then keep
-                // the failure for the report instead of returning early.
-                match flush_pending!() {
-                    Err(flush_error) => failure = Some(flush_error),
-                    Ok(()) => failure = Some(e),
-                }
-                break;
-            }
-        };
-        let Some(item) = staged else {
-            continue;
-        };
-        accepted = accepted.saturating_add(item.output_len);
-        pending.push(item);
-        if batch_is_due(opts.sync, pending.len(), accepted.saturating_sub(written)) {
-            if let Err(e) = flush_pending!() {
-                failure = Some(e);
-                break;
-            }
-        }
-    }
-    if failure.is_none() {
-        if let Err(e) = flush_pending!() {
-            failure = Some(e);
-        }
-    }
-    if skipped_output.0 > 0 {
-        warnings.push(carve_limit_warning(skipped_output, written, output_limit));
-    }
-    records.sort_by_key(|record| record.seq);
-    if opts.verbose {
-        let cleanup_failed = warnings
-            .iter()
-            .filter(|warning| warning.code == "OUTPUT_CLEANUP_FAILED")
-            .count();
-        if cleanup_failed > 0 {
-            crate::ui::negative(format_args!(
-                "{cleanup_failed} temporary output file(s) could not be removed"
-            ));
-        }
-    }
-    Ok(WriteOutcome {
-        files: records,
-        warnings,
-        not_written,
-        error: failure,
-    })
 }
 
 /// The warnings for a run that `--time-budget` or Ctrl-C stopped. D-797: files
@@ -956,33 +964,49 @@ pub(super) fn stop_warnings(stop: &Stop, not_written: usize) -> Vec<Warning> {
 /// because only here are the kept rows and the volumes both in hand.
 pub(super) fn publish_scan_outputs(
     ctx: WriteCtx<'_>,
+    kept: &[CarvedData],
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
-) -> Result<Vec<CarvedFile>> {
-    let WriteCtx(_, out_dir, kept, volumes, _, opts, _, stop, _) = ctx;
+) -> Vec<CarvedFile> {
+    let WriteCtx {
+        out_dir,
+        volumes,
+        opts,
+        ..
+    } = ctx;
     warnings.extend(extent_end_hint(kept, opts, volumes));
-    let mut outcome = write_outputs(ctx, stats)?;
-    link_nested(&mut outcome.files);
-    warnings.extend(outcome.warnings);
-    if outcome.not_written > 0 {
-        warnings.extend(stop_warnings(stop, outcome.not_written));
+    if !kept.is_empty() {
+        crate::ui::info(format_args!("writing {} file(s)", kept.len()));
     }
-    update_output_stats(stats, &outcome.files);
-    if let Some(error) = outcome.error {
-        // H-57: exit 3 with the partial index rather than losing the report.
-        warnings.push(Warning::new("OUTPUT_WRITE_FAILED", format!("{error:#}")));
-    }
+    let status = crate::ui::status(crate::ui::PhaseSpec {
+        label: "Writing",
+        unit: crate::ui::Unit::Items,
+        total: kept.len() as u64,
+        hits_label: None,
+    });
+    let mut writer = FileWriter::new(ctx);
+    let order = write_order(kept).into_iter().enumerate();
+    writer.write(
+        order.map(|(done, (place, data))| {
+            status.update_status(done as u64, 0);
+            (place as u64 + 1, data)
+        }),
+        stats,
+    );
+    drop(status);
+    let files = writer.finish(stats, warnings);
+    update_output_stats(stats, &files);
     if opts.manifest {
         // H-57: the manifest indexes the files that exist; a full disk may
         // prevent it even when the report itself can still be written.
-        if let Err(error) = write_manifest_with_sync(out_dir, &outcome.files, opts.sync) {
+        if let Err(error) = write_manifest_with_sync(out_dir, &files, opts.sync) {
             warnings.push(Warning::new(
                 "OUTPUT_WRITE_FAILED",
                 format!("cannot write SHA256SUMS: {error:#}"),
             ));
         }
     }
-    Ok(outcome.files)
+    files
 }
 
 fn allocation_metadata(

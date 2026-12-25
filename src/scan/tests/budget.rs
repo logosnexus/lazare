@@ -576,18 +576,17 @@ fn d740_write_buffer_failure_is_a_warning_not_a_lost_report() {
         .unwrap();
     let mut stats = ScanStats::default();
     let mut warnings = Vec::new();
-    let ctx = WriteCtx(
-        &source,
-        out.path(),
-        &kept,
-        &[],
-        ScanMode::Raw,
-        &opts,
-        &budget,
-        &stop,
-        &pool,
-    );
-    let files = publish_scan_outputs(ctx, &mut stats, &mut warnings).unwrap();
+    let ctx = WriteCtx {
+        source: &source,
+        out_dir: out.path(),
+        volumes: &[],
+        mode: ScanMode::Raw,
+        opts: &opts,
+        budget: &budget,
+        stop: &stop,
+        pool: &pool,
+    };
+    let files = publish_scan_outputs(ctx, &kept, &mut stats, &mut warnings);
     assert!(files.is_empty());
     assert!(warnings
         .iter()
@@ -616,18 +615,17 @@ fn a_stop_before_writing_says_how_many_carved_files_were_not_written() {
     ] {
         let out = tempfile::tempdir().unwrap();
         let (mut stats, mut warnings) = (ScanStats::default(), Vec::new());
-        let ctx = WriteCtx(
-            &source,
-            out.path(),
-            kept,
-            &[],
-            ScanMode::Raw,
-            &opts,
-            &budget,
-            &stop,
-            &pool,
-        );
-        let files = publish_scan_outputs(ctx, &mut stats, &mut warnings).unwrap();
+        let ctx = WriteCtx {
+            source: &source,
+            out_dir: out.path(),
+            volumes: &[],
+            mode: ScanMode::Raw,
+            opts: &opts,
+            budget: &budget,
+            stop: &stop,
+            pool: &pool,
+        };
+        let files = publish_scan_outputs(ctx, kept, &mut stats, &mut warnings);
         assert!(files.is_empty());
         finish_scan_warnings(&stop, false, &[], &mut stats, &mut warnings);
         let messages: Vec<&str> = warnings
