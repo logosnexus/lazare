@@ -241,46 +241,119 @@ fn find_descriptor(
     for rel in memchr::memmem::find_iter(tail, b"PK") {
         charge(work, rel.saturating_sub(searched))?;
         searched = rel;
-        let q = data_start.saturating_add(rel);
-        let Some(sig) = le32(data, q) else {
-            continue;
-        };
-        if sig == DESCRIPTOR_SIG {
-            if let (Some(crc), Some(csize), Some(usz)) =
-                (le32(data, q + 4), le32(data, q + 8), le32(data, q + 12))
-            {
-                if csize as usize == rel {
-                    return Ok(Some(Descriptor {
-                        data_end: q,
-                        next: q + DESCRIPTOR_LEN,
-                        crc,
-                        csize: u64::from(csize),
-                        usize: u64::from(usz),
-                    }));
-                }
-            }
-        }
-        if (sig == LOCAL_SIG || sig == CENTRAL_SIG) && rel >= DESCRIPTOR_NOSIG_LEN {
-            let start = q - DESCRIPTOR_NOSIG_LEN;
-            if let (Some(crc), Some(csize), Some(usz)) = (
-                le32(data, start),
-                le32(data, start + 4),
-                le32(data, start + 8),
-            ) {
-                if csize as usize == rel - DESCRIPTOR_NOSIG_LEN {
-                    return Ok(Some(Descriptor {
-                        data_end: start,
-                        next: q,
-                        crc,
-                        csize: u64::from(csize),
-                        usize: u64::from(usz),
-                    }));
-                }
-            }
+        if let Some(found) = descriptor_at(data, data_start.saturating_add(rel), rel as u64) {
+            return Ok(Some(found));
         }
     }
     charge(work, tail.len().saturating_sub(searched))?;
     Ok(None)
+}
+
+/// The data descriptor that the `PK` at `q` starts, or that lies in front of
+/// the header it starts, for an entry whose data begins `rel` bytes before
+/// `q`.
+fn descriptor_at(data: &[u8], q: usize, rel: u64) -> Option<Descriptor> {
+    let sig = le32(data, q)?;
+    if sig == DESCRIPTOR_SIG {
+        if let (Some(crc), Some(csize), Some(usz)) =
+            (le32(data, q + 4), le32(data, q + 8), le32(data, q + 12))
+        {
+            if u64::from(csize) == rel {
+                return Some(Descriptor {
+                    data_end: q,
+                    next: q + DESCRIPTOR_LEN,
+                    crc,
+                    csize: u64::from(csize),
+                    usize: u64::from(usz),
+                });
+            }
+        }
+    }
+    if (sig == LOCAL_SIG || sig == CENTRAL_SIG) && rel >= DESCRIPTOR_NOSIG_LEN as u64 {
+        let start = q.checked_sub(DESCRIPTOR_NOSIG_LEN)?;
+        let (crc, csize, usz) = (
+            le32(data, start)?,
+            le32(data, start + 4)?,
+            le32(data, start + 8)?,
+        );
+        if u64::from(csize) == rel - DESCRIPTOR_NOSIG_LEN as u64 {
+            return Some(Descriptor {
+                data_end: start,
+                next: q,
+                crc,
+                csize: u64::from(csize),
+                usize: u64::from(usz),
+            });
+        }
+    }
+    None
+}
+
+/// The fixed part of a local header.
+#[derive(Debug, Clone, Copy)]
+struct LocalHeader {
+    version: u16,
+    flags: u16,
+    method: u16,
+    time: u16,
+    date: u16,
+    crc: u32,
+    csize: u32,
+    usize: u32,
+    name_len: usize,
+    extra_len: usize,
+}
+
+impl LocalHeader {
+    /// `None` when the data ends inside the header.
+    fn parse(data: &[u8], pos: usize) -> Option<Self> {
+        if data.len() < pos.saturating_add(LOCAL_LEN) {
+            return None;
+        }
+        Some(Self {
+            version: le16(data, pos + 4)?,
+            flags: le16(data, pos + 6)?,
+            method: le16(data, pos + 8)?,
+            time: le16(data, pos + 10)?,
+            date: le16(data, pos + 12)?,
+            crc: le32(data, pos + 14)?,
+            csize: le32(data, pos + 18)?,
+            usize: le32(data, pos + 22)?,
+            name_len: usize::from(le16(data, pos + 26)?),
+            extra_len: usize::from(le16(data, pos + 28)?),
+        })
+    }
+
+    /// Why a walk under `profile` cannot use this entry, if it cannot.
+    fn problem(&self, profile: Profile) -> Option<String> {
+        if self.version & 0xff > 63 {
+            return Some(format!("implausible ZIP version {}", self.version & 0xff));
+        }
+        if self.flags & FLAG_ENCRYPTED != 0 && profile == Profile::Ooxml {
+            return Some("encrypted ZIP entry is not supported".into());
+        }
+        if !profile.method_allowed(self.method) {
+            return Some(format!(
+                "ZIP compression method {} is not supported",
+                self.method
+            ));
+        }
+        if self.csize == u32::MAX || self.usize == u32::MAX {
+            return Some("ZIP64 entries are not supported".into());
+        }
+        None
+    }
+
+    /// The sizes follow the data instead of standing in the header.
+    fn streamed(&self) -> bool {
+        self.flags & FLAG_DESCRIPTOR != 0
+    }
+
+    /// The data is stored as it is, so both sizes must be the same. An
+    /// encrypted stored entry carries its encryption header in `csize`.
+    fn stored_plain(&self) -> bool {
+        self.method == METHOD_STORED && self.flags & FLAG_ENCRYPTED == 0
+    }
 }
 
 /// Parse one local header at `pos`. `first` decides whether an unsupported
@@ -299,38 +372,24 @@ fn parse_local(
             LocalStop::Damaged(pos, reason)
         }
     };
-    let field16 = |off: usize| le16(data, pos + off).unwrap_or(0);
-    let field32 = |off: usize| le32(data, pos + off).unwrap_or(0);
-    if data.len() < pos.saturating_add(LOCAL_LEN) {
+    let Some(header) = LocalHeader::parse(data, pos) else {
         return Ok(Err(LocalStop::NeedMore));
+    };
+    if let Some(problem) = header.problem(profile) {
+        return Ok(Err(fail(problem)));
     }
-    let version = field16(4);
-    let flags = field16(6);
-    let method = field16(8);
-    let time = field16(10);
-    let date = field16(12);
-    let crc = field32(14);
-    let csize = field32(18);
-    let usz = field32(22);
-    let name_len = usize::from(field16(26));
-    let extra_len = usize::from(field16(28));
-    if version & 0xff > 63 {
-        return Ok(Err(fail(format!(
-            "implausible ZIP version {}",
-            version & 0xff
-        ))));
-    }
-    if flags & FLAG_ENCRYPTED != 0 && profile == Profile::Ooxml {
-        return Ok(Err(fail("encrypted ZIP entry is not supported".into())));
-    }
-    if !profile.method_allowed(method) {
-        return Ok(Err(fail(format!(
-            "ZIP compression method {method} is not supported"
-        ))));
-    }
-    if csize == u32::MAX || usz == u32::MAX {
-        return Ok(Err(fail("ZIP64 entries are not supported".into())));
-    }
+    let LocalHeader {
+        version,
+        flags,
+        method,
+        time,
+        date,
+        crc,
+        csize,
+        usize: usz,
+        name_len,
+        extra_len,
+    } = header;
     let name_start = pos + LOCAL_LEN;
     let data_start = name_start + name_len + extra_len;
     if data.len() < data_start {
@@ -357,16 +416,7 @@ fn parse_local(
         next: data_start,
         header_mismatch: false,
     };
-    if flags & FLAG_DESCRIPTOR == 0 {
-        let Some(end) = data_start.checked_add(csize as usize) else {
-            return Ok(Err(fail("ZIP entry size overflows".into())));
-        };
-        if end > data.len() {
-            return Ok(Err(LocalStop::NeedMore));
-        }
-        entry.data_end = end;
-        entry.next = end;
-    } else {
+    if header.streamed() {
         match find_descriptor(data, data_start, work)? {
             Some(found) => {
                 entry.header_mismatch = (crc != 0 && crc != found.crc)
@@ -380,9 +430,17 @@ fn parse_local(
             }
             None => return Ok(Err(LocalStop::NeedMore)),
         }
+    } else {
+        let Some(end) = data_start.checked_add(csize as usize) else {
+            return Ok(Err(fail("ZIP entry size overflows".into())));
+        };
+        if end > data.len() {
+            return Ok(Err(LocalStop::NeedMore));
+        }
+        entry.data_end = end;
+        entry.next = end;
     }
-    // An encrypted stored entry carries its encryption header in `csize`.
-    if method == METHOD_STORED && flags & FLAG_ENCRYPTED == 0 && entry.csize != entry.usize {
+    if header.stored_plain() && entry.csize != entry.usize {
         return Ok(Err(fail("stored ZIP entry has different sizes".into())));
     }
     Ok(Ok(entry))
