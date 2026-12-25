@@ -719,3 +719,130 @@ fn d245_duplicate_split_segment_prefers_the_matching_name() {
     let opened = open_image(&dir.path().join("disk.001"), InputFormat::Split).unwrap();
     assert_eq!(read_all(opened.source.as_ref()).unwrap(), data);
 }
+
+/// Run a command with `data` on its standard input; exit code and stderr.
+fn with_stdin(args: &[&str], data: &[u8]) -> (Option<i32>, String) {
+    let mut child = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// D-794: the first sector of a VHDX, QCOW2 and VDI image (`file` names the
+/// same formats for these bytes), padded with zeros.
+fn unsupported_containers() -> [(&'static str, Vec<u8>); 3] {
+    let mut vdi = b"<<< Oracle VM VirtualBox Disk Image >>>\n".to_vec();
+    vdi.resize(0x40, 0);
+    vdi.extend_from_slice(b"\x7f\x10\xda\xbe\x01\x00\x01\x00");
+    [
+        ("VHDX", b"vhdxfileM\0i\0c\0r\0o\0".to_vec()),
+        ("QCOW", b"QFI\xfb\0\0\0\x03".to_vec()),
+        ("VDI", vdi),
+    ]
+    .map(|(name, mut data)| {
+        data.resize(128 * 1024, 0);
+        (name, data)
+    })
+}
+
+/// D-794: a disk image in a format Lazare does not read is refused by name.
+/// It used to be read as raw data: exit 0, no warning, and offsets that are
+/// not the disk's.
+#[test]
+fn d794_unsupported_containers_are_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, data) in unsupported_containers() {
+        let path = dir.path().join(format!("{name}.img"));
+        fs::write(&path, &data).unwrap();
+        let error = open_image(&path, InputFormat::Auto)
+            .err()
+            .unwrap_or_else(|| panic!("{name} was opened"));
+        let error = format!("{error:#}");
+        assert!(error.contains(name), "{error}");
+        assert!(error.contains("--input-format raw"), "{error}");
+        // The way out for someone who wants the container's own bytes.
+        let raw = open_image(&path, InputFormat::Raw).unwrap();
+        assert_eq!(read_all(raw.source.as_ref()).unwrap(), data);
+
+        let (image, out) = (path.to_str().unwrap(), dir.path().join("out"));
+        for args in [
+            vec!["info", image],
+            vec!["image", image, "--hash-only"],
+            vec!["scan", image, "-o", out.to_str().unwrap()],
+        ] {
+            let run = Command::new(bin()).args(&args).output().unwrap();
+            assert_eq!(run.status.code(), Some(1), "{name}: {args:?}");
+        }
+        assert!(!out.exists(), "{name}: a refused image leaves no output");
+    }
+}
+
+/// D-794: a VHD whose footer fails its checksum, or was cut off, is refused.
+#[test]
+fn d794_a_vhd_with_a_damaged_footer_is_refused() {
+    let data = pad_to_sector(&mixed_raw_image());
+    let mut fixed = build_vhd_fixed(&data);
+    let at = fixed.len() - 512;
+    fixed[at + 64] ^= 0x55;
+    let dynamic = build_vhd_dynamic(&data);
+    let cut = dynamic[..dynamic.len() - 512].to_vec();
+    // Type 4 with a wrong checksum in both copies of the footer.
+    let mut differencing = dynamic;
+    let at = differencing.len() - 512;
+    differencing[63] = 4;
+    differencing[at + 63] = 4;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("fixed", fixed), ("cut", cut), ("diff", differencing)] {
+        let path = dir.path().join(format!("{name}.vhd"));
+        fs::write(&path, &bytes).unwrap();
+        let error = open_image(&path, InputFormat::Auto)
+            .err()
+            .unwrap_or_else(|| panic!("{name} was opened"));
+        let error = format!("{error:#}");
+        assert!(error.contains("VHD image whose footer"), "{name}: {error}");
+        assert!(open_image(&path, InputFormat::Raw).is_ok(), "{name}");
+    }
+}
+
+/// D-794, H-24: signatures inside a raw image, and the bare VHD cookie at its
+/// last sector, do not make it a container.
+#[test]
+fn d794_container_signatures_inside_a_raw_image_change_nothing() {
+    let mut data = vec![0u8; 1024 * 1024];
+    for (index, (_, container)) in unsupported_containers().iter().enumerate() {
+        let at = 64 * 1024 * (index + 1) + 512;
+        data[at..at + 512].copy_from_slice(&container[..512]);
+    }
+    let last = data.len() - 512;
+    data[last..last + 8].copy_from_slice(b"conectix");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("disk.raw");
+    fs::write(&path, &data).unwrap();
+    open_and_compare(&path, InputFormat::Raw, &data);
+}
+
+/// D-794: stdin is raw data, so a container there is refused as well, unless
+/// `--input-format stdin` asks for its bytes.
+#[test]
+fn d794_a_container_on_stdin_is_refused() {
+    let e01 = build_e01(&mixed_raw_image(), true);
+    let vhdx = unsupported_containers()[0].1.clone();
+    for (name, data) in [("E01", e01), ("VHDX", vhdx)] {
+        let (code, stderr) = with_stdin(&["image", "-", "--hash-only"], &data);
+        assert_eq!(code, Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(name), "{name}: {stderr}");
+        assert!(stderr.contains("--input-format stdin"), "{name}: {stderr}");
+        let raw = ["image", "-", "--hash-only", "--input-format", "stdin"];
+        let (code, stderr) = with_stdin(&raw, &data);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+    }
+}

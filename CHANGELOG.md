@@ -18,6 +18,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   were refused with "EWF table entries … Adler-32", although `ewfverify`
   accepts them. These layouts store no checksum there.
 
+### Behavior changes
+
+- **Disk images in a format Lazare does not read are refused.** VHDX, QCOW,
+  QCOW2 and VDI images, and a VHD whose footer is damaged or cut off, were
+  read as raw data without a warning, which gave partial results at offsets
+  that are not the disk's. `scan`, `info` and `image` now stop with exit code
+  1 and name the format. The same holds for a container (E01, VHD, VMDK, …)
+  piped to standard input. `--input-format raw`, or `--input-format stdin`,
+  still reads the bytes as they are.
+
 ## [0.1.0] — 2026-12-23
 
 First public version, *Lazare, veni foras*.

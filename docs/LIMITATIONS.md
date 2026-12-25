@@ -65,8 +65,11 @@ behind it where one exists.
   `mkfs.fat`, `fsck.exfat`, `dump.exfat` and Lazare's own fixture writers, and
   NTFS against ntfs-3g volumes; volumes written by other implementations have
   not been tested.
-- **Containers.** EWF2/Ex01, Lx01, LVF/L01, encrypted E01, differencing VHD,
-  ESX/COWD and compressed streamOptimized VMDK are refused with an error. There
+- **Containers.** VHDX, QCOW and QCOW2, VDI, EWF2/Ex01, Lx01, LVF/L01,
+  encrypted E01, differencing VHD, a VHD without an intact footer, ESX/COWD and
+  compressed streamOptimized VMDK are refused with an error, and so is any
+  container on standard input. Other container formats (Parallels, QED, AFF,
+  DMG) are not recognised and are read as raw data. There
   is no decryption, and no claim is made that every encrypted variant is
   detected before parsing. The dynamic VHD reader ignores the per-sector
   presence bitmap unless `--vhd-sector-bitmap honour` is given. A VMDK

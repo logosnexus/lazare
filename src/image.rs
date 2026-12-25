@@ -23,7 +23,7 @@ mod vmdk;
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 pub mod fuzz_support;
 
-use crate::io::{read_exact_at, read_vec_at, ImageSource, RawFile};
+use crate::io::{read_vec_at, ImageSource, RawFile};
 use crate::util::file_identity;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
@@ -759,7 +759,7 @@ fn open_image_inner(
         if !matches!(format, InputFormat::Auto | InputFormat::Stdin) {
             bail!("an explicit container cannot be used with stdin; use auto or stdin");
         }
-        return open_stdin(options);
+        return open_stdin(options, format);
     }
     if format == InputFormat::Stdin {
         bail!("--input-format stdin requires the image path '-'");
@@ -870,7 +870,7 @@ fn open_image_inner(
     })
 }
 
-fn open_stdin(options: &OpenOptions) -> Result<OpenedImage> {
+fn open_stdin(options: &OpenOptions, format: InputFormat) -> Result<OpenedImage> {
     let mut temp = match &options.spool_dir {
         Some(dir) => NamedTempFile::new_in(dir).context("cannot create stdin spool file")?,
         None => NamedTempFile::new().context("cannot create stdin spool file")?,
@@ -906,6 +906,17 @@ fn open_stdin(options: &OpenOptions) -> Result<OpenedImage> {
         bail!("stdin image is empty");
     }
     let source = RawFile::open(temp.path())?;
+    // D-794: stdin is read as raw data, so a container there is refused too.
+    if format == InputFormat::Auto {
+        if let Some(found) = detect_container(Path::new("-"), &source, len)? {
+            bail!(
+                "stdin holds a {} image and a container cannot be read from stdin; save it to a \
+                 file and pass its path, or pass --input-format stdin to read its bytes as raw \
+                 data",
+                found.as_str().to_uppercase()
+            );
+        }
+    }
     Ok(OpenedImage {
         source: Box::new(source),
         len,
@@ -984,47 +995,97 @@ fn detect_with_policy(
     Ok(chosen)
 }
 
-fn detect(path: &Path, probe: &dyn ImageSource, len: u64) -> Result<InputFormat> {
+/// D-794: disk-image formats that are recognised but not read: the bytes at a
+/// fixed offset, and the name. Their container bytes read as a disk would give
+/// partial results at offsets that are not the disk's.
+const UNSUPPORTED_CONTAINERS: [(usize, &[u8], &str); 3] = [
+    (0, b"vhdxfile", "VHDX"),
+    (0, b"QFI\xfb", "QCOW"),
+    (0x40, b"\x7f\x10\xda\xbe", "VDI"),
+];
+
+/// D-794: a VHD footer judged without its checksum. The cookie alone can be
+/// chance bytes at the end of a raw disk (H-24); with format version 1.0 and a
+/// known disk type (fixed, dynamic, differencing) it is a footer.
+fn looks_like_vhd_footer(sector: &[u8]) -> bool {
+    sector.starts_with(b"conectix")
+        && be_u32(sector, 12, "VHD format version").is_ok_and(|version| version == 0x0001_0000)
+        && be_u32(sector, 60, "VHD disk type").is_ok_and(|kind| (2..=4).contains(&kind))
+}
+
+/// The supported container `probe` holds, judged by its content; `None` for
+/// raw data. A recognised container that Lazare does not read is an error, so
+/// it is never taken for raw data by default (D-794).
+fn detect_container(path: &Path, probe: &dyn ImageSource, len: u64) -> Result<Option<InputFormat>> {
     const EWF_MAGIC: &[u8] = b"EVF\x09\x0d\x0a\xff\x00";
     const LVF_MAGIC: &[u8] = b"LVF\x09\x0d\x0a\xff\x00";
     const EWF2_MAGIC: &[u8] = b"EVF2\r\n\x81\x00";
     const LEF2_MAGIC: &[u8] = b"LEF2\r\n\x81\x00";
 
-    let mut head = [0u8; 8];
-    if len >= head.len() as u64 {
-        read_exact_at(probe, &mut head, 0)?;
-        if head == EWF2_MAGIC || head == LEF2_MAGIC {
-            bail!("EWF2/Ex01 and Lx01 images are not supported");
-        }
-        if head == LVF_MAGIC {
-            bail!("logical evidence files (.L01) are not supported");
-        }
-        if head == EWF_MAGIC {
-            return Ok(InputFormat::E01);
-        }
-        if head.starts_with(b"KDMV") {
-            return Ok(InputFormat::Vmdk);
+    // What to pass to have a refused container read as raw data after all.
+    let as_raw = if path == Path::new("-") {
+        "--input-format stdin"
+    } else {
+        "--input-format raw"
+    };
+    let head = read_vec_at(probe, 0, len.min(512) as usize)?;
+    if head.starts_with(EWF2_MAGIC) || head.starts_with(LEF2_MAGIC) {
+        bail!("EWF2/Ex01 and Lx01 images are not supported");
+    }
+    if head.starts_with(LVF_MAGIC) {
+        bail!("logical evidence files (.L01) are not supported");
+    }
+    if head.starts_with(EWF_MAGIC) {
+        return Ok(Some(InputFormat::E01));
+    }
+    if head.starts_with(b"KDMV") {
+        return Ok(Some(InputFormat::Vmdk));
+    }
+    for (offset, magic, name) in UNSUPPORTED_CONTAINERS {
+        if head
+            .get(offset..)
+            .is_some_and(|rest| rest.starts_with(magic))
+        {
+            bail!(
+                "'{}' is a {name} image, which is not supported; convert it to a raw image first \
+                 (for example with qemu-img convert -O raw), or pass {as_raw} to read its bytes \
+                 as raw data",
+                path.display()
+            );
         }
     }
 
     if len >= 512 {
         let footer = read_vec_at(probe, len - 512, 512)?;
         if footer.starts_with(b"conectix") && vhd_footer_checksum_valid(&footer) {
-            return Ok(InputFormat::Vhd);
+            return Ok(Some(InputFormat::Vhd));
+        }
+        // A dynamic or differencing VHD keeps a copy of its footer in front.
+        if looks_like_vhd_footer(&footer) || looks_like_vhd_footer(&head) {
+            bail!(
+                "'{}' is a VHD image whose footer is damaged or missing, so its layout is not \
+                 known; pass {as_raw} to read its bytes as raw data",
+                path.display()
+            );
         }
     }
 
     let prefix = read_vec_at(probe, 0, len.min(64 * 1024) as usize)?;
     if looks_like_vmdk_descriptor(&prefix) {
-        return Ok(InputFormat::Vmdk);
+        return Ok(Some(InputFormat::Vmdk));
     }
+    Ok(None)
+}
 
+fn detect(path: &Path, probe: &dyn ImageSource, len: u64) -> Result<InputFormat> {
     // Content-based detection wins over the numeric-extension heuristic so a
     // container named `disk.001` is not mistaken for a raw segment.
+    if let Some(container) = detect_container(path, probe, len)? {
+        return Ok(container);
+    }
     if split::looks_like_split(path) {
         return Ok(InputFormat::Split);
     }
-
     Ok(InputFormat::Raw)
 }
 

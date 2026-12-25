@@ -235,6 +235,8 @@ fn checksum(buf: &mut [u8], offset: usize) {
 fn vhd_footer(current_size: u64, data_offset: u64, disk_type: u32) -> Vec<u8> {
     let mut footer = vec![0u8; 512];
     footer[..8].copy_from_slice(b"conectix");
+    // Format version 1.0, the only one the VHD specification defines.
+    footer[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     footer[16..24].copy_from_slice(&data_offset.to_be_bytes());
     footer[48..56].copy_from_slice(&current_size.to_be_bytes());
     footer[60..64].copy_from_slice(&disk_type.to_be_bytes());

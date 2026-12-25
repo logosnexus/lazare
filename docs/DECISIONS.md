@@ -9919,3 +9919,27 @@ SHA-256 of their source (13 of 19 before). Fixtures:
 `tests/fixtures/make_d793.sh`. Tests:
 `imaging_e01::d793_ewfacquire_ewf_and_smart_layouts_are_read`,
 `e01_segments::d793_tables_that_hold_their_chunks_open`.
+
+## D-794. A disk image that cannot be read is refused, not read raw (2026-12-24)
+
+`detect` took every file it did not recognise for raw data, also when its
+first bytes name another disk-image format. A VHDX, QCOW2 or VDI image was
+then scanned as raw: exit 0, a few fragments at offsets that are not the
+disk's, and at most a `NO_FILESYSTEM_FOUND`. The same happened to a VHD whose
+footer checksum is wrong. Such an input is now an error (exit 1) that names
+the format, says how to convert it, and names `--input-format raw`, which
+still reads the bytes for whoever wants them. The signatures are
+`vhdxfile` and `QFI\xfb` at byte 0 and `7f 10 da be` at byte 64.
+
+For a VHD the cookie `conectix` alone is not enough: H-24 and repro X18 have
+a raw disk whose last sector starts with it, and that stays raw. The sector
+must also carry format version 1.0 and disk type 2 to 4, in the last sector
+or, for a dynamic image that lost its end, in the copy at byte 0. The test
+builder `vhd_footer` now writes the version real footers have.
+
+Standard input is read as raw data by design, so under `auto` a container
+there, supported from a file or not, is refused as well; `--input-format
+stdin` reads its bytes. `info` and `image` share the code and refuse the
+same inputs. Checked with VHDX (fixed and dynamic), QCOW2 and VHD files made
+by other tools, one of them a 4.4 GB case image; VDI only with a hand-made
+header. Tests: `evidence_formats::d794_*`.

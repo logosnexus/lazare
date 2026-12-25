@@ -77,10 +77,14 @@ acquisition: segment numbers must match the file names and start at 1, the
 last segment must end the set, and the set identifiers must agree. A missing
 or foreign segment is reported by name.
 
-Recognised but unsupported variants are refused with an explicit error rather
-than read partially: EWF2/Ex01, Lx01, LVF/L01, encrypted E01, differencing VHD,
-ESX/COWD and compressed streamOptimized VMDK. Convert those with another
-forensic tool first.
+Recognised but unsupported formats and variants are refused with an explicit
+error rather than read partially: VHDX, QCOW and QCOW2, VDI, EWF2/Ex01, Lx01,
+LVF/L01, encrypted E01, differencing VHD, a VHD whose footer is damaged or cut
+off, ESX/COWD and compressed streamOptimized VMDK. Convert those with another
+tool first, for example `qemu-img convert -O raw disk.vhdx disk.raw`. A
+container on standard input is refused too: save it to a file and pass its
+path. To read the container's own bytes as raw data all the same, pass
+`--input-format raw` (`--input-format stdin` for standard input).
 
 When the input is a device, Lazare refuses to put any output on it: the
 carve directory, reports, session file, log file, and the image and map of

@@ -205,9 +205,9 @@ Every command, option and exit code is described in the
 | Containers | Raw/dd, split raw (`.001`, `.002`, …), EnCase E01 (`.E01` … `.ZZZ`), VHD (fixed and dynamic), VMDK (flat and sparse), stdin |
 | Devices | `/dev/sdX` on Linux, `\\.\PhysicalDriveN` and `\\.\X:` on Windows (with `lazare image` and `scan`) |
 
-Unsupported variants such as EWF2/Ex01, encrypted E01, differencing VHD or
-compressed streamOptimized VMDK are refused with an explicit error instead of
-returning partial data. See [limitations](docs/LIMITATIONS.md).
+Unsupported formats and variants such as VHDX, QCOW2, VDI, EWF2/Ex01, encrypted
+E01, differencing VHD or compressed streamOptimized VMDK are refused with an
+explicit error instead of returning partial data. See [limitations](docs/LIMITATIONS.md).
 
 ## Benchmark
 
