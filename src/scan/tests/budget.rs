@@ -594,6 +594,52 @@ fn d740_write_buffer_failure_is_a_warning_not_a_lost_report() {
         .any(|w| w.code == "OUTPUT_WRITE_FAILED" && w.message.contains("write buffer")));
 }
 
+/// D-797: files are written after every candidate is carved, so a stop at the
+/// write stage loses carved files. The stop warning counts them, once.
+#[test]
+fn a_stop_before_writing_says_how_many_carved_files_were_not_written() {
+    let budget = Arc::new(MemoryBudget::new(1 << 20));
+    let source = crate::io::tests::MemSource::new(vec![0u8; 16384]);
+    let opts = ScanOptions::default();
+    let started = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("the clock is past its first second");
+    let stop = Stop::new(started, Duration::from_millis(1), None);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let kept = [custom_record(0, 4096), custom_record(8192, 4096)];
+    for (kept, lost) in [
+        (&kept[..], "; 2 carved file(s) were not written"),
+        (&[], ""),
+    ] {
+        let out = tempfile::tempdir().unwrap();
+        let (mut stats, mut warnings) = (ScanStats::default(), Vec::new());
+        let ctx = WriteCtx(
+            &source,
+            out.path(),
+            kept,
+            &[],
+            ScanMode::Raw,
+            &opts,
+            &budget,
+            &stop,
+            &pool,
+        );
+        let files = publish_scan_outputs(ctx, &mut stats, &mut warnings).unwrap();
+        assert!(files.is_empty());
+        finish_scan_warnings(&stop, false, &[], &mut stats, &mut warnings);
+        let messages: Vec<&str> = warnings
+            .iter()
+            .filter(|w| w.code == "TIME_LIMIT")
+            .map(|w| w.message.as_str())
+            .collect();
+        let base = "scan exceeded --time-budget; stopped early with a partial report";
+        assert_eq!(messages, [format!("{base}{lost}")]);
+    }
+}
+
 /// D-746 (review N26): a batch that no longer fits lets its carved files go
 /// and keeps its other outcomes for the statistics; the message counts files,
 /// not outcomes, and calls the let-go files discarded.

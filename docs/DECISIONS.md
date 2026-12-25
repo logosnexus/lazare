@@ -9995,3 +9995,17 @@ was written, so a parent dropped by a filter leaves `null`. A truncated file
 is no parent, because where it ends is not known. Joined, custom-signature
 and metadata records keep `null`. Test:
 `nested_files::nested_in_names_the_innermost_complete_file`.
+
+## D-797. A stop warning counts the files that were not written (2026-12-24)
+
+All outputs are written after the last candidate is carved, filtered and
+joined, because the filters and the order of the files need the whole list.
+So a Ctrl-C or `--time-budget` that comes during the scan leaves no carved
+file, and the user guide promised the opposite ("keeps the files already
+written"). On a large image that can be hours of work. This entry only makes
+it visible: the guide says when files are written, and the write stage puts
+the number of carved files it left out into the `INTERRUPTED` or `TIME_LIMIT`
+warning. The number counts what was carved, filtered and ready to write;
+candidates that were not carved yet are not in it. Writing files while the
+scan runs is a separate change. Test:
+`a_stop_before_writing_says_how_many_carved_files_were_not_written`.

@@ -214,11 +214,14 @@ Common warning codes:
 | `CUSTOM_SIGNATURES_SKIPPED` | `--verified-only` was given with `--signatures`; custom carves are never `verified`, so none was searched for (exit 3). |
 | `CANDIDATE_PANIC` | One candidate's analysis panicked and was contained; the others continued. |
 | `SESSION_RESUMED`, `SESSION_NOT_SAVED` | A saved discovery session was used, or could not be saved. |
-| `INTERRUPTED` | Ctrl-C stopped the run (exit 4 or 130). |
+| `INTERRUPTED` | Ctrl-C stopped the run (exit 4 or 130). The message says how many carved files were not written. |
+| `TIME_LIMIT` | `--time-budget` ran out (exit 3). The message says how many carved files were not written. |
 | `READ_ABORTED` | A read error stopped the run with `--on-read-error abort` (exit 1). |
 
 The first Ctrl-C asks the scan to stop cooperatively: the report is written
-with `interrupted: true` and the files already published remain (exit 4). The
+with `interrupted: true` (exit 4). Carved files are written after all carving
+is done: a stop before that leaves none, a later one leaves those already
+written, and the warning says how many carved files were not. The
 [exit code table](USAGE.md#exit-codes) lists every case.
 
 ## A defensible workflow

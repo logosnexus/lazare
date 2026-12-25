@@ -5461,7 +5461,7 @@ an ext backup superblock still raises no FS_BOOT_BACKUP_USED warning (now
 documented); historical records (REPORT, VALIDATION, BENCHMARK, CFREDS).
 ```
 
-### Production fixes, phase 1 — D-792 to D-796 (2026-12-24, branch `fix/production-phase-1`)
+### Production fixes, phase 1 — D-792 to D-797 (2026-12-24, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 1 of the plan drawn up from the lz1 benchmark (files
@@ -5470,9 +5470,12 @@ Done: D-792 the ZIP data-descriptor search charges the bytes it searched,
 D-793 E01 tables that hold their own chunks (ewfacquire -f ewf, -f smart),
 D-794 VHDX, QCOW, VDI, damaged VHD and containers on stdin are refused,
 D-795 only a file that a larger one stores is dropped as nested; the others
-are written and counted by the note NESTED_KEPT, D-796 nested_in filled.
+are written and counted by the note NESTED_KEPT, D-796 nested_in filled,
+D-797 a stop warning counts the carved files that were not written.
 Tests: work_budgets d792_*, imaging_e01 and e01_segments d793_*,
-evidence_formats d794_*, nested_files.
+evidence_formats d794_*, nested_files, the unit test
+a_stop_before_writing_says_how_many_carved_files_were_not_written.
 Not changed: every entry inside an intact archive is still walked to the
-archive's end before it is rejected; partial copies of a cut archive.
+archive's end before it is rejected; partial copies of a cut archive; files
+are still written only after all carving is done.
 ```

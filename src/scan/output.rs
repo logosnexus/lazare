@@ -703,6 +703,8 @@ pub(super) fn rebuild_crop_repair<'b>(
 struct WriteOutcome {
     files: Vec<CarvedFile>,
     warnings: Vec<Warning>,
+    /// D-797: carved files that a stop left unwritten.
+    not_written: usize,
     error: Option<anyhow::Error>,
 }
 
@@ -717,16 +719,18 @@ pub(super) const WRITE_BUF_LEN: u64 = 64 * 1024;
 fn reserve_write_buffer<'a>(
     budget: &'a MemoryBudget,
     stop: &Stop,
+    kept: usize,
 ) -> std::result::Result<BudgetGuard<'a>, WriteOutcome> {
-    let ended = |error| WriteOutcome {
+    let ended = |not_written, error| WriteOutcome {
         files: Vec::new(),
         warnings: Vec::new(),
+        not_written,
         error,
     };
     match BudgetGuard::reserve_or_stop(budget, WRITE_BUF_LEN, "allocating the write buffer", stop) {
         Ok(Some(guard)) => Ok(guard),
-        Ok(None) => Err(ended(None)),
-        Err(error) => Err(ended(Some(error))),
+        Ok(None) => Err(ended(kept, None)),
+        Err(error) => Err(ended(0, Some(error))),
     }
 }
 
@@ -740,7 +744,7 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     // first file, as the stop check at the top of the loop would.
     // D-740 (review N5): a buffer that cannot fit is the stage's failure,
     // not the run's, so the report of the finished scan is still written.
-    let _write_guard = match reserve_write_buffer(budget, stop) {
+    let _write_guard = match reserve_write_buffer(budget, stop, files.len()) {
         Ok(guard) => guard,
         Err(ended) => return Ok(ended),
     };
@@ -763,6 +767,7 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     // as the historical per-file path.
     let mut accepted = 0u64;
     let mut skipped_output = 0usize;
+    let mut not_written = 0usize;
     let batch_size = if opts.sync == SyncMode::Batch {
         SYNC_BATCH
     } else {
@@ -790,6 +795,7 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
             // H-28: the current output, if any, is always finished and
             // atomically renamed before the next iteration checks the flag.
             // No partially written file is left behind.
+            not_written = files.len().saturating_sub(idx);
             if let Err(e) = flush_pending!() {
                 failure = Some(e);
             }
@@ -858,8 +864,34 @@ fn write_outputs(ctx: WriteCtx<'_>, stats: &mut ScanStats) -> Result<WriteOutcom
     Ok(WriteOutcome {
         files: records,
         warnings,
+        not_written,
         error: failure,
     })
+}
+
+/// The warnings for a run that `--time-budget` or Ctrl-C stopped. D-797: files
+/// are written after all of them are carved, so a stop loses those not yet
+/// written, and the warning says how many.
+pub(super) fn stop_warnings(stop: &Stop, not_written: usize) -> Vec<Warning> {
+    let lost = if not_written == 0 {
+        String::new()
+    } else {
+        format!("; {not_written} carved file(s) were not written")
+    };
+    let mut warnings = Vec::new();
+    if stop.expired() {
+        warnings.push(Warning::new(
+            "TIME_LIMIT",
+            format!("scan exceeded --time-budget; stopped early with a partial report{lost}"),
+        ));
+    }
+    if stop.interrupted() {
+        warnings.push(Warning::new(
+            "INTERRUPTED",
+            format!("SIGINT requested a cooperative stop; the report is partial{lost}"),
+        ));
+    }
+    warnings
 }
 
 /// H-38: write the carved files, fold their warnings into the scan, refresh the
@@ -872,11 +904,14 @@ pub(super) fn publish_scan_outputs(
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
 ) -> Result<Vec<CarvedFile>> {
-    let WriteCtx(_, out_dir, kept, volumes, _, opts, _, _, _) = ctx;
+    let WriteCtx(_, out_dir, kept, volumes, _, opts, _, stop, _) = ctx;
     warnings.extend(extent_end_hint(kept, opts, volumes));
     let mut outcome = write_outputs(ctx, stats)?;
     link_nested(&mut outcome.files);
     warnings.extend(outcome.warnings);
+    if outcome.not_written > 0 {
+        warnings.extend(stop_warnings(stop, outcome.not_written));
+    }
     update_output_stats(stats, &outcome.files);
     if let Some(error) = outcome.error {
         // H-57: exit 3 with the partial index rather than losing the report.

@@ -31,6 +31,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
   in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
   note `NESTED_KEPT` counts the files that are kept for this reason.
+- **A stopped run says what it did not write.** Carved files are written at
+  the end of a run, so a Ctrl-C or `--time-budget` before that leaves none of
+  them, while the exit code table said that the files already written are
+  kept. The table is corrected, and the `INTERRUPTED` and `TIME_LIMIT`
+  warnings now give the number of carved files that were not written.
 
 ### Behavior changes
 

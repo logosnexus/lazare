@@ -514,19 +514,13 @@ fn finish_scan_warnings(
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
 ) -> (bool, bool) {
-    if stop.expired() && !warnings.iter().any(|w| w.code == "TIME_LIMIT") {
-        warnings.push(Warning::new(
-            "TIME_LIMIT",
-            "scan exceeded --time-budget; stopped early with a partial report",
-        ));
+    // The write stage has already said so when it lost carved files.
+    for warning in stop_warnings(stop, 0) {
+        if !warnings.iter().any(|w| w.code == warning.code) {
+            warnings.push(warning);
+        }
     }
     let interrupted = stop.interrupted();
-    if interrupted && !warnings.iter().any(|w| w.code == "INTERRUPTED") {
-        warnings.push(Warning::new(
-            "INTERRUPTED",
-            "SIGINT requested a cooperative stop; the report is partial",
-        ));
-    }
     let nondeterministic_stop =
         fragment_nondeterministic || warnings.iter().any(|w| w.code == "TIME_LIMIT");
     stats.internal_errors = internal_errors.len();
