@@ -145,11 +145,17 @@ pub(super) fn extent_end_hint(
     Some(warning)
 }
 
+/// Which candidates stay: a file stored in a larger complete one is dropped.
+/// D-795: the larger file must store it, not only surround it; files that are
+/// only surrounded stay and are counted.
 fn suppressed_flags(
+    source: &dyn ImageSource,
     candidates: &[CarvedData],
     stats: &mut ScanStats,
     opts: &ScanOptions,
-) -> Vec<bool> {
+) -> (Vec<bool>, KeptInside) {
+    let mut embedding = Embedding::new(source);
+    let mut kept_inside = KeptInside::default();
     let mut keep = vec![true; candidates.len()];
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| {
@@ -179,16 +185,22 @@ fn suppressed_flags(
                 break;
             }
         }
+        let mut surrounded_by = None;
         let parent = stack.iter().rev().copied().find(|&j| {
             let Some(p) = candidates.get(j) else {
                 return false;
             };
             let p_start = p.candidate.offset;
             let p_end = p_start.saturating_add(p.analysis.end as u64);
-            p.analysis.complete
+            let surrounds = p.analysis.complete
                 && p.analysis.end > child.analysis.end
                 && p_start <= child_start
-                && p_end >= child_end
+                && p_end >= child_end;
+            if !surrounds {
+                return false;
+            }
+            surrounded_by.get_or_insert(p.candidate.kind);
+            embedding.holds(j, p, child_start)
         });
         if let Some(j) = parent {
             if let Some(slot) = keep.get_mut(i) {
@@ -206,11 +218,14 @@ fn suppressed_flags(
                     ));
                 }
             }
-            continue;
+        } else if let Some(kind) = surrounded_by {
+            kept_inside.add(kind);
         }
+        // A dropped file still stores what is inside it, such as the
+        // thumbnail of a photo in a PDF.
         stack.push(i);
     }
-    keep
+    (keep, kept_inside)
 }
 
 fn dedupe_candidates(
@@ -317,6 +332,7 @@ pub(super) fn drop_unverified_replacements(
 }
 
 pub(super) fn postfilter(
+    source: &dyn ImageSource,
     outcomes: Vec<CarveOutcome>,
     opts: &ScanOptions,
     stats: &mut ScanStats,
@@ -326,7 +342,8 @@ pub(super) fn postfilter(
     let (mut candidates, work_limited, mut low_scored) =
         collect_outcomes(outcomes, opts, stats, warnings, internal_errors);
     if opts.suppress_nested && candidates.len() > 1 {
-        let keep = suppressed_flags(&candidates, stats, opts);
+        let (keep, kept_inside) = suppressed_flags(source, &candidates, stats, opts);
+        warnings.extend(kept_inside.note());
         let mut idx = 0usize;
         candidates.retain(|_c| {
             let keep_this = keep.get(idx).copied().unwrap_or(false);

@@ -197,8 +197,13 @@ behind it where one exists.
   containers are not carved, and neither are HEIF/AVIF images, which share
   the MP4 box structure.
 - **Nested files.** JPEG and PNG pictures stored inside a complete carved
-  ZIP, PPTX, RAR or MP4 (cover art, thumbnails) are not carved again on their
-  own unless `--keep-nested` is given.
+  PDF, ZIP, PPTX, RAR or MP4 (cover art, thumbnails) are not carved again on
+  their own unless `--keep-nested` is given. That holds for a damaged PDF as
+  well: its embedded pictures may be readable although the PDF is not. A
+  picture that a PDF holds outside a stream object (an inline image) is
+  written on its own. A file that overwrote the middle of a larger ZIP,
+  Office, RAR or MP4 file is taken for a stored one when the structure around
+  it is intact.
 - **Repair.** Interlaced PNG, progressive or non-interleaved JPEG and
   restart-interval JPEG cannot be repaired and stay `partial`, and so do cut
   SQLite, MP4 and RAR files.

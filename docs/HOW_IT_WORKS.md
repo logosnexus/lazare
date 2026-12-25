@@ -149,8 +149,21 @@ is not attempted. The published benchmark does not use `--repair`.
 ## 7. Nested files
 
 A complete PDF often contains embedded JPEG or PNG images. Left alone, a carver writes these again as separate files. Lazare
-removes candidates that lie entirely inside a larger **complete** carved
-container; `--keep-nested` keeps them.
+removes a candidate that lies entirely inside a larger **complete** carved
+file when its position shows that the larger file stores it:
+
+| Larger file | A file inside it is stored in it when |
+|---|---|
+| PDF | It starts right after the `stream` keyword of an object. |
+| JPEG | It starts before the first scan, where thumbnails and previews lie. |
+| PNG | The CRC of every chunk is right. |
+| SQLite | It does not start at the first byte of a page. |
+| ZIP, Office, RAR, MP4 | Always: their entries and boxes follow one another without gaps. |
+
+A fragmented file can look complete too, because a later file's footer ends
+it. Files that only lie between its pieces fail these rules and are written on
+their own; the `NESTED_KEPT` note counts them. `--keep-nested` keeps every
+nested file.
 
 ## 8. Fragment recovery (opt-in)
 

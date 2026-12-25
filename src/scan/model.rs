@@ -309,8 +309,9 @@ pub struct Warning {
     pub count: Option<u64>,
 }
 
-/// D-164: codes that summarise what an opt-in recovery method did, and
-/// (D-168) the note that an image held no filesystem at all. They are notes,
+/// D-164: codes that summarise what an opt-in recovery method did, (D-168)
+/// the note that an image held no filesystem at all, and (D-795) the note that
+/// files inside a larger one were kept. They are notes,
 /// not problems: shown as `note[CODE]`, written with `"severity": "info"`,
 /// and never a reason for exit code 3.
 pub const INFO_CODES: &[&str] = &[
@@ -318,6 +319,7 @@ pub const INFO_CODES: &[&str] = &[
     "INDEX_REASSEMBLY",
     "METADATA",
     "METADATA_HISTORY",
+    "NESTED_KEPT",
     "NO_FILESYSTEM_FOUND",
 ];
 

@@ -740,7 +740,7 @@ After carving:
 - **`--complete-only`:** discard files with no footer found (footer found is not a verification claim).
 - **`--verified-only`:** discard files whose authoritative `validity` is not `verified`.
 - **`--dedupe-hashes`:** keep the first record for each SHA-256, including a fragment-recovery join whose bytes duplicate an earlier contiguous carve. Identical join-vs-join bytes are always collapsed even without the flag.
-- **Nested suppression:** discard candidates entirely contained within a larger complete file. For example, a JPEG image embedded in a PDF, or a PDF embedded in a PDF.
+- **Nested suppression:** discard candidates entirely contained within a larger complete file whose position shows that the larger file stores them ([how it is decided](HOW_IT_WORKS.md#7-nested-files)). For example, a JPEG image embedded in a PDF, or a PDF embedded in a PDF.
 - **A candidate file is written only once** per `(offset, type)` pair.
 
 When `--min-score` withholds candidates, the run emits one aggregate
@@ -758,7 +758,7 @@ streamed through a buffered writer into the atomic temporary file, so it is not
 first materialised as a second complete byte vector; the emitted bytes are
 unchanged.
 
-Nested suppression applies only when the parent file has `status = complete` and a `carved_size` larger than the child. The parent ends at the parsed footer rather than extending to the end of the cluster, so it does not swallow a physically subsequent file.
+Nested suppression applies only when the parent file has `status = complete` and a `carved_size` larger than the child, and never to a file that merely lies between the pieces of a fragmented parent. The parent ends at the parsed footer rather than extending to the end of the cluster, so it does not swallow a physically subsequent file.
 
 ### 3.8. Repairing truncated files
 

@@ -113,7 +113,7 @@
         "properties": {
           "code": { "type": "string" },
           "message": { "type": "string" },
-          "severity": { "enum": ["info"], "description": "Present and \"info\" for a note: a summary of what an opt-in recovery method did (FREE_STREAM, INDEX_REASSEMBLY, METADATA, METADATA_HISTORY) or NO_FILESYSTEM_FOUND for an image scanned whole because it holds no filesystem; absent for a warning." },
+          "severity": { "enum": ["info"], "description": "Present and \"info\" for a note: a summary of what an opt-in recovery method did (FREE_STREAM, INDEX_REASSEMBLY, METADATA, METADATA_HISTORY), NESTED_KEPT for files kept although they lie inside a larger complete one, or NO_FILESYSTEM_FOUND for an image scanned whole because it holds no filesystem; absent for a warning." },
           "type": { "type": "string", "description": "File type for a candidate-specific warning." },
           "offset": { "type": "integer", "minimum": 0, "description": "Source byte offset for a candidate-specific warning." },
           "size": { "type": "integer", "minimum": 0, "description": "Candidate size for a candidate-specific warning." },

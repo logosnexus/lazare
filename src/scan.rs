@@ -84,6 +84,7 @@ mod fragments;
 mod interrupt;
 mod metadata;
 mod model;
+mod nested;
 mod options;
 mod output;
 mod plan;
@@ -108,6 +109,7 @@ pub use fragments::{fuzz_fragment_footers, fuzz_fragment_join, fuzz_png_crc_orac
 pub use interrupt::{install_interrupt_handler, Interrupt};
 pub use metadata::*;
 pub use model::*;
+use nested::*;
 pub use options::*;
 pub use output::*;
 pub use plan::*;
@@ -798,6 +800,7 @@ pub fn run_scan(
     )?;
     // Postfilter works on descriptors only; no carved bytes are retained.
     let kept = postfilter(
+        source,
         outcomes,
         opts,
         &mut stats,

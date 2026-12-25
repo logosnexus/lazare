@@ -96,7 +96,7 @@ The JSON report (schema 2, the default) is described by the published
 | `filesystem`, `volumes[]` | Every detected volume or partition, with geometry and whether it was scanned. |
 | `regions[]` | A sorted, disjoint coverage map of the whole image: `free`, `allocated`, `gap`, `unsupported` or `mixed`, each with `scanned` and `may_contain_allocated`. Scanned rows add up to `bytes_scanned`. |
 | `stats` | Candidates found, files carved, rejection reasons, extents and bytes scanned. |
-| `warnings[]` | Coded `{code, message}` entries for anything not fully processed. An entry with `severity: info` is a note, not a problem: `FREE_STREAM`, `INDEX_REASSEMBLY`, `METADATA` and `METADATA_HISTORY` sum up what an opt-in method did, and `NO_FILESYSTEM_FOUND` says the image held no filesystem and was scanned whole. |
+| `warnings[]` | Coded `{code, message}` entries for anything not fully processed. An entry with `severity: info` is a note, not a problem: `FREE_STREAM`, `INDEX_REASSEMBLY`, `METADATA` and `METADATA_HISTORY` sum up what an opt-in method did, `NO_FILESYSTEM_FOUND` says the image held no filesystem and was scanned whole, and `NESTED_KEPT` counts files found inside a larger one. |
 | `unreadable_regions[]` | `{offset, len, reason}` for every source range that could not be read. The list holds at most 1,048,577 entries; past that, further ranges are folded into the last entry, whose reason becomes `many_unreadable_ranges`, which spans them all (and may take in readable bytes between them) and whose detail counts them. |
 | `internal_errors[]` | A contained panic in one candidate's analysis, with its offset and type. |
 | `interrupted`, `nondeterministic_stop` | Whether Ctrl-C or a wall-clock limit ended the run. |
@@ -197,6 +197,7 @@ Common warning codes:
 | `VOLUME_UNSUPPORTED` | A partition holds no filesystem Lazare parses and `--no-gaps` kept it out of the scan; drop `--no-gaps` to scan it raw. Without `--no-gaps` such a partition is scanned raw (its `regions[]` row is `unsupported`) and gets no warning. |
 | `FS_DETECTION_FAILED` | Filesystem detection failed (a damaged or unparsable volume); the region was scanned raw, live files included. |
 | `NO_FILESYSTEM_FOUND` (note) | The image has no filesystem signature and no partition table; it was scanned whole as raw data. Not a reason for exit code 3. |
+| `NESTED_KEPT` (note) | Files lie inside a larger complete file at positions where that format stores no files, so they were kept as files of their own. The message counts them by the type of the larger file, which is often damaged or fragmented. Not a reason for exit code 3. |
 | `VOLUME_PARSE_FAILED` | A recognised partition could not be parsed; it was scanned raw. |
 | `VOLUME_ALLOCATION_UNKNOWN` | A volume's allocation map could not be used, so no space in it is known to be free. `auto` scanned the whole volume (live files included), `unallocated` none of it, `allocated` all of it. |
 | `FS_BOOT_BACKUP_USED` | Sector 0 was unusable and the backup boot sector was used. |

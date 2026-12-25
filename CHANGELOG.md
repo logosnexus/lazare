@@ -17,6 +17,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
   were refused with "EWF table entries … Adler-32", although `ewfverify`
   accepts them. These layouts store no checksum there.
+- **Files that lie between the pieces of a fragmented file are carved.** A
+  fragmented PDF looks complete when any later `%%EOF` follows it, and every
+  file between its pieces was dropped as if it were embedded in the PDF. A
+  file inside a larger one is now dropped only when its position shows that
+  the larger file stores it: after a `stream` keyword in a PDF, before the
+  first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
+  in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
+  note `NESTED_KEPT` counts the files that are kept for this reason.
 
 ### Behavior changes
 

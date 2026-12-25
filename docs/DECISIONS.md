@@ -9943,3 +9943,43 @@ stdin` reads its bytes. `info` and `image` share the code and refuse the
 same inputs. Checked with VHDX (fixed and dynamic), QCOW2 and VHD files made
 by other tools, one of them a 4.4 GB case image; VDI only with a hand-made
 header. Tests: `evidence_formats::d794_*`.
+
+## D-795. Only a file that the larger one stores is dropped as nested (2026-12-24)
+
+`suppressed_flags` dropped every candidate that lies inside a larger complete
+one, as an embedded image. But a fragmented PDF is complete as soon as some
+`%%EOF` follows its head, and the files between its pieces went with it. On a
+26 GB case image, scanned raw, 14 PDFs dropped 1,234 files; 1,167 of them
+were not stored in those PDFs, and 34 files known from the volume were lost
+that other carvers write.
+
+The child's position now has to show that the parent stores it: right after
+`stream` and an end of line in a PDF, before the first SOS marker of a JPEG
+(a thumbnail or preview lies in a marker segment), in a PNG whose chunk CRCs
+all match, not at the start of a page in an SQLite database (a page starts
+with a header or a page number, never with a stored value). ZIP, Office, RAR
+and MP4 parents are complete only when their entries, blocks or boxes follow
+one another without gaps, so there every child counts as stored; a file that
+overwrote the middle of such a parent is still dropped. Nothing is decoded:
+the rule reads 11 bytes before a child of a PDF and walks the marker segments
+of a JPEG once. When those bytes cannot be read the child is kept. A dropped
+file now stays a possible parent, or the thumbnail of a photo in a PDF would
+come out on its own. The note `NESTED_KEPT` counts what was kept by the type
+of the innermost larger file.
+
+Measured with the same options before and after:
+
+- the case image: 1,167 more files, all from PDF parents, of which 1,138
+  open in independent decoders; all 34 lost files are back; the 82,865 files
+  written before are written unchanged;
+- 36 smaller images, 28 of them with known files: 4 more exact files and 6
+  unrelated ones, 26 more files on the images without known files, none
+  lost; on four of them compared, the same files, order and warnings with 1,
+  2 and 4 threads.
+
+Letting only a parent that passes `--validate decode` drop files gave the
+same exact files but 34 unrelated ones, and has to decode. The database rule
+has no real case behind it: the eight nested pictures seen in databases are
+stored values and stay dropped. An inline image of a PDF is not in a stream
+of its own and is now written. Tests: `nested_files::*`; the older
+`scan_integration::nested_images_are_suppressed_before_writing` is unchanged.
