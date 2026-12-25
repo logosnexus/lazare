@@ -69,7 +69,7 @@ Two fields describe every file, and they answer different questions.
 | `validity` | Meaning |
 |---|---|
 | `verified` | Deep checks passed (`--validate decode`, or a fragment join proven by the deep validator). |
-| `structural` | The structure is intact; the payload was not decoded. An MP4 fragment join is always `structural`. |
+| `structural` | The structure is intact; the payload, or a part of the file, was not checked. An MP4 fragment join is always `structural`. |
 | `suspect` | An integrity check failed, for example a PNG chunk CRC, or two different fragment joins of one SQLite, MP4 or PNG head both passed (`join_alternatives[]` lists them). The file is still written; `checks[]` names the failing check and its offset. |
 | `partial` | Only a prefix could be salvaged. |
 | `repaired` | The file was rebuilt with `--repair` and the rebuild passed deep validation. |
@@ -78,7 +78,11 @@ A `complete` file is not the same claim as a `verified` file. Use
 `--validate decode` when you need content-level evidence, and
 `--verified-only` to write only verified files. For PDFs, `verified` means the
 object graph, xref and page tree decode (`validity_reason:
-decoded_object_graph`); page content is not rendered. For SQLite, the page
+decoded_object_graph`); page content is not rendered. A linearized PDF ("fast
+web view") is `structural` at most, because its hint tables are not checked,
+and so is a PDF whose `startxref` or `/Prev` offset points at white space
+before the cross-reference section: `validity_reason` then names the open
+check, as in `not_checked:linearization`. For SQLite, the page
 graph and record sizes are checked but not row values, so run
 `PRAGMA integrity_check` on a recovered database before relying on it.
 

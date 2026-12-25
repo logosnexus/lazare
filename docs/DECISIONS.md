@@ -10009,3 +10009,35 @@ warning. The number counts what was carved, filtered and ready to write;
 candidates that were not carved yet are not in it. Writing files while the
 scan runs is a separate change. Test:
 `a_stop_before_writing_says_how_many_carved_files_were_not_written`.
+
+## D-798. A part that was not checked keeps a PDF from `verified` (2026-12-24)
+
+`verified` promises that every mandatory check for the format was implemented
+and passed. The PDF validator reads the cross-reference graph, the trailer
+and the catalog, but not the hint tables of a linearized file. On the
+benchmark and case images, 353 PDFs were `verified`; `qpdf --check` warned
+about 27 of them: 26 linearized files whose hint tables do not fit, and one
+file with white space where `startxref` points. Six of the 27 are byte-exact
+copies of a known original, so the label is wrong, not the recovery.
+
+The validator now records an open check (`ok: null`) for each of the two:
+`linearization` when the first dictionary in the first 1,024 bytes has
+`/Linearized` and an `/L` equal to the file's length, and `startxref_target`
+when white space precedes a section. With another `/L`, as after an
+incremental update, a reader has to treat the file as an ordinary one, so the
+check is not opened. `Validity::from_checks` makes a file with an open check
+`structural` at most, and `validity_reason` is `not_checked:NAME`. The rule
+holds for any format; the JPEG seam search is exempt, as a heuristic that
+does not apply to small images. `validation` stays `decoded`, and a join of
+PDF fragments is still accepted when every check that ran passed: the open
+part says nothing against the join, only the label is lower.
+
+The alternative, to keep the label and call hint tables out of its scope,
+was dropped: a reader that trusts the tables can show a wrong page.
+Checking the tables, which would give the label back to the linearized files
+that are sound, is left for later. Measured on the same 36 images: the same
+files are written; 274 PDFs stay `verified` and all of them pass
+`qpdf --check`; 79 become `structural`, 78 for their hint tables (26 of them
+fail `qpdf`) and one for its `startxref`. Tests:
+`pdf_structure_validation::d798_*`,
+`fragment_recovery::d798_split_linearized_pdf_is_joined_and_structural`.

@@ -182,7 +182,9 @@ start on:
 - A stitch is written only with a proof that depends on the type. This
   favours precision over recall: a random gap can leave a file unrecovered, but
   no stitch is accepted without it:
-  - JPEG, PNG and PDF end at their footer and must decode: `verified`.
+  - JPEG, PNG and PDF end at their footer and must decode: `verified`. A
+    linearized PDF is joined on the same proof but labelled `structural`,
+    because its hint tables are not checked.
   - ZIP, DOCX, XLSX and PPTX end at the end-of-central-directory record, RAR at
     its end-of-archive block, and the CRC-32 of every entry must match:
     `verified`. Entries that cannot be checked (bzip2, compressed RAR data)

@@ -332,7 +332,7 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         .map_or(end as u64, |v: &Vec<u8>| v.len() as u64);
     let validated_bytes = validated_bytes.min(checked_len);
     let status = analysis.status(repair.repaired);
-    let validity = Validity::from_legacy(validation, status);
+    let validity = Validity::from_checks(validation, status, &detail_checks);
     let mut validation_checks =
         base_validity_checks(cand.kind, validation, status, &validation_notes);
     validation_checks.extend(detail_checks);

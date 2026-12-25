@@ -46,6 +46,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   1 and name the format. The same holds for a container (E01, VHD, VMDK, …)
   piped to standard input. `--input-format raw`, or `--input-format stdin`,
   still reads the bytes as they are.
+- **Fewer PDFs are `verified`.** Lazare does not check the hint tables of a
+  linearized ("fast web view") PDF, so such a file is now `structural`, with
+  the reason `not_checked:linearization`. The same holds for a PDF whose
+  `startxref` points at white space before the cross-reference table
+  (`not_checked:startxref_target`). The bytes written are the same, but
+  `--verified-only` leaves these files out.
 
 ## [0.1.0] — 2026-12-23
 

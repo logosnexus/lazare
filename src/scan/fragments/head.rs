@@ -574,7 +574,7 @@ pub(in crate::scan) fn try_fragment_join(
         return Ok(join_work_limit(cand, work.used(), work_limit, true));
     };
     // H-29 supersedes the stage-1 PDF exception from E-1 for B-06: a stitch
-    // is emitted only when the authoritative honesty label is `verified`.
+    // is emitted only when every deep check that ran passed (`verified`).
     // MP4 (D-152) can never be `verified`; its stitch is `structural` and is
     // emitted only with the proof `accepts_stitch` asks for.
     let status = analysis.status(false);
@@ -603,6 +603,9 @@ pub(in crate::scan) fn try_fragment_join(
         }
         Err(_) => return Ok(join_work_limit(cand, work.used(), work_limit, true)),
     }
+    // D-798: a part that was not checked lowers the label, not the proof that
+    // the pieces belong together.
+    let validity = Validity::from_checks(validation, status, &detail.checks);
     let data = joined_carved_data(JoinedCarvedSpec {
         cand,
         join,

@@ -267,6 +267,58 @@ fn d173_well_formed_twin_is_verified() {
     assert_eq!(file["validity"], "verified", "{file:#}");
 }
 
+/// D-798: the hint tables of a linearized PDF are not checked, so the file is
+/// not `verified`, and the reason names them. A reader ignores the hint tables
+/// when `/L` is not the length of the file, as after an incremental update;
+/// such a file is judged like any other.
+#[test]
+fn d798_linearized_pdf_is_not_verified_until_its_hint_tables_are_checked() {
+    let linearized = |length: usize| {
+        let first = format!(
+            "\n<< /Linearized 1 /L {length:010} /H [ 9 9 ] /O 1 /E 9 /N 1 /T 9 >>\nendobj\n"
+        );
+        pdf_from_objects(&[
+            (3, &first),
+            (1, "\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+            (2, PAGES),
+        ])
+    };
+    let length = linearized(0).len();
+    let dir = tempfile::tempdir().unwrap();
+
+    let (file, _) = scan_bytes("d798_linear.pdf", &linearized(length), dir.path(), &[]);
+    assert_eq!(file["validation"], "decoded", "{file:#}");
+    assert_eq!(file["validity"], "structural", "{file:#}");
+    assert_eq!(file["validity_reason"], "not_checked:linearization");
+    assert_eq!(check(&file, "linearization")["ok"], Value::Null);
+
+    let updated = linearized(length - 1);
+    let (file, _) = scan_bytes("d798_updated.pdf", &updated, dir.path(), &[]);
+    assert_eq!(file["validity"], "verified", "{file:#}");
+}
+
+/// D-798: `startxref` has to name the first byte of the section. Not every
+/// reader accepts white space there, so such a file is not `verified`.
+#[test]
+fn d798_white_space_before_the_xref_section_is_not_verified() {
+    let pdf = pdf_from_objects(&[
+        (1, "\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+        (2, PAGES),
+    ]);
+    let text = String::from_utf8(pdf).unwrap();
+    let at = text.find("\nxref").unwrap() + 1;
+    let early = text.replace(
+        &format!("startxref\n{at}\n"),
+        &format!("startxref\n{}\n", at - 1),
+    );
+    assert_ne!(early, text);
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = scan_bytes("d798_space.pdf", early.as_bytes(), dir.path(), &[]);
+    assert_eq!(file["validation"], "decoded", "{file:#}");
+    assert_eq!(file["validity"], "structural", "{file:#}");
+    assert_eq!(file["validity_reason"], "not_checked:startxref_target");
+}
+
 /// A classic PDF whose trailer dictionary is `trailer`.
 fn pdf_with_trailer(objects: &[(u64, &str)], trailer: &str) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();

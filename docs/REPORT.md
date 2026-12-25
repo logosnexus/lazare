@@ -414,7 +414,7 @@ model:
 | `validity` | Legacy `validation` | Legacy `status` | Meaning |
 |---|---|---|---|
 | `verified` | `decoded` | `complete` | every mandatory check for the type was implemented and passed |
-| `structural` | `structure` or `unverified` | `complete` | structure parses; content not checked |
+| `structural` | `structure` or `unverified`, or `decoded` with an open check | `complete` | structure parses; content, or a part of the file, not checked |
 | `suspect` | `partial` | `complete` | footer/structure found but at least one integrity check failed; the file is still written |
 | `partial` | `partial` | `truncated` | truncated, salvaged or prefix-only |
 | `repaired` | `partial`/`decoded` | `repaired` | repair applied and the result re-validates |
@@ -423,6 +423,14 @@ For a PDF row whose `validity` is `verified`, `validity_reason` is
 `decoded_object_graph`: the object graph, xref and page tree verified, not the
 rendered page content. The report still carries the explicit check note
 "page content was not rendered"; other formats keep `validator_passed`.
+A PDF that passes every check but has a part that was not checked is
+`structural` with `validation: decoded`, and `validity_reason` is
+`not_checked:` and the name of the open check (`ok: null`): `linearization`
+for the hint tables of a linearized file, `startxref_target` for a
+cross-reference offset that points at white space before its section. A
+linearization dictionary whose `/L` is not the file's length counts for
+nothing, as in a reader. The JPEG seam check (`content_continuity`) may stay
+open without lowering the label: it is a heuristic that needs a large image.
 
 A `repaired` row is produced only after the rebuilt bytes pass the deep
 validator (§3.8); an unvalidated suffix is not represented by this label. The

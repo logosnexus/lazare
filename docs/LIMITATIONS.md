@@ -127,7 +127,9 @@ behind it where one exists.
   rest is assumed to be contiguous.
 - **Payload decoding.** Structural validation does not render content. JPEG
   is checked for marker structure; PDF `--validate decode` checks the object
-  graph, xref and page tree but does not render pages; SQLite decode checks
+  graph, xref and page tree but does not render pages, nor read the hint
+  tables of a linearized PDF, which is therefore never `verified`; SQLite
+  decode checks
   the page graph, record sizes and rowid order but not row values (run
   `PRAGMA integrity_check`). A byte-aligned baseline JPEG tail swap between
   files with identical headers can still pass every implemented check; the

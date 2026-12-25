@@ -25,6 +25,8 @@ const INFLATE_BUFFER: usize = 64 * 1024;
 const MAX_PAGE_TREE_NODES: usize = 64;
 const MAX_PAGE_TREE_KIDS: usize = 256;
 const MAX_PAGE_TREE_DEPTH: usize = 8;
+/// ISO 32000-1, annex F: the linearization dictionary lies within these bytes.
+const LINEARIZED_HEAD: usize = 1024;
 
 #[derive(Clone, Debug)]
 enum ObjEntry {
@@ -103,6 +105,14 @@ impl Collector {
         self.record(name, Some(true), note);
     }
 
+    /// D-798: a part of the file that was not checked, in a file whose other
+    /// checks still count.
+    fn open(&mut self, name: &'static str, note: impl Into<String>) {
+        let note = note.into();
+        self.notes.push(note.clone());
+        self.record(name, None, note);
+    }
+
     fn fail(&mut self, name: &'static str, note: impl Into<String>) {
         let note = note.into();
         self.failed = true;
@@ -168,11 +178,9 @@ fn collect_xref_sections(
         match parse_section(selected, target, limits, work, room) {
             Ok(mut section) => {
                 room = room.saturating_sub(section.entries.len() + section.free.len());
-                out.pass(
-                    "startxref_target",
-                    format!("startxref target validated at byte {target}"),
-                );
+                check_section_start(out, selected, target);
                 if let Some(stream_target) = section.xref_stm {
+                    check_section_start(out, selected, stream_target);
                     match parse_section(selected, stream_target, limits, work, room) {
                         Ok(stream) if stream.kind == StreamKind::Xref => {
                             room = room.saturating_sub(stream.entries.len() + stream.free.len());
@@ -208,6 +216,37 @@ fn collect_xref_sections(
         }
     }
     Ok(sections)
+}
+
+/// D-798: an offset has to name the first byte of its section. White space
+/// before it is read over here and by most readers, but not by all, so the
+/// check stays open instead of passing.
+fn check_section_start(out: &mut Collector, data: &[u8], target: u64) {
+    let exact = usize::try_from(target).is_ok_and(|start| skip_ws(data, start) == start);
+    if exact {
+        out.pass(
+            "startxref_target",
+            format!("startxref target validated at byte {target}"),
+        );
+    } else {
+        out.open(
+            "startxref_target",
+            format!("white space precedes the cross-reference section at byte {target}, which not every reader accepts"),
+        );
+    }
+}
+
+/// D-798: whether the file asks to be read as a linearized one. Its hint
+/// tables, which place the objects of each page, are not checked here. With an
+/// `/L` that is not the file's length, as after an incremental update, a
+/// reader has to ignore them (ISO 32000-1, annex F), and so does this.
+fn is_linearized(data: &[u8]) -> bool {
+    let head = data.get(..LINEARIZED_HEAD).unwrap_or(data);
+    let end = head.len();
+    find_code(head, 0, end, b"<<", |_, _, _| true).is_some_and(|dict| {
+        find_key(head, dict, end, b"/Linearized").is_some()
+            && direct_int(head, dict..end, b"/L") == Some(data.len() as u64)
+    })
 }
 
 /// D-761 (review N6): ISO 32000-1 7.5.8.4. In a hybrid-reference file the
@@ -317,6 +356,12 @@ fn validate_inner(
         );
     } else {
         out.pass("encrypt", "no /Encrypt entry in the selected trailer");
+    }
+    if is_linearized(selected) {
+        out.open(
+            "linearization",
+            "the hint tables of this linearized PDF were not checked",
+        );
     }
 
     // P13a: newest-first merge with a set instead of a linear scan per entry.

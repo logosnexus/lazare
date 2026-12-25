@@ -541,15 +541,16 @@ fn judge(
     let detail = validate_deep_detail_meter(kind, job.bytes, &analysis, limits, Some(&meter))?;
     let status = analysis.status(false);
     let validation = detail.validation;
-    let mut validity = Validity::from_legacy(validation, status);
     let wanted = if kind == FileType::Mp4 {
         Validity::Structural
     } else {
         Validity::Verified
     };
-    if validity != wanted {
+    if Validity::from_legacy(validation, status) != wanted {
         return Ok(None);
     }
+    // D-798: a part that was not checked lowers the label, not the proof.
+    let mut validity = Validity::from_checks(validation, status, &detail.checks);
     let mut notes = vec![format!(
         "index-guided reassembly placed {} fragments by {}; {} index checkpoints passed",
         job.fragments.len(),

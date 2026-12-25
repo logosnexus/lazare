@@ -248,7 +248,14 @@ fn validity_reason_code(data: &CarvedData) -> String {
         }
         Validity::Structural => {
             if data.validation == Validation::Decoded {
-                "decoded_without_full_proof".into()
+                // D-798: the check that was left open is the reason.
+                data.validation_checks
+                    .iter()
+                    .find(|check| check.leaves_part_unchecked())
+                    .map_or_else(
+                        || "decoded_without_full_proof".into(),
+                        |check| format!("not_checked:{}", check.name),
+                    )
             } else {
                 "structure_only".into()
             }

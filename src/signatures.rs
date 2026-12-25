@@ -502,6 +502,18 @@ impl Validity {
         }
     }
 
+    /// The label with the deep check's own checks in view. D-798: a file with
+    /// a part that was not checked is `structural` at most, although every
+    /// check that ran passed.
+    pub fn from_checks(validation: Validation, status: Status, checks: &[ValidationCheck]) -> Self {
+        match Self::from_legacy(validation, status) {
+            Self::Verified if checks.iter().any(ValidationCheck::leaves_part_unchecked) => {
+                Self::Structural
+            }
+            label => label,
+        }
+    }
+
     /// Short machine-readable name, identical to the JSON serialization.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -544,6 +556,14 @@ impl ValidationCheck {
             ok,
             note: note.into(),
         }
+    }
+
+    /// D-798: whether this check says that a part of the file was not
+    /// checked. The search for a seam in a JPEG does not count: it is a
+    /// heuristic for images large enough to show one, and a smaller image was
+    /// decoded in full without it.
+    pub fn leaves_part_unchecked(&self) -> bool {
+        self.ok.is_none() && self.name != "content_continuity"
     }
 }
 

@@ -209,6 +209,38 @@ fn s12_interleaved_fragments_are_recovered_exactly() {
     }
 }
 
+/// D-798: a part that was not checked lowers the label of a joined file. It
+/// says nothing against the join, so the file is still recovered.
+#[test]
+fn d798_split_linearized_pdf_is_joined_and_structural() {
+    let mut file = pdf_with_cluster_split(CLUSTER);
+    let first = format!(
+        "\n3 0 obj\n<< /Linearized 1 /L {} /N 1 >>\nendobj\n%",
+        file.len()
+    );
+    // Inside the comment that fills the first cluster.
+    file[12..12 + first.len()].copy_from_slice(first.as_bytes());
+    let mut other = pdf_with_cluster_split(CLUSTER);
+    other[20] = b'X';
+
+    let mut opts = scan_options(vec![FileType::Pdf], ScanMode::Auto);
+    opts.min_size = 1;
+    opts.fragment_recovery = true;
+    let (_dir, report) = run_bgc(fat32_interleaved(&file, &other, CLUSTER), &opts);
+    let label = |bytes: &[u8]| {
+        let sha256 = lazare::util::sha256_hex(bytes);
+        let row = report.files.iter().find(|f| f.sha256 == sha256);
+        let row = row.unwrap_or_else(|| panic!("not recovered: {:#?}", report.files));
+        assert_eq!(row.source, lazare::scan::file_source::JOINED);
+        (row.validity, row.validity_reason.clone())
+    };
+    assert_eq!(
+        label(&file),
+        (Validity::Structural, "not_checked:linearization".into())
+    );
+    assert_eq!(label(&other).0, Validity::Verified);
+}
+
 #[test]
 fn invalid_bgc_limits_are_rejected() {
     let file = jpeg_with_cluster_split(CLUSTER);
