@@ -10312,3 +10312,21 @@ Refusals of the command line itself (`metadata` with `--no-fs` or `--mode
 allocated`) do not depend on the image and stay errors.
 
 Tests: `free_stream::d806_*`, `d188_exit_three_set`.
+
+## D-807. `verify` accepts the report of a scan that found nothing (2026-12-25)
+
+D-520 made `lazare verify` fail when its lists name no file, because nothing
+was compared. That also failed every scan that recovered nothing, although its
+report states exactly that: a script that verifies each scan stopped there.
+
+A report whose `tool` is Lazare's and whose `files[]` is empty is now accepted:
+exit 0, with the line "the report lists no file, nothing to check". The report
+is one JSON document, so one that was cut short does not parse. A file in the
+directory is still found with `--strict`, and one that the manifest lists is
+`INCONSISTENT`, as before.
+
+The rest of D-520 stays: an empty `SHA256SUMS` without such a report exits 1,
+since a manifest that was cut short looks the same, and so does another JSON
+file with an empty `files[]`.
+
+Test: `verify_and_docs::d807_*`.

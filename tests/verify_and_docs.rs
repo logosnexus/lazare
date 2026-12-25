@@ -317,6 +317,46 @@ fn d520_lists_that_name_nothing_fail_and_bad_lines_are_reported() {
     );
 }
 
+/// D-807: the report of a scan that recovered nothing is no broken list. It
+/// says that there are no files, and that holds or it does not.
+#[test]
+fn d807_the_report_of_a_scan_that_found_nothing_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (image, out, report) = (path("blank.img"), path("out"), path("report.json"));
+    fs::write(&image, vec![0u8; 1 << 20]).unwrap();
+    let scan = ["scan", &image, "-o", &out, "--quiet", "--manifest"];
+    let scanned = run(&[&scan[..], &["--json-report", &report]].concat());
+    assert_eq!(scanned.status.code(), Some(0), "{scanned:?}");
+
+    // The empty manifest next to it agrees with the report.
+    let with_report = ["verify", &out, "--report", &report, "--strict"];
+    for more in [&[][..], &["--no-manifest"]] {
+        let result = run(&[&with_report[..], more].concat());
+        let text = stdout(&result);
+        assert_eq!(result.status.code(), Some(0), "{more:?}: {result:?}");
+        assert!(text.contains("nothing to check"), "{more:?}: {text}");
+    }
+    let json = run(&[&with_report[..], &["--json"]].concat());
+    let summary: serde_json::Value = serde_json::from_str(stdout(&json).trim()).unwrap();
+    assert_eq!(summary["checked"], 0, "{summary}");
+    assert_eq!(summary["match"], true, "{summary}");
+
+    // Another program's empty list says nothing about a scan.
+    let other = path("other.json");
+    fs::write(&other, r#"{"tool":"hasher 1.0","files":[]}"#).unwrap();
+    let refused = run(&["verify", &out, "--report", &other]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    // By itself the empty manifest could as well be one that was cut short.
+    let alone = run(&["verify", &out]);
+    assert_eq!(alone.status.code(), Some(1), "{alone:?}");
+    // A file that the scan did not write is still found.
+    fs::write(dir.path().join("out/stray.bin"), b"?").unwrap();
+    let stray = run(&with_report);
+    assert_eq!(stray.status.code(), Some(5), "{stray:?}");
+    assert!(stdout(&stray).contains("UNLISTED: stray.bin"), "{stray:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn d520_a_list_that_is_not_a_regular_file_is_refused() {

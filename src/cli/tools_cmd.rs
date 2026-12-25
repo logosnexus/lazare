@@ -33,8 +33,9 @@ const MAX_WALK_DEPTH: usize = 8;
     after_help = "Each carved file is hashed again and compared with DIR/SHA256SUMS (written by \
 scan --manifest) and, with --report, with the sha256 of every files[] entry of the JSON report. \
 When both are read, a path listed in only one of them, or with two different digests, fails.\n\n\
-Exit status: 0 every file matches, 5 a file is missing, changed, unlisted (--strict) or listed \
-badly, 1 error (for example no manifest and no report).\n\n\
+Exit status: 0 every file matches, or the report is of a scan that recovered none; 5 a file is \
+missing, changed, unlisted (--strict) or listed badly; 1 error (for example no manifest and no \
+report).\n\n\
 Examples:\n  \
 lazare verify recovered\n  \
 lazare verify recovered --report report.json --strict\n  \
@@ -259,6 +260,8 @@ struct Lists {
     problems: Vec<Line>,
     /// Lines that listed something, usable or not.
     recorded: usize,
+    /// The report names Lazare as the tool that wrote it.
+    from_scan: bool,
     kept_bytes: usize,
 }
 
@@ -375,17 +378,18 @@ pub(super) fn verify(args: &VerifyArgs) -> Result<i32> {
     }
     // D-520: a list that names nothing gives nothing to compare with; a
     // list whose every line is unusable is reported line by line below.
-    if lists.recorded == 0 {
+    // D-807: a scan that recovered nothing leaves a report without files.
+    if lists.recorded == 0 && !lists.from_scan {
         bail!(
-            "nothing to verify: {} lists no file",
+            "nothing to verify: {}",
             match (use_manifest, &args.report) {
                 (true, Some(report)) => format!(
-                    "neither '{}' nor '{}'",
+                    "neither '{}' nor '{}' lists a file",
                     manifest_path.display(),
                     report.display()
                 ),
-                (true, None) => format!("'{}'", manifest_path.display()),
-                (false, Some(report)) => format!("'{}'", report.display()),
+                (true, None) => format!("'{}' lists no file", manifest_path.display()),
+                (false, Some(report)) => format!("'{}' lists no file", report.display()),
                 (false, None) => String::new(),
             }
         );
@@ -662,6 +666,8 @@ impl<'de> serde::de::Visitor<'de> for ReportSink<'_> {
                     lists: &mut *self.lists,
                 })?;
                 files = true;
+            } else if key == "tool" {
+                self.lists.from_scan = map.next_value::<String>()?.starts_with("Lazare ");
             } else {
                 map.next_value::<serde::de::IgnoredAny>()?;
             }
@@ -1088,7 +1094,9 @@ impl Printer {
                 .filter(|&(o, n)| n > 0 || o == Outcome::Ok)
                 .map(|(o, n)| format!("{n} {}", o.label()))
                 .collect();
-            let verdict = if bad == 0 {
+            let verdict = if checked == 0 {
+                "the report lists no file, nothing to check"
+            } else if bad == 0 {
                 "every file matches"
             } else {
                 "MISMATCH"

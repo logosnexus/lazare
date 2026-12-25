@@ -616,9 +616,15 @@ Problems are printed one per line (`FAILED`, `MISSING`, `INCONSISTENT`,
 that match too, and `--json` writes one JSON object per file and a summary
 object. A listed path must stay inside `DIR`: an absolute path, `..` or a
 symbolic link anywhere on the way is an `ERROR` and is not opened (on Windows,
-so is a backslash, a drive or a name that is not UTF-8). The exit code is 0 when every file matches, 5 when any line is not
-`OK`, and 1 when there is nothing to compare with or a list cannot be read
-(a report that holds one string longer than 1 MiB is refused as unreadable).
+so is a backslash, a drive or a name that is not UTF-8). The exit code is 0
+when every file matches, 5 when any line is not `OK`, and 1 when there is
+nothing to compare with or a list cannot be read (a report that holds one
+string longer than 1 MiB is refused as unreadable).
+
+The report of a scan that recovered nothing lists no file. `verify` then says
+that there is nothing to check and exits 0; `--strict` still finds files that
+do not belong there. An empty `SHA256SUMS` without that report is an error
+(exit 1), since a manifest that was cut short looks the same.
 
 ## Shell completions and manual pages
 
