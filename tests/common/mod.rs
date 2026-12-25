@@ -43,6 +43,23 @@ impl ImageSource for MemSource {
     }
 }
 
+/// D-805: files are written while others are still being carved, and a written
+/// file is never taken back. The output directory must hold what the report
+/// lists and nothing else, with one file for each header.
+pub fn assert_one_file_per_header(dir: &std::path::Path, report: &lazare::scan::ScanReport) {
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    on_disk.sort();
+    let mut listed: Vec<String> = report.files.iter().map(|f| f.path.clone()).collect();
+    listed.sort();
+    assert_eq!(on_disk, listed);
+    let headers = report.files.iter().map(|f| (f.offset, f.file_type));
+    let headers: std::collections::HashSet<_> = headers.collect();
+    assert_eq!(headers.len(), listed.len(), "{:#?}", report.files);
+}
+
 /// Options matching the historical CLI defaults, except for the fields the
 /// caller needs to vary.
 pub fn scan_options(types: Vec<FileType>, mode: ScanMode) -> ScanOptions {

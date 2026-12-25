@@ -1378,6 +1378,47 @@ struct AbortReportSpec<'a, 'b> {
     unreadable_regions: &'a [UnreadableRegion],
 }
 
+/// The warning of a run that `--on-read-error abort` ended.
+fn read_aborted_warning(args: &ScanArgs, unreadable: &[UnreadableRegion]) -> Option<Warning> {
+    let abort = args.on_read_error == OnReadError::Abort;
+    let first = unreadable.first().filter(|_| abort)?;
+    let reason = first.detail.as_deref().unwrap_or(&first.reason);
+    Some(Warning::new(
+        "READ_ABORTED",
+        format!(
+            "scan aborted at byte {} after an unreadable source range: {reason}",
+            first.offset
+        ),
+    ))
+}
+
+/// Report a scan that an error ended, and give that error back for the exit
+/// status. D-805: files that were written before the error are listed.
+fn report_failed_scan(
+    mut err: anyhow::Error,
+    spec: AbortReportSpec<'_, '_>,
+    region_log: &RegionLog,
+    interrupt: &scan::Interrupt,
+) -> Result<anyhow::Error> {
+    let failed = err.downcast_mut::<scan::FailedScan>();
+    let Some(mut report) = failed.and_then(scan::FailedScan::take_report) else {
+        write_abort_partial_report(spec)?;
+        return Ok(err);
+    };
+    let mut warnings = spec.warnings;
+    warnings.extend(read_aborted_warning(spec.args, spec.unreadable_regions));
+    refresh_unreadable_regions(&mut report, region_log, &mut warnings);
+    finish_scan_report(
+        report,
+        spec.args,
+        spec.volume_rows,
+        spec.regions,
+        warnings,
+        interrupt,
+    )?;
+    Ok(err)
+}
+
 fn write_abort_partial_report(spec: AbortReportSpec<'_, '_>) -> Result<()> {
     let AbortReportSpec {
         input,
@@ -1392,20 +1433,10 @@ fn write_abort_partial_report(spec: AbortReportSpec<'_, '_>) -> Result<()> {
     // `abort` intentionally returns exit 1, but the run must still leave a
     // schema-valid partial report when unreadable bytes were the reason it
     // stopped.
-    if args.on_read_error != OnReadError::Abort || unreadable_regions.is_empty() {
-        return Ok(());
-    }
-    let Some(first) = unreadable_regions.first() else {
+    let Some(aborted) = read_aborted_warning(args, unreadable_regions) else {
         return Ok(());
     };
-    let reason = first.detail.as_deref().unwrap_or(&first.reason);
-    warnings.push(Warning::new(
-        "READ_ABORTED",
-        format!(
-            "scan aborted at byte {} after an unreadable source range: {reason}",
-            first.offset
-        ),
-    ));
+    warnings.push(aborted);
     let mut partial = scan::partial_report(input, opts, ctx, warnings);
     partial.volumes = volume_rows;
     partial.regions = regions;
@@ -1532,7 +1563,8 @@ fn run_free_stream_pass<'a>(
         session: crate::session::SessionSpec::default(),
         ..ctx.clone()
     };
-    let report = scan::run_scan(&input, &opts, &nested_ctx)?;
+    let report = scan::run_scan(&input, &opts, &nested_ctx)
+        .context("the free-space stream pass failed; nothing it found is kept")?;
     Ok((stream, Some(report)))
 }
 
@@ -1631,7 +1663,7 @@ fn merge_free_stream_report(
     volume: &FsInfo,
     spec: &FreeStreamRunSpec<'_>,
     temp_dir: &Path,
-) -> Result<()> {
+) {
     use std::collections::HashSet;
 
     let (mode, out_dir) = (spec.mode, spec.out_dir);
@@ -1654,6 +1686,7 @@ fn merge_free_stream_report(
     let mut added = 0usize;
     let mut duplicates = 0usize;
     let mut copied_bytes = 0u64;
+    let mut failure = None;
 
     for mut file in std::mem::take(&mut stream_report.files) {
         if !known.insert(file.sha256.clone()) {
@@ -1686,9 +1719,14 @@ fn merge_free_stream_report(
         // (no second copy, no write through an entry planted at the name).
         let src = temp_dir.join(&stream_name);
         let dst = out_dir.join(&filename);
-        crate::util::publish_file(&src, &dst).with_context(|| {
-            format!("cannot move free-stream result '{stream_name}' to '{filename}'")
-        })?;
+        if let Err(error) = crate::util::publish_file(&src, &dst) {
+            // D-805: as in the scan's write stage (H-57), the files in place
+            // are reported.
+            failure = Some(format!(
+                "cannot move free-stream result '{stream_name}' to '{filename}': {error:#}"
+            ));
+            break;
+        }
         copied_bytes = copied_bytes.saturating_add(file.size);
         file.path = filename;
         file.seq = seq;
@@ -1699,8 +1737,16 @@ fn merge_free_stream_report(
 
     add_free_stream_stats(report, &stream_report, added, duplicates, copied_bytes);
     if added > 0 && !matches!(spec.opts.sync, scan::SyncMode::None) {
-        crate::util::sync_directory(out_dir)
-            .with_context(|| format!("cannot flush output directory '{}'", out_dir.display()))?;
+        if let Err(error) = crate::util::sync_directory(out_dir) {
+            failure = Some(format!(
+                "cannot flush output directory '{}': {error:#}",
+                out_dir.display()
+            ));
+        }
+    }
+    if let Some(message) = failure {
+        let failed = Warning::new("OUTPUT_WRITE_FAILED", message);
+        report.warnings.push(failed);
     }
     // D-160: the nested scan's own limit warning names only the budget it was
     // handed; replace it with one that names the real `--max-output`.
@@ -1732,7 +1778,6 @@ fn merge_free_stream_report(
             "free-space stream pass added {added} file(s) and suppressed {duplicates} duplicate(s)"
         ),
     ));
-    Ok(())
 }
 
 fn free_stream_allocation_metadata(
@@ -1898,7 +1943,7 @@ fn apply_free_stream_pass(
         output_budget,
     )?;
     if let Some(stream_report) = stream_report {
-        merge_free_stream_report(report, stream_report, &stream, volume, &spec, temp.path())?;
+        merge_free_stream_report(report, stream_report, &stream, volume, &spec, temp.path());
         // D-160: the normal pass wrote SHA256SUMS before these files existed.
         if spec.opts.manifest {
             if let Err(error) =
@@ -1963,7 +2008,7 @@ fn apply_metadata_pass(
         initial_output_bytes,
         reads,
         interrupt: Some(interrupt),
-    })?;
+    });
     merge_metadata_report(report, results, stats, metadata_warnings);
     if opts.manifest {
         // H-57: the metadata pass can add files after the scan's manifest; a
@@ -2103,6 +2148,60 @@ fn refuse_unrunnable_post_passes(args: &ScanArgs, volumes: &[FsInfo]) -> Result<
     Ok(())
 }
 
+/// The optional passes that follow the scan and add to its report.
+struct PostPasses<'a> {
+    args: &'a ScanArgs,
+    image: &'a OpenedImage,
+    volumes: &'a [FsInfo],
+    ctx: &'a ScanContext,
+    interrupt: &'a scan::Interrupt,
+    open_started: std::time::Instant,
+}
+
+impl PostPasses<'_> {
+    fn run(&self, report: &mut ScanReport, opts: &mut ScanOptions) -> Result<()> {
+        // H-60/Q24: after a second SIGINT the main thread only finishes the
+        // report and cleanup. Optional post-passes would delay that exit. This
+        // sample only gates those passes; the exit status re-reads the latch
+        // after the report is written (D-123).
+        if self.interrupt.forced() {
+            return Ok(());
+        }
+        let source = self.image.source.as_ref();
+        if self.args.free_stream {
+            // D-254: each post-pass gets what is left of --time-budget now,
+            // not what was left when the scan started.
+            remaining_time_budget(opts, self.args.time_budget, self.open_started);
+            let spec = FreeStreamRunSpec {
+                physical: source,
+                volumes: self.volumes,
+                opts,
+                ctx: self.ctx,
+                mode: self.args.mode,
+                out_dir: &self.args.output,
+            };
+            apply_free_stream_pass(report, spec, self.interrupt.clone())?;
+        }
+        if self.args.metadata {
+            remaining_time_budget(opts, self.args.time_budget, self.open_started);
+            apply_metadata_pass(
+                report,
+                source,
+                self.volumes,
+                opts,
+                &self.args.output,
+                crate::fs::MetadataReads {
+                    regions: Some(&self.image.unreadable_regions),
+                    on_read_error: self.args.on_read_error,
+                    ..crate::fs::MetadataReads::default()
+                },
+                self.interrupt,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn scan(args: ScanArgs) -> Result<i32> {
     ui::banner();
     let interrupt = scan::install_interrupt_handler()?;
@@ -2172,7 +2271,7 @@ fn scan(args: ScanArgs) -> Result<i32> {
     let report = match run_result {
         Ok(report) => report,
         Err(err) => {
-            write_abort_partial_report(AbortReportSpec {
+            let spec = AbortReportSpec {
                 input: &input,
                 opts: &opts,
                 ctx: &ctx,
@@ -2181,60 +2280,37 @@ fn scan(args: ScanArgs) -> Result<i32> {
                 volume_rows: selection.volume_rows,
                 regions: selection.regions,
                 unreadable_regions: &unreadable_regions,
-            })?;
-            return Err(err);
+            };
+            let log = &image.unreadable_regions;
+            return Err(report_failed_scan(err, spec, log, &interrupt)?);
         }
     };
     let mut report = report;
-    // H-60/Q24: after a second SIGINT the main thread only finishes the
-    // report and cleanup. Optional post-passes would delay that exit. This
-    // sample only gates those passes; the exit status re-reads the latch after
-    // the report is written (D-123).
-    let forced = interrupt.forced();
-    if args.free_stream && !forced {
-        // D-254: each post-pass gets what is left of --time-budget now, not
-        // what was left when the scan started.
-        remaining_time_budget(&mut opts, args.time_budget, open_started);
-        apply_free_stream_pass(
-            &mut report,
-            FreeStreamRunSpec {
-                physical: source,
-                volumes: &selection.volumes,
-                opts: &opts,
-                ctx: &ctx,
-                mode: args.mode,
-                out_dir: &args.output,
-            },
-            interrupt.clone(),
-        )?;
-    }
-    if args.metadata && !forced {
-        remaining_time_budget(&mut opts, args.time_budget, open_started);
-        apply_metadata_pass(
-            &mut report,
-            source,
-            &selection.volumes,
-            &opts,
-            &args.output,
-            crate::fs::MetadataReads {
-                regions: Some(&image.unreadable_regions),
-                on_read_error: args.on_read_error,
-                ..crate::fs::MetadataReads::default()
-            },
-            &interrupt,
-        )?;
+    let passes = PostPasses {
+        args: &args,
+        image: &image,
+        volumes: &selection.volumes,
+        ctx: &ctx,
+        interrupt: &interrupt,
+        open_started,
+    };
+    let done = passes.run(&mut report, &mut opts);
+    if let Err(error) = &done {
+        // D-805: the files of the scan itself are in place and stay listed.
+        report.note_failure(error);
     }
     // D-193 (B8): output writing and both post-passes read the image again,
     // so take the region log once more after the last of them.
     refresh_unreadable_regions(&mut report, &image.unreadable_regions, &mut warnings);
-    finish_scan_report(
+    let code = finish_scan_report(
         report,
         &args,
         selection.volume_rows,
         selection.regions,
         warnings,
         &interrupt,
-    )
+    )?;
+    done.map(|()| code)
 }
 
 /// D-292: one command-line argument as report text. A valid UTF-8 argument

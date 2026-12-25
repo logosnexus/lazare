@@ -65,6 +65,23 @@ fn test_panic_probe(offset: u64, stage: &str) {
 #[inline(always)]
 fn test_panic_probe(_offset: u64, _stage: &str) {}
 
+/// D-805: `LAZARE_TEST_FAIL_AT_OFFSET=N` makes the candidate at byte N end the
+/// scan, as a failed allocation would.
+#[cfg(feature = "test-hooks")]
+fn test_failure_probe(offset: u64) -> Result<()> {
+    let at = std::env::var("LAZARE_TEST_FAIL_AT_OFFSET").ok();
+    if at.and_then(|at| at.parse::<u64>().ok()) == Some(offset) {
+        return Err(AllocationFailed("test-only failure".into()).into());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline(always)]
+fn test_failure_probe(_offset: u64) -> Result<()> {
+    Ok(())
+}
+
 fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
@@ -90,6 +107,7 @@ mod output;
 mod plan;
 mod png_chain;
 mod prob_images;
+mod publish;
 mod reassemble;
 mod repair;
 mod summary;
@@ -116,6 +134,7 @@ pub use output::*;
 pub use plan::*;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use prob_images::fuzz_image_reassembly;
+use publish::*;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use reassemble::fuzz_index_reassembly;
 use repair::*;
@@ -225,6 +244,7 @@ impl PayloadSpec {
 
 /// Metadata for one output. H-08: no carved bytes are retained; the write
 /// stage re-reads `payload` from the source and verifies the recorded digest.
+#[derive(Clone)]
 struct CarvedData {
     candidate: Candidate,
     payload: PayloadSpec,
@@ -423,6 +443,14 @@ impl UnreadableIndex {
         }
     }
 
+    /// A region that a range of `file` intersects, or `None`.
+    fn within(&self, file: &CarvedData) -> Option<&UnreadableRegion> {
+        file.payload
+            .ranges()
+            .iter()
+            .find_map(|&(start, len)| self.overlapping(start, start.saturating_add(len)))
+    }
+
     /// Return one region that intersects `[start, end)`, or `None`.
     fn overlapping(&self, start: u64, end: u64) -> Option<&UnreadableRegion> {
         if start >= end {
@@ -439,25 +467,56 @@ impl UnreadableIndex {
 
 /// D-625 (review R19): [`apply_unreadable_regions`] adds a check and a note
 /// to every output it flags, so the kept records' charge follows it, as it
-/// follows every earlier stage that changes them.
+/// follows every earlier stage that changes them. Files that are `written`
+/// were checked before that.
 fn flag_unreadable_outputs(
     (kept, records): (&mut Vec<CarvedData>, &mut HeldCharge),
     unreadable_snapshot: &[UnreadableRegion],
-    skip_unreadable: bool,
+    (skip_unreadable, written): (bool, impl Fn(&CarvedData) -> bool),
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
     if unreadable_snapshot.is_empty() {
         return Ok(());
     }
-    apply_unreadable_regions(kept, unreadable_snapshot, skip_unreadable, stats, warnings);
+    apply_unreadable_regions(
+        kept,
+        unreadable_snapshot,
+        (skip_unreadable, written),
+        stats,
+        warnings,
+    );
     recharge_records(records, kept, "the unreadable-region check", warnings)
+}
+
+/// Label a file that holds bytes the source could not read.
+fn flag_unreadable(data: &mut CarvedData, region: &UnreadableRegion) {
+    let note = format!(
+        "output overlaps unreadable region at byte {} ({} bytes): not verified",
+        region.offset, region.len
+    );
+    data.validation = Validation::Partial;
+    // D-743 (review N18): a repaired row keeps `repaired` from its status,
+    // but its bytes now fail this check, so it is labelled as a complete row
+    // that fails one: `suspect`.
+    data.validity =
+        match Validity::from_legacy(data.validation, data.analysis.status(data.repaired)) {
+            Validity::Repaired => Validity::Suspect,
+            other => other,
+        };
+    data.validated_bytes = 0;
+    data.validation_checks.push(ValidationCheck::new(
+        "overlaps_unreadable_region",
+        Some(false),
+        note.clone(),
+    ));
+    data.validation_notes.push(note);
 }
 
 fn apply_unreadable_regions(
     kept: &mut Vec<CarvedData>,
     unreadable_snapshot: &[UnreadableRegion],
-    skip_unreadable: bool,
+    (skip_unreadable, written): (bool, impl Fn(&CarvedData) -> bool),
     stats: &mut ScanStats,
     warnings: &mut Vec<Warning>,
 ) {
@@ -469,37 +528,11 @@ fn apply_unreadable_regions(
     let index = UnreadableIndex::new(unreadable_snapshot);
     let mut skipped = Vec::new();
     for (idx, data) in kept.iter_mut().enumerate() {
-        let overlapping = data
-            .payload
-            .ranges()
-            .iter()
-            .find_map(|&(start, len)| index.overlapping(start, start.saturating_add(len)));
-        if let Some(region) = overlapping {
+        if let Some(region) = index.within(data).filter(|_| !written(data)) {
             if skip_unreadable {
                 skipped.push(idx);
             } else {
-                let note = format!(
-                    "output overlaps unreadable region at byte {} ({} bytes): not verified",
-                    region.offset, region.len
-                );
-                data.validation = Validation::Partial;
-                // D-743 (review N18): a repaired row keeps `repaired` from
-                // its status, but its bytes now fail this check, so it is
-                // labelled as a complete row that fails one: `suspect`.
-                data.validity = match Validity::from_legacy(
-                    data.validation,
-                    data.analysis.status(data.repaired),
-                ) {
-                    Validity::Repaired => Validity::Suspect,
-                    other => other,
-                };
-                data.validated_bytes = 0;
-                data.validation_checks.push(ValidationCheck::new(
-                    "overlaps_unreadable_region",
-                    Some(false),
-                    note.clone(),
-                ));
-                data.validation_notes.push(note);
+                flag_unreadable(data, region);
             }
         }
     }
@@ -543,7 +576,7 @@ fn finish_scan_warnings(
     warnings: &mut Vec<Warning>,
 ) -> (bool, bool) {
     // The write stage has already said so when it lost carved files.
-    for warning in stop_warnings(stop, 0) {
+    for warning in stop_warnings(stop, (0, 0)) {
         if !warnings.iter().any(|w| w.code == warning.code) {
             warnings.push(warning);
         }
@@ -772,48 +805,91 @@ struct CarveRun<'a> {
     budget: &'a Arc<MemoryBudget>,
 }
 
+/// What the stages after header discovery count and report.
+#[derive(Default)]
+struct Findings {
+    stats: ScanStats,
+    warnings: Vec<Warning>,
+    internal_errors: Vec<InternalError>,
+}
+
 /// From the candidates to the files on disk: carve, filter, join split files,
-/// check the result against the unreadable regions, write. Returns the files
-/// and whether fragment recovery stopped on the clock.
+/// check the result against the unreadable regions, write. Returns whether
+/// fragment recovery stopped on the clock. `files` are those in place, also
+/// when an error ends the scan.
 fn carve_and_write(
     run: &CarveRun<'_>,
-    stats: &mut ScanStats,
-    warnings: &mut Vec<Warning>,
-    internal_errors: &mut Vec<InternalError>,
-) -> Result<(Vec<CarvedFile>, bool)> {
+    found: &mut Findings,
+    files: &mut Vec<CarvedFile>,
+) -> Result<bool> {
+    let CarveRun { input, budget, .. } = *run;
+    let write_ctx = WriteCtx {
+        source: input.source,
+        out_dir: input.out_dir,
+        volumes: input.volumes,
+        mode: run.plan.mode,
+        opts: run.opts,
+        budget,
+        stop: run.stop,
+        pool: run.pool,
+    };
+    let mut output = Publisher::new(write_ctx, input.unreadable_regions, input.skip_unreadable);
+    let kept = carve_and_join(run, &mut output, found);
+    let Findings {
+        stats, warnings, ..
+    } = found;
+    match kept {
+        Ok((kept, fragment_nondeterministic)) => {
+            *files = output.finish(&kept, stats, warnings);
+            Ok(fragment_nondeterministic)
+        }
+        Err(error) => {
+            *files = output.abandon(stats, warnings);
+            Err(error)
+        }
+    }
+}
+
+/// The stages up to the final list of files. `output` gets each carved file
+/// when it is decided (D-805).
+fn carve_and_join(
+    run: &CarveRun<'_>,
+    output: &mut Publisher<'_>,
+    found: &mut Findings,
+) -> Result<(Vec<CarvedData>, bool)> {
     let CarveRun {
         input,
         opts,
-        plan,
-        candidates,
-        stop,
         budget,
         ..
     } = *run;
-    let ScanInput {
-        source,
-        volumes,
-        unreadable_regions,
-        skip_unreadable,
-        ..
-    } = *input;
+    let Findings {
+        stats,
+        warnings,
+        internal_errors,
+    } = found;
     // D-740 (review N5): the kept records leave the write buffer free.
     let mut records = HeldCharge::keeping(budget, WRITE_BUF_LEN);
     // The filter works on descriptors only; no carved bytes are retained.
-    let mut filter = FileFilter::new(source, opts);
-    let outcomes = carve_candidates(run, &mut records, warnings)?;
-    filter.add(outcomes, stats, internal_errors);
+    let mut filter = FileFilter::new(input.source, opts);
+    carve_candidates(run, &mut records, warnings, |outcomes, next| {
+        filter.add(outcomes, stats, internal_errors);
+        output.take(filter.decide(next, stats), stats);
+    })?;
+    // A stop leaves the last files undecided.
+    output.take(filter.decide(None, stats), stats);
     let kept = filter.finish(stats, warnings);
     // D-309: only the kept records stay charged until the write stage.
     records.shrink_to(kept_record_bytes(&kept, kept.capacity()));
     let fragment_ctx = FragmentRecoveryCtx {
-        source,
-        candidates,
-        extents: &plan.extents,
-        volumes,
+        source: input.source,
+        candidates: run.candidates,
+        extents: &run.plan.extents,
+        volumes: input.volumes,
         opts,
         budget,
-        stop,
+        stop: run.stop,
+        signs: output.head_signs(),
     };
     let (mut kept, fragment_nondeterministic) = rejoin_split_files(
         &fragment_ctx,
@@ -822,26 +898,58 @@ fn carve_and_write(
         warnings,
         internal_errors,
     )?;
-    let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);
+    let unreadable_snapshot = snapshot_unreadable_regions(input.unreadable_regions);
     flag_unreadable_outputs(
         (&mut kept, &mut records),
         &unreadable_snapshot,
-        skip_unreadable,
+        (input.skip_unreadable, |file: &CarvedData| output.has(file)),
         stats,
         warnings,
     )?;
-    let write_ctx = WriteCtx {
-        source,
-        out_dir: input.out_dir,
-        volumes,
-        mode: plan.mode,
-        opts,
-        budget,
-        stop,
-        pool: run.pool,
-    };
-    let files = publish_scan_outputs(write_ctx, &kept, stats, warnings);
-    Ok((files, fragment_nondeterministic))
+    Ok((kept, fragment_nondeterministic))
+}
+
+/// D-805: what a scan did before an error ended it. [`run_scan`] attaches it
+/// to its error when files are in place by then, so that a caller can still
+/// write the report that lists them.
+#[derive(Debug)]
+pub struct FailedScan {
+    files: usize,
+    report: Option<Box<ScanReport>>,
+}
+
+impl FailedScan {
+    fn new(report: ScanReport) -> Self {
+        Self {
+            files: report.files.len(),
+            report: Some(Box::new(report)),
+        }
+    }
+
+    /// The report of the files that are in place. It is given once.
+    pub fn take_report(&mut self) -> Option<ScanReport> {
+        self.report.take().map(|report| *report)
+    }
+}
+
+impl std::fmt::Display for FailedScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the scan failed after writing {} file(s)", self.files)
+    }
+}
+
+impl ScanReport {
+    /// D-805: say that `error` ended the run. The files listed are in place.
+    pub fn note_failure(&mut self, error: &anyhow::Error) {
+        self.warnings.push(Warning::new(
+            "SCAN_FAILED",
+            format!(
+                "an error ended the scan after {} file(s) were written; the report lists only \
+                 those: {error:#}",
+                self.files.len()
+            ),
+        ));
+    }
 }
 
 /// Scan an image and write carved files plus a report.
@@ -849,6 +957,9 @@ fn carve_and_write(
 /// `input.volumes` are the selected filesystem volumes to scan (empty when the
 /// scan is not filesystem-aware); `input.extra_extents` are additional raw
 /// ranges (gaps / unsupported partitions added by `--include-gaps`).
+///
+/// An error that ends the scan after files were written carries a
+/// [`FailedScan`] with the report of those files.
 pub fn run_scan(
     input: &ScanInput<'_>,
     opts: &ScanOptions,
@@ -869,7 +980,6 @@ pub fn run_scan(
     let t0 = Instant::now();
     let stop = Stop::new(t0, opts.time_budget, interrupt);
     let mut warnings = Vec::new();
-    let mut internal_errors = Vec::new();
     apply_test_panic_offset();
     let ScanSetup {
         plan,
@@ -889,7 +999,11 @@ pub fn run_scan(
         },
         &mut warnings,
     )?;
-    let mut stats = ScanStats::for_plan(&plan, candidates.len());
+    let mut found = Findings {
+        stats: ScanStats::for_plan(&plan, candidates.len()),
+        warnings,
+        internal_errors: Vec::new(),
+    };
     let run = CarveRun {
         input,
         opts,
@@ -900,8 +1014,18 @@ pub fn run_scan(
         stop: &stop,
         budget: &budget,
     };
-    let (files, fragment_nondeterministic) =
-        carve_and_write(&run, &mut stats, &mut warnings, &mut internal_errors)?;
+    let mut files = Vec::new();
+    let written = carve_and_write(&run, &mut found, &mut files);
+    let Findings {
+        mut stats,
+        mut warnings,
+        internal_errors,
+    } = found;
+    let (fragment_nondeterministic, failure) = match written {
+        Ok(nondeterministic) => (nondeterministic, None),
+        Err(error) if files.is_empty() => return Err(error),
+        Err(error) => (false, Some(error)),
+    };
     // D-193 (B8): writing re-reads the source, so the report takes the log
     // again; the earlier snapshot only decided which carves to flag.
     let unreadable_snapshot = snapshot_unreadable_regions(unreadable_regions);
@@ -916,7 +1040,7 @@ pub fn run_scan(
         scan_throughput(t0, &stop, scan_progress.as_deref(), plan.bytes_in_extents);
     let input_info = build_input_info(image, image_len, image_identity, ctx);
     push_input_warnings(&input_info, &mut warnings);
-    Ok(assemble_scan_report(ScanReportAssembly {
+    let mut report = assemble_scan_report(ScanReportAssembly {
         started,
         elapsed,
         bytes_scanned,
@@ -936,7 +1060,14 @@ pub fn run_scan(
         interrupted,
         files,
         stats,
-    }))
+    });
+    match failure {
+        None => Ok(report),
+        Some(error) => {
+            report.note_failure(&error);
+            Err(error.context(FailedScan::new(report)))
+        }
+    }
 }
 
 /// Build the schema-valid report left behind when a read-error `abort` stops
@@ -1028,6 +1159,12 @@ mod single_pass_tests;
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #[path = "scan/tests/budget.rs"]
 mod budget_tests;
+
+/// D-805: files written while the carve goes on.
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+#[path = "scan/tests/publish.rs"]
+mod publish_tests;
 
 /// D-152: the per-type profile of B-06 fragment joining.
 #[cfg(test)]

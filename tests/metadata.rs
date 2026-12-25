@@ -1167,7 +1167,6 @@ fn direct_metadata_pass(
         reads: lazare::fs::MetadataReads::default(),
         interrupt: None,
     })
-    .unwrap()
 }
 
 #[test]
@@ -1276,8 +1275,7 @@ fn unreadable_ntfs_bitmap_is_allocation_unknown_in_the_report() {
             ..MetadataReads::default()
         },
         interrupt: None,
-    })
-    .unwrap();
+    });
     let row = results
         .iter()
         .find(|result| result.file.sha256 == sha256(&payload))
@@ -2272,6 +2270,32 @@ proptest! {
             });
         }
     }
+}
+
+/// D-805: a metadata file that cannot be written ends that pass; the files of
+/// the scan are still reported.
+#[test]
+fn d805_a_metadata_file_that_cannot_be_written_keeps_the_report() {
+    let mut image = fat_image(&png_1x1(), None, true, true);
+    let free = DATA_START + 20 * CLUSTER;
+    image[free..free + JPEG_1X1.len()].copy_from_slice(JPEG_1X1);
+    let dir = tempfile::tempdir().unwrap();
+    let whole = scan(&image, dir.path(), true);
+    let name = metadata_rows(&whole.report)[0]["path"].as_str().unwrap();
+    assert_eq!(whole.files.len(), 2, "{}", whole.report);
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("out").join(name)).unwrap();
+    let cut = scan_with(&image, dir.path(), true, &["--force"]);
+    assert_eq!(cut.exit, 3, "{}", cut.report);
+    let warnings = cut.report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "OUTPUT_WRITE_FAILED"),
+        "{warnings:?}"
+    );
+    assert_eq!(cut.report["files"].as_array().unwrap().len(), 1);
+    row_by_hash(&cut.report, &sha256(JPEG_1X1));
+    assert_eq!(cut.files, [JPEG_1X1.to_vec()]);
 }
 
 /// D-143 (LZ-05): a metadata-only result is published through a private

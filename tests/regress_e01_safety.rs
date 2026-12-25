@@ -313,14 +313,20 @@ fn short_compressed_chunk_aborts_when_asked() {
     assert_eq!(regions[0]["len"], 16_384);
 }
 
+/// Chunk size of [`e01_with_damaged_chunk`].
+const CHUNK: usize = 4096;
+
 /// Build a two-chunk uncompressed E01 whose first chunk contains a JPEG that
 /// crosses into the second chunk.  Corrupting the second chunk forces a
 /// checksum mismatch while leaving the JPEG header intact.
 fn damaged_chunk_e01(dir: &Path) -> PathBuf {
-    const CHUNK: usize = 4096;
     let mut data = vec![0u8; CHUNK * 2];
     data[CHUNK - 100..CHUNK - 100 + JPEG_1X1.len()].copy_from_slice(JPEG_1X1);
+    e01_with_damaged_chunk(dir, &data, 1)
+}
 
+/// Write `data` as an uncompressed E01 and damage the chunk of that number.
+fn e01_with_damaged_chunk(dir: &Path, data: &[u8], damaged: usize) -> PathBuf {
     fn descriptor(out: &mut Vec<u8>, kind: &str) -> usize {
         let pos = out.len();
         let mut desc = [0u8; 76];
@@ -373,7 +379,7 @@ fn damaged_chunk_e01(dir: &Path) -> PathBuf {
     let table_data = out.len();
     out.extend_from_slice(&(offsets.len() as u32).to_le_bytes());
     out.extend_from_slice(&[0u8; 20]);
-    for (offset, _) in offsets {
+    for (offset, _) in &offsets {
         out.extend_from_slice(&offset.to_le_bytes());
     }
     out.extend_from_slice(&[0u8; 4]);
@@ -388,8 +394,8 @@ fn damaged_chunk_e01(dir: &Path) -> PathBuf {
     let done_desc = descriptor(&mut out, "done");
     patch(&mut out, done_desc, done_desc as u64, 0);
 
-    // Flip one byte in the second chunk without updating its checksum.
-    out[CHUNK + 1217 + 100] ^= 0xff;
+    // Flip one byte in the chunk without updating its checksum.
+    out[offsets[damaged].0 as usize + 96] ^= 0xff;
 
     let path = dir.join("damaged.E01");
     fs::write(&path, &out).unwrap();
@@ -494,6 +500,65 @@ fn abort_writes_partial_report_and_exits_one() {
     assert_eq!(regions.len(), 1, "unexpected regions: {regions:?}");
     assert_eq!(regions[0]["offset"], 4096);
     assert_eq!(regions[0]["len"], 4096);
+}
+
+/// A `--signatures` file whose header is nowhere in the test images.
+const CUSTOM_SIGNATURE: &str = r#"[[signature]]
+name = "absent"
+extension = "bin"
+header = "01 02 03 04"
+max-size = 64
+"#;
+
+/// D-805: with `--resume` the first pass over all the data is the search for
+/// custom signatures, after the carve has written files. A damaged chunk ends
+/// it: the report lists those files and still says `READ_ABORTED`.
+#[test]
+fn d805_an_abort_after_files_were_written_lists_them() {
+    let dir = tmp_dir("d805_abort");
+    let mut data = vec![0u8; CHUNK * 256];
+    for number in 1..=8 {
+        let at = number * 8 * CHUNK;
+        data[at..at + JPEG_1X1.len()].copy_from_slice(JPEG_1X1);
+    }
+    // The fingerprint of the session does not read this chunk.
+    let image = e01_with_damaged_chunk(&dir, &data, 102);
+    let session = dir.join("session.json");
+    let signatures = dir.join("signatures.toml");
+    fs::write(&signatures, CUSTOM_SIGNATURE).unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let report = dir.join(format!("{name}.json"));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_lazare"))
+            .args(["scan", image.to_str().unwrap(), "--mode", "raw", "--no-fs"])
+            .args(["--threads", "1", "--min-size", "1", "--quiet"])
+            .args(["--json-report", report.to_str().unwrap()])
+            .args(["-o", dir.join(name).to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        let bytes = fs::read(&report).unwrap_or_else(|_| panic!("no report: {output:?}"));
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (output.status.code(), value)
+    };
+    let (code, full) = run("full", &["--save-session", session.to_str().unwrap()]);
+    assert_eq!(code, Some(3), "{}", full["warnings"]);
+    assert_eq!(full["files"].as_array().unwrap().len(), 8);
+
+    let resume = ["--resume", session.to_str().unwrap()];
+    let custom = ["--signatures", signatures.to_str().unwrap()];
+    let abort = ["--on-read-error", "abort"];
+    let (code, aborted) = run("aborted", &[resume, custom, abort].concat());
+    assert_eq!(code, Some(1), "{}", aborted["warnings"]);
+    for expected in ["READ_ABORTED", "SCAN_FAILED", "UNREADABLE_REGION"] {
+        let mut warnings = aborted["warnings"].as_array().unwrap().iter();
+        assert!(
+            warnings.any(|w| w["code"] == expected),
+            "missing {expected}: {}",
+            aborted["warnings"]
+        );
+    }
+    assert_eq!(aborted["files"], full["files"]);
+    assert_eq!(fs::read_dir(dir.join("aborted")).unwrap().count(), 8);
 }
 
 /// D-182 (M9): an E01 written by `lazare image`, with `damage` applied to its

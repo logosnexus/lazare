@@ -10235,3 +10235,63 @@ Measured with all of it, seven alternating rounds: 13.58 s before, 7.81 s now,
 292 files today) goes from 0.393 s to 0.339 s with one thread and from 0.272 s
 to 0.205 s with four, with the same output digest. Tests:
 `write_durability::d804_*`, and the unit tests `d804_*`.
+
+## D-805. Complete files are written while the carve goes on (2026-12-25)
+
+A scan searched, carved, filtered, joined and only then wrote. A stop before
+the last step left an empty directory: a raw scan of a 26 GB image that was
+interrupted 25 s into its carve lost 22,278 files it had carved, and an error
+in a late pass lost everything too.
+
+After each batch the filter now decides the files that start before the next
+candidate. That is final: the candidates come in the order of their offsets,
+and each rule (nested suppression, duplicate hashes, `--verified-only`) looks
+only at files that start earlier or at the same offset. The complete and
+repaired files among them are numbered and written at once
+(`src/scan/publish.rs`). These wait until the carve is done:
+
+- Truncated files, which must not take the room of complete ones (D-802).
+- Files that `--recover fragments`, `images` or `index` may replace by a
+  joined file, by the test that the fragment stage itself uses for its heads.
+- Custom signatures, which have a pass of their own.
+
+A written file is never replaced or removed. A joined file takes the number of
+the carve it replaces; one that replaces none is numbered after the last,
+where it used to be sorted in. If a join should ever turn up for a file that
+did not wait, both are kept.
+
+The write itself is as before: the bytes are read from the source again,
+hashed and compared with the carve (`SOURCE_CHANGED`). The plan was to write
+from the carve buffer, but that would give up the check, and the second read
+comes from the page cache. Writing takes place between two batches, not in a
+thread of its own: D-804 had already met the time limit that would have
+asked for one. The carve goes on when `--max-output` is reached or a write
+fails, so that the counts in the report stay those of a full run.
+
+An error that ends the scan after files were written still exits 1, but the
+files are not left without a record: the report and the manifest list them,
+with the warning `SCAN_FAILED`, and `READ_ABORTED` where that applied before.
+That includes an error in `--recover free-stream` or `metadata`, which run
+after the scan and whose errors used to discard its report. A file that one of
+these passes cannot write is a warning now (`OUTPUT_WRITE_FAILED`, exit 3), as
+in the scan's own write stage.
+
+Not covered: a stop during the header search, which comes first and took 131 s
+of 251 s on that image. `--save-session` keeps that part. Searching and
+carving at the same time would need another order of candidates.
+
+Measured on the 26 GB image: interrupted 25 s into the carve, 18,950 files are
+in place instead of none, each with the name and hash of the full run, and
+`lazare verify` accepts them; `--time-budget 200s` keeps 47,093. A full run
+writes the same 101,901 files. Its carve and write take 118 to 123 s instead
+of 140 to 142 s, because the second read of a file no longer goes to the disk,
+and it peaks at 948 MiB instead of 963. The 24,225 small files of D-804 take
+8.0 s instead of 7.8 s: the carve threads now pause while a batch is written.
+On the 36 benchmark images with seven sets of options, the reports, files and
+exit codes are those of the previous version, and with one thread they are
+those of four. One image is an exception, as before: its fragment recovery
+runs into the time limit. Tests: `publish_tests::d805_*` (one compares
+deciding in batches with deciding at once on 400 random sets), `d805_*` in
+`write_durability`, `regress_e01_safety`, `free_stream` and `metadata`, and
+for the files that wait in `fragment_recovery` and `fragment_kinds`, with
+`image_reassembly`.

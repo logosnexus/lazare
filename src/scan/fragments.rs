@@ -226,6 +226,61 @@ struct FragmentHeadClassification {
 /// Per head (offset, type): whether the head pass visits it.
 pub(in crate::scan) type HeadFlags = HashMap<(u64, FileType), bool>;
 
+/// What a carved file says about its head.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::scan) struct HeadSigns {
+    /// The head pass visits it, so a join may take the file's place.
+    pub(in crate::scan) needs_probe: bool,
+    /// The head is joined even if the carve decodes.
+    forced: bool,
+}
+
+/// [`HeadSigns`] by the offset and type of the head.
+pub(in crate::scan) type SignsByHead = HashMap<(u64, FileType), HeadSigns>;
+
+/// Whether `file`, as it was carved, may be only the first fragment of a
+/// split file. For a complete one this reads its bytes again.
+pub(in crate::scan) fn head_signs(
+    source: &dyn ImageSource,
+    volumes: &[FsInfo],
+    file: &CarvedData,
+    stop: &Stop,
+) -> HeadSigns {
+    let (offset, kind) = (file.candidate.offset, file.candidate.kind);
+    if !file.fragments.is_empty() || file.repaired || !kind.supports_fragment_join() {
+        return HeadSigns {
+            needs_probe: false,
+            forced: false,
+        };
+    }
+    if file.analysis.status(file.repaired) != Status::Complete {
+        return HeadSigns {
+            needs_probe: true,
+            forced: true,
+        };
+    }
+    let cluster_size = volume_at(volumes, offset).map_or(0, |fs| fs.cluster_size);
+    let suspicious = contiguous_range_has_gap(
+        source,
+        cluster_size,
+        offset,
+        file.output_len,
+        gap_signal(kind),
+        stop,
+    ) || (kind == FileType::Pdf
+        && (contiguous_range_has_multiple_footers(source, kind, offset, file.output_len, stop)
+            || footer_follows_carve(
+                source,
+                &file.candidate,
+                offset.saturating_add(file.output_len),
+                stop,
+            )));
+    HeadSigns {
+        needs_probe: suspicious,
+        forced: suspicious && join_profile(kind).legacy,
+    }
+}
+
 /// D-204/D-314: the PNG heads whose first bytes hold a chunk-CRC oracle gap.
 /// Each probe reads up to [`png_oracle_cap`] bytes into one buffer charged to
 /// `--max-memory`; a stop ends the probing.
@@ -300,7 +355,7 @@ pub(in crate::scan) fn png_crc_join_heads(
 fn classify_fragment_heads(
     source: &dyn ImageSource,
     candidates: &[Candidate],
-    (kept, volumes): (&[CarvedData], &[FsInfo]),
+    (kept, volumes, signs): (&[CarvedData], &[FsInfo], &SignsByHead),
     (opts, stop, deadline): (&ScanOptions, &Stop, Instant),
     (budget, warnings): (&MemoryBudget, &mut Vec<Warning>),
 ) -> FragmentHeadClassification {
@@ -319,43 +374,10 @@ fn classify_fragment_heads(
         .collect();
     for file in kept {
         let key = (file.candidate.offset, file.candidate.kind);
-        let cluster_size =
-            volume_at(volumes, file.candidate.offset).map_or(0, |fs| fs.cluster_size);
-        let (needs_probe, forced) = if !file.fragments.is_empty()
-            || file.repaired
-            || !file.candidate.kind.supports_fragment_join()
-        {
-            (false, false)
-        } else if file.analysis.status(file.repaired) != Status::Complete {
-            (true, true)
-        } else {
-            let suspicious = contiguous_range_has_gap(
-                source,
-                cluster_size,
-                file.candidate.offset,
-                file.output_len,
-                gap_signal(file.candidate.kind),
-                stop,
-            ) || (file.candidate.kind == FileType::Pdf
-                && (contiguous_range_has_multiple_footers(
-                    source,
-                    file.candidate.kind,
-                    file.candidate.offset,
-                    file.output_len,
-                    stop,
-                ) || footer_follows_carve(
-                    source,
-                    &file.candidate,
-                    file.candidate.offset.saturating_add(file.output_len),
-                    stop,
-                )));
-            (
-                suspicious,
-                suspicious && join_profile(file.candidate.kind).legacy,
-            )
-        };
-        required.insert(key, needs_probe);
-        force.insert(key, forced);
+        let known = signs.get(&key).copied();
+        let signs = known.unwrap_or_else(|| head_signs(source, volumes, file, stop));
+        required.insert(key, signs.needs_probe);
+        force.insert(key, signs.forced);
     }
     // Reuse the digest already computed by the carve stage for unchanged
     // contiguous outputs. Duplicate copies then need no second read, hash or
@@ -1205,6 +1227,8 @@ pub(super) struct FragmentRecoveryCtx<'a> {
     pub(super) opts: &'a ScanOptions,
     pub(super) budget: &'a Arc<MemoryBudget>,
     pub(super) stop: &'a Stop,
+    /// What is known already about the heads of carved files.
+    pub(super) signs: &'a SignsByHead,
 }
 
 /// D-502: the fragment pass's gap-flag cache together with its budget
@@ -1247,6 +1271,7 @@ pub(super) fn recover_fragments(
         opts,
         budget,
         stop,
+        signs,
     } = *ctx;
     let started = Instant::now();
     if volumes.is_empty() {
@@ -1262,7 +1287,7 @@ pub(super) fn recover_fragments(
     let classification = classify_fragment_heads(
         source,
         candidates,
-        (&kept, volumes),
+        (&kept, volumes, signs),
         (opts, stop, started + opts.frag_time_limit),
         (budget, warnings),
     );

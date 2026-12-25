@@ -1116,6 +1116,52 @@ mod write_failure {
         assert_eq!(disk.into_keys().collect::<Vec<_>>(), expected, "{context}");
     }
 
+    /// D-805: an error that ends the scan during the carve still exits 1, but
+    /// the files written before it are listed in a report and a manifest.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn d805_a_failed_scan_reports_the_files_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.img");
+        fs::write(&image, jpeg_grid(40, 8192)).unwrap();
+        let out = dir.path().join("out");
+        let report = dir.path().join("report.json");
+        let at = (30 * 8192).to_string();
+        let args = ["--manifest"];
+        let env = [("LAZARE_TEST_FAIL_AT_OFFSET", at.as_str())];
+        let output = run_cli(&image, &out, &report, &args, &env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("test-only failure"), "{stderr}");
+
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        let warnings = value["warnings"].as_array().unwrap();
+        let failed: Vec<_> = warnings
+            .iter()
+            .filter(|w| w["code"] == "SCAN_FAILED")
+            .collect();
+        assert_eq!(failed.len(), 1, "{value}");
+        let listed = report_files(&report);
+        assert_eq!(listed.len(), 28, "the batches of four before the error");
+        assert_eq!(value["stats"]["carved"], 28);
+        let mut disk = collect_files(&out);
+        assert_no_temps(&disk);
+        assert!(disk.remove("SHA256SUMS").is_some());
+        assert_eq!(disk.into_keys().collect::<Vec<_>>(), listed);
+        let mut verify = Command::new(env!("CARGO_BIN_EXE_lazare"));
+        let verified = verify.arg("verify").arg(&out).output().unwrap();
+        assert!(verified.status.success(), "{verified:?}");
+
+        // Before the first file there is nothing to list, and the directory
+        // stays empty for the next attempt.
+        let (out, report) = (dir.path().join("none"), dir.path().join("none.json"));
+        let env = [("LAZARE_TEST_FAIL_AT_OFFSET", "0")];
+        let output = run_cli(&image, &out, &report, &args, &env);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!report.exists());
+        assert!(!out.exists() || collect_files(&out).is_empty());
+    }
+
     #[test]
     fn publish_failure_keeps_earlier_renames_and_writes_the_manifest() {
         let dir = tempfile::tempdir().unwrap();

@@ -321,7 +321,7 @@ repaired file records, is explained in [Reports and evidence](REPORTS.md).
 | `--case-number`, `--examiner` | Case details stored in the report (`case_id` in the JSON). |
 | `--report-max-regions N` | Rows of `regions[]` kept in detail before rows of the same state are summarised (default 4096). |
 | `--hash-image` | A SHA-256 of the whole source, streamed (can be slow). |
-| `--max-output` | Cap on bytes written by one scan (default 4 GiB). Complete files are written first, then truncated ones. |
+| `--max-output` | Cap on bytes written by one scan (default 4 GiB). Complete files are written first, while the carve goes on; truncated ones follow at the end. |
 | `--sync each\|batch\|none` | How often outputs are flushed to disk (default `batch`). |
 
 A report, log or session may sit inside `OUT`, but not under the name of a
@@ -343,7 +343,7 @@ a partial report, emits a coded warning and exits 3.
 | `--max-work-per-candidate` | 8 × `--max-size` (512 MiB), at least 256 MiB | Analyzer and validator bytes for one candidate; the default grows with `--max-size`, so a valid file the size limit allows is not refused for work. |
 | `--max-validator-memory` | 256 MiB | Working memory of one decode validator. |
 | `--max-container-sections` | 1 048 576 | Sections in one container segment. |
-| `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. Carved files are written at the end of the run, so a limit reached before that writes none; the `TIME_LIMIT` warning says how many were not written. |
+| `--time-budget` | 0 (no limit) | Wall-clock time for the whole scan, such as `90s`, `10m` or `2h` (a bare number is seconds); marks the report `nondeterministic_stop: true`. Complete files are written while the carve goes on, so those finished before the limit are kept; the `TIME_LIMIT` warning says how many carved files were not written. A limit reached during the header search leaves none: `--save-session` keeps that part of the work. |
 
 Sizes take `K`, `M`, `G` or `T` (`64M`, `1.5G`); durations take `ms`, `s`,
 `m` or `h`, and a bare number is seconds. `--time-budget` must come to a whole
@@ -729,10 +729,10 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, with `READ_ABORTED`, when the error happens mid-scan |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, when files were written before the error (`SCAN_FAILED`) or `--on-read-error abort` ended the scan (`READ_ABORTED`) |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
-| `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively. Carved files are written after all carving is done, so a stop before that leaves none, and a later one leaves those already written; the `INTERRUPTED` warning says how many were not. | Partial, `interrupted: true` |
+| `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files written until then. Complete files are written while the carve goes on, truncated ones at the end; the `INTERRUPTED` warning says how many carved files were not written. | Partial, `interrupted: true` |
 | `5` | A hash mismatch: `lazare verify` found a file missing, changed, unlisted under `--strict`, or listed inconsistently; `lazare image` found that an E01 source's data differs from its stored hash. | None |
 | `130` | A second Ctrl-C: the current output batch finishes, temporary files are removed and the partial report is written. A third Ctrl-C exits at once without a report and may leave `*.tmp*` files. | Partial |
 

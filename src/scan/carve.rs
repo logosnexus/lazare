@@ -3,12 +3,14 @@
 
 use super::*;
 
-/// Carve the candidates in order.
+/// Carve the candidates in order. `take` gets the outcomes of each batch and
+/// the offset of the first candidate after it.
 pub(super) fn carve_candidates(
     run: &CarveRun<'_>,
     records: &mut HeldCharge,
     warnings: &mut Vec<Warning>,
-) -> Result<Vec<CarveOutcome>> {
+    mut take: impl FnMut(Vec<CarveOutcome>, Option<u64>),
+) -> Result<()> {
     let CarveRun {
         input,
         opts,
@@ -22,7 +24,6 @@ pub(super) fn carve_candidates(
     let carve_progress = Arc::new(Progress::new(candidates.len() as u64));
     crate::ui::info(format_args!("carving {} candidate(s)", candidates.len()));
     let carve_phase = track_progress(&carve_progress, "Carving", crate::ui::Unit::Items, None);
-    let mut outcomes = Vec::new();
     // Batching is only a scheduling aid now: the budget itself bounds
     // concurrent buffers. A fixed multiple of the thread count keeps result
     // order deterministic (`par_iter().collect()` preserves input order).
@@ -45,17 +46,19 @@ pub(super) fn carve_candidates(
             .done
             .fetch_add(batch.settled() as u64, Ordering::Relaxed);
         let batch_out = runs.finish(batch, carved);
-        // D-309: the results stay until the write stage, so they are charged
-        // for the rest of the scan. When they no longer fit, the candidates
-        // left are not carved and the run says so.
+        // D-309: the results stay until the scan ends, so they are charged
+        // for the rest of it. When they no longer fit, the candidates left
+        // are not carved and the run says so.
+        let mut outcomes = Vec::new();
         let kept = keep_carve_batch(batch_out, (records, records_cap), &mut outcomes, &mut tally)?;
+        take(outcomes, rest.first().map(|next| next.offset));
         if !kept {
             warnings.push(carve_results_limit_warning(&tally, rest.len()));
             break;
         }
     }
     drop(carve_phase);
-    Ok(outcomes)
+    Ok(())
 }
 
 /// D-746 (review N26): what the carve stage kept, for its `CANDIDATE_LIMIT`
@@ -228,6 +231,7 @@ fn carve_batch(
                 if stop.check() {
                     return Ok(CarveOutcome::TimeLimit);
                 }
+                test_failure_probe(cand.offset)?;
                 let out = match catch_unwind(AssertUnwindSafe(|| {
                     carve_one(source, cand, opts, budget, stop, scratch)
                 })) {

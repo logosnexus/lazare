@@ -61,11 +61,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Small files are now flushed once per 1,024: 24,225 files of a 512 MiB image
   take 7.8 s instead of 13.6 s, no longer than with `--sync none`. Files still
   reach the disk before they get their final name.
-- **A stopped run says what it did not write.** Carved files are written at
-  the end of a run, so a Ctrl-C or `--time-budget` before that leaves none of
-  them, while the exit code table said that the files already written are
-  kept. The table is corrected, and the `INTERRUPTED` and `TIME_LIMIT`
-  warnings now give the number of carved files that were not written.
+- **A stopped scan keeps its files.** Nothing was written before the whole
+  carve was done, so a Ctrl-C or `--time-budget` during a long scan left an
+  empty directory. Complete files are now written while the carve goes on: a
+  scan of a 26 GB image stopped after 200 s keeps 47,093 files. The
+  `INTERRUPTED` and `TIME_LIMIT` warnings say how many carved files were not
+  written, and how many of those are complete. A stop during the header
+  search, the first part of a scan, still leaves no files.
+- **An error in the middle of a scan no longer hides the files before it.**
+  The exit code is still 1, but the report and the manifest list the files
+  that were written, with the new warning `SCAN_FAILED`. That includes an
+  error in `--recover free-stream` or `metadata`, which run after the scan. A
+  file that these cannot write, for example on a full disk, now gives the
+  warning `OUTPUT_WRITE_FAILED` and exit code 3, as in the scan itself.
 
 ### Behavior changes
 
@@ -74,6 +82,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   left out. The `OUTPUT_LIMIT` warning says how many of the missing files are
   complete. File names and the order in the reports stay the same; a file that
   is left out keeps its number, so the numbers can have gaps.
+- **Joined files that replace no carved file are numbered last.** With
+  `--recover fragments`, `images` or `index`, a joined file takes the number
+  of the carved file that it replaces. One that replaces none is now numbered
+  after the carved files instead of among them, because those have their
+  names by then.
 - **Disk images in a format Lazare does not read are refused.** VHDX, QCOW,
   QCOW2 and VDI images, and a VHD whose footer is damaged or cut off, were
   read as raw data without a warning, which gave partial results at offsets

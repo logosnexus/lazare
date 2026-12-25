@@ -364,8 +364,9 @@ that batch are removed. The run then writes the report listing exactly the
 files that exist, adds the incomplete `OUTPUT_WRITE_FAILED` warning and exits
 3. `SHA256SUMS`, when requested, is written best-effort for the same files; if
 the manifest itself cannot be written, a second `OUTPUT_WRITE_FAILED` message
-says why. Already-published evidence is never deleted. Exit 1 remains only for
-a run whose report cannot be written at all. On a 6 MiB tmpfs the fixed build
+says why. Already-published evidence is never deleted. The free-stream and
+metadata passes treat a file they cannot write in the same way. Exit 1 remains
+for a run whose report cannot be written. On a 6 MiB tmpfs the fixed build
 publishes 122 files, exits 3, lists those 122 files in the report, writes the
 manifest and leaves no `.tmp` file.
 
@@ -834,9 +835,12 @@ The coalescing key in `reason` is stable and offset-free; the first full error
 text is kept in the additive optional `detail` field (schema 2). Consecutive
 failures with the same key and contiguous ranges merge into one region, and the
 range arithmetic is checked. With `abort`, the reader records the failed range
-before returning an error. The CLI then writes a schema-2 partial report with no
-carved files, the recorded `unreadable_regions[]`, `UNREADABLE_REGION` and
-`READ_ABORTED`, and returns the original error so the process exits 1. A
+before returning an error. The CLI then writes a schema-2 partial report with
+the recorded `unreadable_regions[]`, `UNREADABLE_REGION` and `READ_ABORTED`,
+and returns the original error so the process exits 1. The report has no
+carved files, because the header search reads every planned byte before the
+first file is written; with `--resume` a later pass can meet the range, and
+then the files written before it are listed (section 3.13). A
 completed run with unreadable ranges still exits 3 as an incomplete run. Real
 libewf and `.E02` controls are SKIPPED because `ewfacquire` is unavailable.
 
@@ -942,6 +946,21 @@ The exit status is decided after the report is written, from the latch as it
 is then: 130 if a second signal arrived, else 4 after a single SIGINT,
 else 3 for an incomplete scan, else 0. The earlier single sample taken right
 after the scan now only gates the optional post-passes.
+
+Complete files are written while the carve goes on. The candidates are carved
+in the order of their offsets, and no decision about a file (nested
+suppression, duplicate hashes, `--verified-only`) depends on a candidate
+behind it, so after each batch the files that start before the next candidate
+are final. The complete and repaired ones among them are numbered and written
+at once. Truncated files wait for the end, as do files that fragment recovery
+or a reassembly method may still replace: a written file is never replaced or
+removed. A stop during the carve therefore keeps the complete files in front of
+it. The names, hashes and rows are those of a full run; the warning counts the
+carved files that were not written, and how many of them are complete. An
+error that ends the scan, or the free-stream or metadata pass behind it, after
+files were written still exits 1, but the report, with a `SCAN_FAILED`
+warning, and the manifest list those files. A stop during the header search
+leaves no files.
 
 A stop that lands while the image is still opening has no scan to
 report: the E01 reader polls `ContainerLimits.stop` (the SIGINT latch or the
@@ -1469,9 +1488,10 @@ Reporting both avoids misjudging tools that append padding bytes. However, usabl
     which may be narrower or wider than a device's native failure unit. VHD and
     VMDK reads are wrapped by the same policy; E01 keeps its chunk-level policy
     because wrapping it again would record one failure twice. A compressed E01
-    chunk that ends early records the decoded prefix's unreadable tail. An abort
-    partial report contains no carved files because the run stopped before a
-    complete candidate set existed. Split gap handling is tested with synthetic
+    chunk that ends early records the decoded prefix's unreadable tail. Under
+    `abort`, a read error in the header search or a later pass ends the run,
+    but one that first shows while a single candidate is carved only rejects
+    that candidate (`UNREADABLE_REGION`, exit 3). Split gap handling is tested with synthetic
     segment files; no acquired split set with a genuinely missing segment was
     available.
 

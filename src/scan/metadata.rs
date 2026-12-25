@@ -1280,10 +1280,11 @@ fn append_metadata_pass_warnings(
 /// Recover deleted FAT, exFAT, NTFS and ext entries and turn them into report rows.
 ///
 /// The pass is deliberately additive: it never rewrites results from the normal
-/// scan, and metadata alone never promotes a file to `verified`.
+/// scan, and metadata alone never promotes a file to `verified`. A file that
+/// cannot be written ends it with a warning, as in the scan's write stage.
 pub fn run_metadata_pass(
     spec: MetadataPassSpec<'_>,
-) -> Result<(Vec<MetadataResult>, MetadataPassStats, Vec<Warning>)> {
+) -> (Vec<MetadataResult>, MetadataPassStats, Vec<Warning>) {
     let MetadataPassSpec {
         source,
         volumes,
@@ -1328,7 +1329,7 @@ pub fn run_metadata_pass(
             "METADATA_VERIFIED_ONLY",
             "deleted metadata cannot establish verified validity, so no metadata rows were written",
         ));
-        return Ok((files, stats, warnings));
+        return (files, stats, warnings);
     }
 
     let ctx = MetadataPassCtx {
@@ -1352,7 +1353,7 @@ pub fn run_metadata_pass(
         known,
         clipped_known: HashSet::new(),
     };
-    for volume in volumes {
+    'volumes: for volume in volumes {
         if metadata_stop_reached(&ctx, state.stats) {
             break;
         }
@@ -1369,7 +1370,22 @@ pub fn run_metadata_pass(
             }
             let full = ctx.limits.max_output_bytes != u64::MAX
                 && *state.written >= ctx.limits.max_output_bytes;
-            if full || !process_metadata_entry(&ctx, &mut state, volume, entry)? {
+            let more = if full {
+                false
+            } else {
+                match process_metadata_entry(&ctx, &mut state, volume, entry) {
+                    Ok(more) => more,
+                    Err(error) => {
+                        // D-805: the files written before this one are
+                        // reported (H-57).
+                        let message = format!("{error:#}");
+                        let failed = Warning::new("OUTPUT_WRITE_FAILED", message);
+                        state.warnings.push(failed);
+                        break 'volumes;
+                    }
+                }
+            };
+            if !more {
                 // D-207 (Low 2): count the entries of this volume that were
                 // not written, not the ones already processed.
                 state.stats.output_limited = true;
@@ -1379,10 +1395,10 @@ pub fn run_metadata_pass(
                     *state.written,
                     ctx.limits.max_output_bytes,
                 ));
-                return Ok(take_metadata_pass(&mut state));
+                return take_metadata_pass(&mut state);
             }
         }
     }
     append_metadata_pass_warnings(&mut state, limits.max_candidates, effective_max_work(opts));
-    Ok(take_metadata_pass(&mut state))
+    take_metadata_pass(&mut state)
 }

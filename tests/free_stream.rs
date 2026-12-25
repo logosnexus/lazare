@@ -182,6 +182,17 @@ fn scan_free_stream(
     extra: &[&str],
     tmp: &Path,
 ) -> (i32, Value, std::path::PathBuf) {
+    scan_free_stream_with(image, dir, extra, tmp, &[])
+}
+
+/// [`scan_free_stream`] with more environment variables.
+fn scan_free_stream_with(
+    image: &[u8],
+    dir: &Path,
+    extra: &[&str],
+    tmp: &Path,
+    envs: &[(&str, &str)],
+) -> (i32, Value, std::path::PathBuf) {
     let img_path = dir.join("image.img");
     let out = dir.join("out");
     let json = dir.join("report.json");
@@ -209,6 +220,7 @@ fn scan_free_stream(
         .env("TMPDIR", tmp)
         .env("TMP", tmp)
         .env("TEMP", tmp)
+        .envs(envs.iter().copied())
         .status()
         .unwrap();
     let report: Value = match fs::read(&json) {
@@ -339,6 +351,70 @@ fn d160_nested_pass_does_not_report_volume_stages_as_skipped() {
             "{skipped} in {codes:?}"
         );
     }
+}
+
+fn paths(report: &Value) -> Vec<&str> {
+    let files = report["files"].as_array().unwrap().iter();
+    files.map(|file| file["path"].as_str().unwrap()).collect()
+}
+
+/// D-805: a free-space file that cannot be put in place ends that pass; the
+/// files of the scan are still reported.
+#[test]
+fn d805_a_free_stream_file_that_cannot_be_moved_keeps_the_report() {
+    let (image, _) = island_image();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, whole, _) = scan_free_stream(&image, dir.path(), &[], tmp.path());
+    let names = paths(&whole);
+    let found = free_stream_files(&whole)[0]["path"].as_str().unwrap();
+    assert!(names.len() > 1, "{whole}");
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("out").join(found)).unwrap();
+    let args = ["--force", "--manifest"];
+    let (code, report, out) = scan_free_stream(&image, dir.path(), &args, tmp.path());
+    assert_eq!(code, 3, "{report}");
+    let codes = warning_codes(&report);
+    assert!(
+        codes.iter().any(|code| code == "OUTPUT_WRITE_FAILED"),
+        "{codes:?}"
+    );
+    let left: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| *name != found)
+        .collect();
+    assert_eq!(paths(&report), left);
+    let manifest = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+    assert!(left.iter().all(|name| manifest.contains(name)));
+    assert!(!manifest.contains(found), "{manifest}");
+}
+
+/// D-805: an error in the free-space pass exits 1 and the report still lists
+/// the files of the scan.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn d805_an_error_in_the_free_stream_pass_keeps_the_report() {
+    let (image, _) = island_image();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // The picture is at byte 0 of the stream. In the image itself that is the
+    // boot sector, so only the free-space pass fails.
+    let env = [("LAZARE_TEST_FAIL_AT_OFFSET", "0")];
+    let (code, report, out) = scan_free_stream_with(&image, dir.path(), &[], tmp.path(), &env);
+    assert_eq!(code, 1, "{report}");
+    let codes = warning_codes(&report);
+    let failed = codes.iter().filter(|code| *code == "SCAN_FAILED").count();
+    assert_eq!(failed, 1, "{codes:?}");
+    assert!(!paths(&report).is_empty(), "{report}");
+    assert!(free_stream_files(&report).is_empty(), "{report}");
+    let mut names: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, paths(&report));
 }
 
 #[test]

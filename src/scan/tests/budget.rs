@@ -1,6 +1,6 @@
 use super::*;
 
-fn region(offset: u64, len: u64) -> UnreadableRegion {
+pub(super) fn region(offset: u64, len: u64) -> UnreadableRegion {
     UnreadableRegion {
         offset,
         len,
@@ -328,7 +328,11 @@ fn d186_allocation_failure_is_fatal_by_type() {
 /// run incomplete (exit 3); a failed temp-file cleanup does not.
 #[test]
 fn d188_exit_three_set() {
-    for code in ["IMAGE_REASSEMBLY_LIMIT", "FRAGMENT_FOOTER_SCAN_FAILED"] {
+    for code in [
+        "IMAGE_REASSEMBLY_LIMIT",
+        "FRAGMENT_FOOTER_SCAN_FAILED",
+        "SCAN_FAILED",
+    ] {
         assert!(Warning::new(code, "x").incomplete(), "{code}");
     }
     assert!(!Warning::new("OUTPUT_CLEANUP_FAILED", "x").incomplete());
@@ -422,7 +426,7 @@ fn d314_png_oracle_head_fits_the_pool() {
 }
 
 /// A kept custom-signature record of `len` bytes at `offset`.
-fn custom_record(offset: u64, len: u64) -> CarvedData {
+pub(super) fn custom_record(offset: u64, len: u64) -> CarvedData {
     CarvedData {
         candidate: Candidate {
             offset,
@@ -485,7 +489,7 @@ fn d625_unreadable_region_notes_are_charged() {
     flag_unreadable_outputs(
         (&mut kept, &mut records),
         &[region(100, 10)],
-        false,
+        (false, |_: &CarvedData| false),
         &mut stats,
         &mut warnings,
     )
@@ -500,7 +504,7 @@ fn d625_unreadable_region_notes_are_charged() {
     flag_unreadable_outputs(
         (&mut kept, &mut records),
         &[region(8192, 1)],
-        true,
+        (true, |_: &CarvedData| false),
         &mut stats,
         &mut warnings,
     )
@@ -586,7 +590,9 @@ fn d740_write_buffer_failure_is_a_warning_not_a_lost_report() {
         stop: &stop,
         pool: &pool,
     };
-    let files = publish_scan_outputs(ctx, &kept, &mut stats, &mut warnings);
+    let regions = RegionLog::default();
+    let output = Publisher::new(ctx, &regions, false);
+    let files = output.finish(&kept, &mut stats, &mut warnings);
     assert!(files.is_empty());
     assert!(warnings
         .iter()
@@ -610,7 +616,10 @@ fn a_stop_before_writing_says_how_many_carved_files_were_not_written() {
         .unwrap();
     let kept = [custom_record(0, 4096), custom_record(8192, 4096)];
     for (kept, lost) in [
-        (&kept[..], "; 2 carved file(s) were not written"),
+        (
+            &kept[..],
+            "; 2 carved file(s) were not written, 2 of them complete",
+        ),
         (&[], ""),
     ] {
         let out = tempfile::tempdir().unwrap();
@@ -625,7 +634,9 @@ fn a_stop_before_writing_says_how_many_carved_files_were_not_written() {
             stop: &stop,
             pool: &pool,
         };
-        let files = publish_scan_outputs(ctx, kept, &mut stats, &mut warnings);
+        let regions = RegionLog::default();
+        let output = Publisher::new(ctx, &regions, false);
+        let files = output.finish(kept, &mut stats, &mut warnings);
         assert!(files.is_empty());
         finish_scan_warnings(&stop, false, &[], &mut stats, &mut warnings);
         let messages: Vec<&str> = warnings
@@ -700,7 +711,7 @@ fn d743_repaired_row_over_an_unreadable_region_is_not_repaired() {
     apply_unreadable_regions(
         &mut kept,
         &[region(100, 10)],
-        false,
+        (false, |_: &CarvedData| false),
         &mut stats,
         &mut warnings,
     );

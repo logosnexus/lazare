@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{fat32_with_pieces, scan_options, MemSource};
+use common::{assert_one_file_per_header, fat32_with_pieces, scan_options, MemSource};
 use lazare::fs;
 use lazare::io::ImageSource;
 use lazare::scan::{run_scan, ScanContext, ScanInput, ScanMode, ScanOptions, ScanReport};
@@ -92,6 +92,7 @@ fn scan(image: Vec<u8>, opts: &ScanOptions) -> (TempDir, ScanReport) {
         interrupt: None,
     };
     let report = run_scan(&input, opts, &ctx).unwrap();
+    assert_one_file_per_header(dir.path(), &report);
     (dir, report)
 }
 

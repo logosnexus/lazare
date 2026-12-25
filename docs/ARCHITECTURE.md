@@ -15,7 +15,7 @@ The decisions *why* are in [`DECISIONS.md`](DECISIONS.md).
    fs::detect*   scan::run_scan      report::write_*
    (partition,   (find candidates →  (JSON schema 2 / 1,
     FAT/exFAT/    validate → filter → CSV, atomic write)
-    NTFS/ext/XFS, write files → report)
+    NTFS/ext/XFS, write files, report)
     free extent)
 ```
 
@@ -55,12 +55,12 @@ according to the degree of completeness of the evidence.
 | `src/signatures/{zip,sqlite}.rs` | DOCX/XLSX/PPTX, plain ZIP and SQLite (D-137, D-142; default set since D-141): ZIP local entries, central directory and OOXML main part (with a repair that rebuilds the directory from verified entries); the SQLite header, page count and a decode walk that accounts for every page. |
 | `src/signatures/custom.rs`, `src/scan/custom.rs` | User-defined signatures from `--signatures FILE` (D-410, D-411): the TOML definitions and their limits, and the pass that carves them over the same planned extents after the built-in carve. |
 | `src/signatures/{mp4,rar}.rs` | MP4 and RAR (D-142): the MP4 top-level box walk, `moov` tracks and a decode check of sample tables and NAL lengths; the RAR 4/5 block walk with header CRCs and a CRC-32 check of stored files. |
-| `src/scan.rs` | Orchestration (`run_scan`, `partial_report`) of the pipeline: extent → find header (memmem, with boundary overlap) → structure validation → filter (min-score/size/dedupe/nested) → write files → `ScanReport` (D-145, LZ-13: one submodule per stage; public items keep their `scan::` paths). |
+| `src/scan.rs` | Orchestration (`run_scan`, `partial_report`) of the pipeline: extent → find header (memmem, with boundary overlap) → structure validation → filter (min-score/size/dedupe/nested) → write files → `ScanReport` (D-145, LZ-13: one submodule per stage; public items keep their `scan::` paths). The last three steps run batch by batch (D-805). |
 | `src/scan/{options,budget,model}.rs` | `ScanOptions` and the default limits; the time, work and memory budgets; the report data model (`ScanReport`, `CarvedFile`, `Warning`, `ToolInfo`). |
 | `src/scan/{plan,candidates}.rs` | Input validation, extent plan, lazy task list and worker pool; the parallel header search and `--save-session`/`--resume`. |
 | `src/scan/{carve,repair}.rs` | Carving one candidate (buffer growth, analysis, validation); `--repair` and the validation detail. |
 | `src/scan/fragments/` | B-06 fragment recovery: `src/scan/fragments.rs` orchestration and fuzz entry points, `gap.rs` footers and gap evidence, `joins.rs` join candidates and the PNG CRC oracle, `head.rs` head validation and `try_fragment_join`, `kinds.rs` what B-06 knows about each file type (D-152): how its end is found and what a stitch has to show. |
-| `src/scan/{filter,nested,output,metadata,summary}.rs` | Post-filter (suppression, warnings); whether a larger file stores a file found inside it; file writing, `--sync`, output limit and manifest; the deleted-metadata pass; console summary through `crate::ui`. Unit tests of the scan module are in `src/scan/tests/`. |
+| `src/scan/{filter,nested,publish,output,metadata,summary}.rs` | Post-filter (suppression, warnings); whether a larger file stores a file found inside it; which kept files are written during the carve, and their numbers (D-805); file writing, `--sync`, output limit and manifest; the deleted-metadata pass; console summary through `crate::ui`. Unit tests of the scan module are in `src/scan/tests/`. |
 | `src/scan/interrupt.rs` | Cooperative Ctrl-C state for one scan: the first interrupt stops after the current work and writes a partial report. |
 | `src/scan/reassemble.rs`, `src/scan/reassemble/*` | `--recover index` (D-156): an MP4, ZIP family or SQLite file followed through any number of pieces by its own index. |
 | `src/scan/prob_images.rs`, `src/scan/prob_images/*` | `--recover images` (D-155, experimental): probabilistic reassembly of JPEG and PNG files in many fragments. |
@@ -105,7 +105,8 @@ according to the degree of completeness of the evidence.
    internals are not fully instrumented.
 5. **Deterministic results:** same image + same parameters ⇒ same file names
    (`NNNNN_<ext>_<offset16hex>.<ext>`) and same list; candidates are sorted
-   by offset before writing; nested suppression runs **before** writing.
+   by offset before the carve; nested suppression of a file runs **before**
+   that file is written, and a written file is never replaced or removed.
 6. **Evidence is not silently skipped:** anything not read must appear in
    `regions[]`/`volumes[]` with `scanned=false` and in `warnings[]` with a
    code; exit 3 (A-07, `DECISIONS.md` D-19/D-23).

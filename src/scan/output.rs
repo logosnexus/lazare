@@ -588,7 +588,7 @@ enum End {
 /// Writes carved files in the order they are given and keeps the report rows
 /// of those that are in place.
 pub(super) struct FileWriter<'a> {
-    ctx: WriteCtx<'a>,
+    pub(super) ctx: WriteCtx<'a>,
     output_limit: u64,
     /// Written under temporary names, not flushed and renamed yet.
     pending: Vec<PendingOutput>,
@@ -862,7 +862,11 @@ impl<'a> FileWriter<'a> {
 
     /// Move the last files into place and return the rows of all of them, by
     /// number. The warnings follow in the order of the events they report.
-    fn finish(mut self, stats: &mut ScanStats, warnings: &mut Vec<Warning>) -> Vec<CarvedFile> {
+    pub(super) fn close(
+        mut self,
+        stats: &mut ScanStats,
+        warnings: &mut Vec<Warning>,
+    ) -> Vec<CarvedFile> {
         if let Err(error) = self.flush(stats) {
             self.failure = Some(error);
         }
@@ -878,8 +882,6 @@ impl<'a> FileWriter<'a> {
                 ));
             }
         }
-        self.rows.sort_by_key(|row| row.seq);
-        link_nested(&mut self.rows);
         warnings.append(&mut self.warnings);
         match self.end {
             Some(End::Full) => warnings.push(carve_limit_warning(
@@ -887,9 +889,7 @@ impl<'a> FileWriter<'a> {
                 self.written,
                 self.output_limit,
             )),
-            Some(End::Stopped) => {
-                warnings.extend(stop_warnings(self.ctx.stop, self.left_out.0));
-            }
+            Some(End::Stopped) => warnings.extend(stop_warnings(self.ctx.stop, self.left_out)),
             None => {}
         }
         if let Some(error) = self.failure {
@@ -897,23 +897,43 @@ impl<'a> FileWriter<'a> {
             // report.
             warnings.push(Warning::new("OUTPUT_WRITE_FAILED", format!("{error:#}")));
         }
-        self.rows
+        let mut files = self.rows;
+        files.sort_by_key(|row| row.seq);
+        link_nested(&mut files);
+        update_output_stats(stats, &files);
+        files
+    }
+}
+
+/// The optional manifest. H-57: it indexes the files that exist; a full disk
+/// may prevent it even when the report itself can still be written.
+pub(super) fn write_scan_manifest(
+    ctx: WriteCtx<'_>,
+    files: &[CarvedFile],
+    warnings: &mut Vec<Warning>,
+) {
+    if !ctx.opts.manifest {
+        return;
+    }
+    if let Err(error) = write_manifest_with_sync(ctx.out_dir, files, ctx.opts.sync) {
+        warnings.push(Warning::new(
+            "OUTPUT_WRITE_FAILED",
+            format!("cannot write SHA256SUMS: {error:#}"),
+        ));
     }
 }
 
 /// Complete, repaired or joined: anything but a truncated prefix.
-fn is_whole(data: &CarvedData) -> bool {
+pub(super) fn is_whole(data: &CarvedData) -> bool {
     data.analysis.status(data.repaired) != Status::Truncated
 }
 
-/// D-802: the files in the order they are written, each with its place in
-/// `files`. The complete ones go first, so a stop or `--max-output` costs
-/// truncated files before complete ones.
-fn write_order(files: &[CarvedData]) -> Vec<(usize, &CarvedData)> {
-    let (mut order, truncated): (Vec<_>, Vec<_>) = files
-        .iter()
-        .enumerate()
-        .partition(|(_, data)| is_whole(data));
+/// D-802: the files, each with its number, in the order they are written: the
+/// complete ones first, so a stop or `--max-output` costs truncated files
+/// before complete ones.
+pub(super) fn write_order(files: Vec<(u64, &CarvedData)>) -> Vec<(u64, &CarvedData)> {
+    let (mut order, truncated): (Vec<_>, Vec<_>) =
+        files.into_iter().partition(|(_, data)| is_whole(data));
     order.extend(truncated);
     order
 }
@@ -932,14 +952,14 @@ fn carve_limit_warning(
     warning
 }
 
-/// The warnings for a run that `--time-budget` or Ctrl-C stopped. D-797: files
-/// are written after all of them are carved, so a stop loses those not yet
-/// written, and the warning says how many.
-pub(super) fn stop_warnings(stop: &Stop, not_written: usize) -> Vec<Warning> {
-    let lost = if not_written == 0 {
+/// The warnings for a run that `--time-budget` or Ctrl-C stopped. D-797: they
+/// say how many carved files the stop left unwritten, and how many of those
+/// are complete.
+pub(super) fn stop_warnings(stop: &Stop, (left_out, complete): (usize, usize)) -> Vec<Warning> {
+    let lost = if left_out == 0 {
         String::new()
     } else {
-        format!("; {not_written} carved file(s) were not written")
+        format!("; {left_out} carved file(s) were not written, {complete} of them complete")
     };
     let mut warnings = Vec::new();
     if stop.expired() {
@@ -955,58 +975,6 @@ pub(super) fn stop_warnings(stop: &Stop, not_written: usize) -> Vec<Warning> {
         ));
     }
     warnings
-}
-
-/// H-38: write the carved files, fold their warnings into the scan, refresh the
-/// output stats and write the optional manifest. Keeping this out of `run_scan`
-/// preserves the function-length lint without changing warning order. The
-/// `--metadata` hint (D-151) is decided here, before anything is written,
-/// because only here are the kept rows and the volumes both in hand.
-pub(super) fn publish_scan_outputs(
-    ctx: WriteCtx<'_>,
-    kept: &[CarvedData],
-    stats: &mut ScanStats,
-    warnings: &mut Vec<Warning>,
-) -> Vec<CarvedFile> {
-    let WriteCtx {
-        out_dir,
-        volumes,
-        opts,
-        ..
-    } = ctx;
-    warnings.extend(extent_end_hint(kept, opts, volumes));
-    if !kept.is_empty() {
-        crate::ui::info(format_args!("writing {} file(s)", kept.len()));
-    }
-    let status = crate::ui::status(crate::ui::PhaseSpec {
-        label: "Writing",
-        unit: crate::ui::Unit::Items,
-        total: kept.len() as u64,
-        hits_label: None,
-    });
-    let mut writer = FileWriter::new(ctx);
-    let order = write_order(kept).into_iter().enumerate();
-    writer.write(
-        order.map(|(done, (place, data))| {
-            status.update_status(done as u64, 0);
-            (place as u64 + 1, data)
-        }),
-        stats,
-    );
-    drop(status);
-    let files = writer.finish(stats, warnings);
-    update_output_stats(stats, &files);
-    if opts.manifest {
-        // H-57: the manifest indexes the files that exist; a full disk may
-        // prevent it even when the report itself can still be written.
-        if let Err(error) = write_manifest_with_sync(out_dir, &files, opts.sync) {
-            warnings.push(Warning::new(
-                "OUTPUT_WRITE_FAILED",
-                format!("cannot write SHA256SUMS: {error:#}"),
-            ));
-        }
-    }
-    files
 }
 
 fn allocation_metadata(

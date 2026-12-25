@@ -25,7 +25,7 @@ const STAGE_TIME: Duration = Duration::from_secs(120);
 const HEAD_TIME: Duration = Duration::from_secs(30);
 
 /// Kinds whose index D-156 follows.
-const KINDS: [FileType; 6] = [
+pub(super) const KINDS: [FileType; 6] = [
     FileType::Mp4,
     FileType::Zip,
     FileType::Docx,

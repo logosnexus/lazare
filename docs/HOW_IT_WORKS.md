@@ -253,6 +253,16 @@ name. `--max-output` caps the bytes one scan may write. A panic in one
 candidate's analysis is contained, recorded in `internal_errors[]` and
 reported with `CANDIDATE_PANIC`; the other candidates continue.
 
+A scan first searches the whole image for headers and then carves the
+candidates in the order of their offsets. Whether a file is kept depends only
+on candidates that start before it or at the same offset, so it is settled as
+soon as the carve has passed that offset, and a complete file is written then.
+Two kinds of file wait until the carve is done: truncated ones, so that they
+do not take the room of complete ones under `--max-output`, and those that a
+`--recover` method may still replace by a joined file. A stop or an error
+during the carve therefore keeps the complete files in front of that point,
+and the report lists them.
+
 ## Further reading
 
 - [Technical report](REPORT.md): design, experiments and limits in depth.

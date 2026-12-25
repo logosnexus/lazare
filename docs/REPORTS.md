@@ -48,8 +48,10 @@ A carve of a custom signature (`--signatures`) uses the definition's name in
 place of the type and its extension, for example
 `00042_tar-ustar_0000000000a00000.tar`.
 
-Sequence numbers follow the order on the image. They can have gaps: a file
-left out because of `--max-output` or a stop keeps its number. Names recovered with `--recover metadata` are reported in the JSON report but
+Sequence numbers follow the order on the image; files that only a `--recover`
+method or `--signatures` finds come after the others. The numbers can have
+gaps: a file left out because of `--max-output` or a stop keeps its number.
+Names recovered with `--recover metadata` are reported in the JSON report but
 are never used as output paths.
 
 ## Status and validity
@@ -218,14 +220,18 @@ Common warning codes:
 | `CUSTOM_SIGNATURES_SKIPPED` | `--verified-only` was given with `--signatures`; custom carves are never `verified`, so none was searched for (exit 3). |
 | `CANDIDATE_PANIC` | One candidate's analysis panicked and was contained; the others continued. |
 | `SESSION_RESUMED`, `SESSION_NOT_SAVED` | A saved discovery session was used, or could not be saved. |
-| `INTERRUPTED` | Ctrl-C stopped the run (exit 4 or 130). The message says how many carved files were not written. |
-| `TIME_LIMIT` | `--time-budget` ran out (exit 3). The message says how many carved files were not written. |
+| `INTERRUPTED` | Ctrl-C stopped the run (exit 4 or 130). The message says how many carved files were not written, and how many of those are complete. |
+| `TIME_LIMIT` | `--time-budget` ran out (exit 3). The message gives the same numbers. |
 | `READ_ABORTED` | A read error stopped the run with `--on-read-error abort` (exit 1). |
+| `SCAN_FAILED` | An error ended the scan, or a `--recover` pass after it, when files had been written (exit 1). The report lists exactly those files; the message gives their number and the error. |
+| `OUTPUT_WRITE_FAILED` | A file or the manifest could not be written, for example because the disk is full (exit 3). The step that failed writes no more files; the report lists those that are in place. |
 
 The first Ctrl-C asks the scan to stop cooperatively: the report is written
-with `interrupted: true` (exit 4). Carved files are written after all carving
-is done: a stop before that leaves none, a later one leaves those already
-written, and the warning says how many carved files were not. The
+with `interrupted: true` (exit 4) and lists the files written until then.
+Complete files are written while the carve goes on, truncated ones and those
+that a `--recover` method may still replace at the end; the warning says how
+many carved files were not written. A stop during the header search, the first
+part of a scan, leaves no files. The
 [exit code table](USAGE.md#exit-codes) lists every case.
 
 ## A defensible workflow

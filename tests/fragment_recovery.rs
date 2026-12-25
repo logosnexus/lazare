@@ -3,9 +3,9 @@
 mod common;
 
 use common::{
-    fat32_first_free_offset_spc, fat32_interleaved, fat32_volume_sectors_spc,
-    jpeg_with_cluster_split, pdf_with_cluster_split, png_with_cluster_split, scan_options,
-    MemSource,
+    assert_one_file_per_header, fat32_first_free_offset_spc, fat32_interleaved,
+    fat32_volume_sectors_spc, fat32_with_pieces, jpeg_with_cluster_split, pdf_with_cluster_split,
+    png_with_cluster_split, scan_options, MemSource,
 };
 use lazare::fs;
 use lazare::io::ImageSource;
@@ -239,6 +239,80 @@ fn d798_split_linearized_pdf_is_joined_and_structural() {
         (Validity::Structural, "not_checked:linearization".into())
     );
     assert_eq!(label(&other).0, Validity::Verified);
+}
+
+/// D-805: files are written during the carve, but not one that a join may
+/// still replace: the join gets its number, and no other file is left.
+#[test]
+fn d805_a_join_takes_the_place_of_the_carve_it_replaces() {
+    let whole = corpus_png("png_05_1bit_400x300.png");
+    let jpeg = jpeg_with_cluster_split(CLUSTER);
+    let png = png_with_cluster_split(CLUSTER);
+    let mut damaged = whole[CLUSTER..].to_vec();
+    damaged[1] ^= 1;
+    // Two whole files around two split ones, each with a cluster of zeros
+    // in the middle. The JPEG is "complete" up to its end marker even so. The
+    // last PNG is complete too, but a chunk checksum is wrong; the right
+    // rest of it follows.
+    let image = fat32_with_pieces(
+        8192,
+        8,
+        &[
+            (0, &whole),
+            (10, &jpeg[..CLUSTER]),
+            (12, &jpeg[CLUSTER..]),
+            (20, &png[..CLUSTER]),
+            (22, &png[CLUSTER..]),
+            (30, &whole),
+            (40, &whole[..CLUSTER]),
+            (41, &damaged),
+            (44, &whole[CLUSTER..]),
+        ],
+    );
+    let first = fat32_first_free_offset_spc(8192, 8) as u64;
+    let run = |join: bool, complete_only: bool| {
+        let mut opts = scan_options(vec![FileType::Jpeg, FileType::Png], ScanMode::Auto);
+        opts.min_size = 1;
+        opts.fragment_recovery = join;
+        opts.complete_only = complete_only;
+        opts.validate = ValidationMode::Decode;
+        let (dir, report) = run_bgc(image.clone(), &opts);
+        assert_one_file_per_header(dir.path(), &report);
+        let rows = report.files.iter().map(|f| {
+            let cluster = (f.offset - first) / CLUSTER as u64;
+            (f.seq, cluster, !f.fragments.is_empty())
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let carved = run(false, false);
+    let expected = [
+        (1, 0, false),
+        (2, 10, false),
+        (3, 20, false),
+        (4, 30, false),
+        (5, 40, false),
+    ];
+    assert_eq!(carved, expected);
+    let joined = run(true, false);
+    let expected = [
+        (1, 0, false),
+        (2, 10, true),
+        (3, 20, true),
+        (4, 30, false),
+        (5, 40, true),
+    ];
+    assert_eq!(joined, expected);
+    // The truncated head of the first PNG is not kept, so its join has no
+    // number to take and comes after the others.
+    let added = run(true, true);
+    let expected = [
+        (1, 0, false),
+        (2, 10, true),
+        (3, 30, false),
+        (4, 40, true),
+        (5, 20, true),
+    ];
+    assert_eq!(added, expected);
 }
 
 #[test]

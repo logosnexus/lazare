@@ -7,7 +7,10 @@
 
 mod common;
 
-use common::{fat32_first_free_offset_spc, fat32_with_pieces, scan_options, MemSource};
+use common::{
+    assert_one_file_per_header, fat32_first_free_offset_spc, fat32_with_pieces, scan_options,
+    MemSource,
+};
 use lazare::fs;
 use lazare::io::ImageSource;
 use lazare::scan::{run_scan, ScanContext, ScanInput, ScanMode, ScanOptions, ScanReport};
@@ -59,7 +62,9 @@ fn scan_with(image: Vec<u8>, kind: FileType, tweak: impl FnOnce(&mut ScanOptions
     opts.min_size = 1;
     opts.fragment_recovery = true;
     tweak(&mut opts);
-    run_scan(&input, &opts, &ctx).unwrap()
+    let report = run_scan(&input, &opts, &ctx).unwrap();
+    assert_one_file_per_header(dir.path(), &report);
+    report
 }
 
 /// `file` cut after `cut` clusters: the head, `GAP` zero clusters, then the
@@ -233,6 +238,33 @@ fn d152_sqlite_with_a_missing_cluster_is_not_stitched() {
 }
 
 /// The top-level boxes of an MP4 file: type, start and end.
+/// D-805: a split database is complete by its page count, and a split MP4 by
+/// its boxes, so the carve could write them at once. With `--recover index`
+/// they wait, and the reassembled file takes the place.
+#[test]
+fn d805_a_complete_carve_waits_for_index_reassembly() {
+    for (name, kind, cut) in [
+        ("d137_wal.sqlite", FileType::Sqlite, 8),
+        ("d142_h264.mp4", FileType::Mp4, 10),
+    ] {
+        let file = fixture(name);
+        let image = split_image(&file, cut, 0);
+        let run = |index: bool| {
+            let mut report = scan_with(image.clone(), kind, |opts| {
+                opts.fragment_recovery = false;
+                opts.index_reassembly = index;
+            });
+            assert_eq!(report.files.len(), 1, "{name}: {:#?}", report.files);
+            report.files.remove(0)
+        };
+        let carved = run(false);
+        assert_eq!(carved.status, Status::Complete, "{name}");
+        let joined = run(true);
+        assert_eq!(joined.path, carved.path, "{name}");
+        assert_eq!(joined.sha256, lazare::util::sha256_hex(&file), "{name}");
+    }
+}
+
 fn mp4_boxes(data: &[u8]) -> Vec<([u8; 4], usize, usize)> {
     let mut boxes = Vec::new();
     let mut pos = 0usize;

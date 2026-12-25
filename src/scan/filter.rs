@@ -160,16 +160,19 @@ impl<'a> FileFilter<'a> {
     }
 
     /// Decide the files that start before `next`, the offset of the next
-    /// candidate, or all of them when none is left.
-    pub(super) fn decide(&mut self, next: Option<u64>, stats: &mut ScanStats) {
+    /// candidate, or all of them when none is left. Returns those of them
+    /// that stay.
+    pub(super) fn decide(
+        &mut self,
+        next: Option<u64>,
+        stats: &mut ScanStats,
+    ) -> impl Iterator<Item = &CarvedData> {
         let first = self.keep.len();
         let end = next.map_or(self.files.len(), |next| {
             self.files
                 .partition_point(|file| file.candidate.offset < next)
         });
-        if end <= first {
-            return;
-        }
+        let end = end.max(first);
         self.keep.resize(end, true);
         if self.opts.suppress_nested {
             let mut order: Vec<usize> = (first..end).collect();
@@ -202,6 +205,8 @@ impl<'a> FileFilter<'a> {
                 self.drop_file(index);
             }
         }
+        let decided = self.files.iter().zip(&self.keep).skip(first);
+        decided.filter(|(_, keep)| **keep).map(|(file, _)| &**file)
     }
 
     fn drop_file(&mut self, index: usize) {
@@ -230,13 +235,12 @@ impl<'a> FileFilter<'a> {
         false
     }
 
-    /// Decide what is left and return the files that stay, in image order.
+    /// The files that stay of all that were decided, in image order.
     pub(super) fn finish(
         mut self,
         stats: &mut ScanStats,
         warnings: &mut Vec<Warning>,
     ) -> Vec<CarvedData> {
-        self.decide(None, stats);
         warnings.append(&mut self.warnings);
         warnings.extend(self.around.kept_inside.note());
         count_unverified(self.not_verified, stats, self.opts.verbose);

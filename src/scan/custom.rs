@@ -619,6 +619,7 @@ pub fn fuzz_custom_signatures(text: &str, image: &[u8]) -> usize {
         opts: &opts,
         budget: &budget,
         stop: &stop,
+        signs: &SignsByHead::new(),
     };
     let mut records = HeldCharge::new(&budget);
     let carves = carve_custom(
@@ -702,6 +703,7 @@ mod tests {
             opts: &opts,
             budget: &budget,
             stop: &stop,
+            signs: &SignsByHead::new(),
         };
         let mut records = HeldCharge::new(&budget);
         let carves = carve_custom(

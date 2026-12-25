@@ -383,6 +383,8 @@ impl Warning {
                 | "SPLIT_SEGMENT_GAP"
                 | "UNREADABLE_REGION"
                 | "READ_ABORTED"
+                // D-805: an error ended the scan after files were written.
+                | "SCAN_FAILED"
                 | "CANDIDATE_SKIPPED_UNREADABLE"
                 | "CANDIDATE_SKIPPED_BUDGET"
                 | "SOURCE_CHANGED"
