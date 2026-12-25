@@ -8,6 +8,7 @@
 use lazare::image::{ContainerLimits, E01Image, OnReadError, OpenStopped};
 use lazare::io::ImageSource;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -125,7 +126,7 @@ fn h55_container_limits_reject_oversized_metadata() {
     let chunks = hostile_e01(&dir, "chunks.E01", 1_000_000, 10);
     let limits = ContainerLimits {
         max_sections: 1 << 20,
-        max_bytes: 16 * 1024 * 1024,
+        max_bytes: 2 * 1024 * 1024,
         stop: None,
     };
     let text = open_error(&chunks, &limits);
@@ -145,6 +146,53 @@ fn h55_container_limits_reject_oversized_metadata() {
         text.contains("more than 10 sections"),
         "expected a section-cap error, got: {text}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// D-803: a disk of 1 TB opens under the default `--max-memory`. Its chunk
+/// table was charged 48 bytes per chunk, 1.36 GiB for chunks of 32 KiB, so
+/// `scan` and `info` refused the image. The entries are a hole in the file.
+#[test]
+fn d803_the_table_of_a_1_tb_disk_fits_the_default_memory_limit() {
+    let dir = tmp_dir("terabyte");
+    let sectors = 1_000_000_000_000u64 / u64::from(BPS);
+    let chunks = sectors.div_ceil(u64::from(SPC));
+    let table = (13 + 76 + VOL_LEN) as u64;
+    let done = table + 76 + 24 + 4 * chunks;
+    let mut head = b"EVF\x09\x0d\x0a\xff\x00\x01\x00\x00\x00\x00".to_vec();
+    descriptor(&mut head, b"volume", table, (76 + VOL_LEN) as u64);
+    let mut volume = vec![0u8; VOL_LEN];
+    le32(&mut volume, 8, SPC);
+    le32(&mut volume, 12, BPS);
+    le64(&mut volume, 16, sectors);
+    head.extend_from_slice(&volume);
+    descriptor(&mut head, b"table", done, done - table);
+    let mut header = [0u8; 24];
+    le32(&mut header, 0, u32::try_from(chunks).unwrap());
+    // Every entry is zero, so every chunk starts at the base offset.
+    le64(&mut header, 8, done);
+    head.extend_from_slice(&header);
+    let mut tail = Vec::new();
+    descriptor(&mut tail, b"done", done, 76);
+    let path = dir.join("disk.E01");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(&head).unwrap();
+    file.seek(SeekFrom::Start(done)).unwrap();
+    file.write_all(&tail).unwrap();
+    drop(file);
+
+    let limits = ContainerLimits {
+        max_sections: 1 << 20,
+        max_bytes: 1 << 30,
+        stop: None,
+    };
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let image = E01Image::open_with_limits(&path, OnReadError::ZeroFill, log, &limits)
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(image.len(), 1_000_000_000_000);
+    // What is left of the limit is for the scan itself.
+    let held = image.retained_bytes(4);
+    assert!(held < 256 << 20, "the open image holds {held} bytes");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -48,6 +48,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The intact entries behind it were then dropped as if they were part of the
   repaired file. They are now written as an archive of their own, and the
   damaged part as it is in the image.
+- **Large E01 images need far less memory.** The chunk table took 40 bytes per
+  chunk, and more while the image was opened. It now takes 4: a default scan
+  of a 512 GB disk image peaks at 273 MiB instead of 1.6 GiB.
+- **E01 images over 683 GiB open with the default limits.** The table was
+  counted as 48 bytes per chunk, so a 1 TB disk was refused with "E01 chunk
+  table needs …" unless `--max-memory` was raised. The default now allows
+  about 8 TB with 32 KiB chunks. When the limit is too low, the message names
+  the memory that the whole image needs.
 - **A stopped run says what it did not write.** Carved files are written at
   the end of a run, so a Ctrl-C or `--time-budget` before that leaves none of
   them, while the exit code table said that the files already written are

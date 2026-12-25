@@ -1439,10 +1439,10 @@ Reporting both avoids misjudging tools that append padding bytes. However, usabl
    retained carved outputs and fragment-recovery stitch buffers; it is not a total
    process-RSS allocator cap. The per-thread inflate buffers (at most 1 MiB
    each), JPEG/PDF decoder internals and allocator/page-table overhead are not
-   fully charged or instrumented. The E01 chunk table (about 48 bytes per
-   chunk) is outside the concurrent-buffer pool but is checked against
-   `--max-memory` when the image opens, so a very large acquisition
-   needs a larger `--max-memory`.
+   fully charged or instrumented. The E01 chunk table (4 bytes per chunk,
+   about 116 MiB for a 1 TB disk in 32 KiB chunks) is outside the
+   concurrent-buffer pool but is checked against `--max-memory` when the
+   image opens, so a very large acquisition needs a larger `--max-memory`.
    A `--repair` whose rebuilt file would exceed `--max-memory` is declined, not
    the file: it is carved unrepaired with `repair attempted, not validated` and
    a `repair reason:` note.

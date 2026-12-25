@@ -60,6 +60,18 @@ fn chunk_bytes(index: usize, len: usize) -> Vec<u8> {
 }
 
 fn build_e01(dir: &Path, name: &str, payloads: &[Vec<u8>], compressed: bool) -> PathBuf {
+    let order: Vec<usize> = (0..payloads.len()).collect();
+    build_e01_stored(dir, name, payloads, compressed, &order)
+}
+
+/// [`build_e01`] with the chunks stored in the given `order`.
+fn build_e01_stored(
+    dir: &Path,
+    name: &str,
+    payloads: &[Vec<u8>],
+    compressed: bool,
+    order: &[usize],
+) -> PathBuf {
     let path = dir.join(name);
     let total: usize = payloads.iter().map(Vec::len).sum();
     assert_eq!(
@@ -86,9 +98,10 @@ fn build_e01(dir: &Path, name: &str, payloads: &[Vec<u8>], compressed: bool) -> 
 
     let sectors_desc = descriptor(&mut out, "sectors");
     let sectors_data = out.len();
-    let mut offsets = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        offsets.push(out.len() as u32);
+    let mut offsets = vec![0u32; payloads.len()];
+    for &index in order {
+        let payload = &payloads[index];
+        offsets[index] = out.len() as u32;
         if compressed {
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
             encoder.write_all(payload).unwrap();
@@ -286,6 +299,30 @@ fn stored_chunks_read_payload_and_checksum_once() {
         (16 * (CHUNK + 4)) as u64,
         "each stored chunk is one payload+checksum read"
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// D-803: a table may list its chunks in another order than they are stored.
+/// Each chunk still ends where the next one in the file starts.
+#[test]
+fn d803_chunks_stored_out_of_order_are_read_exactly() {
+    let dir = tmp_dir("order");
+    let payloads = full_chunks(16, CHUNK);
+    let order: Vec<usize> = (0..16).map(|i| (i * 7 + 3) % 16).collect();
+    let mut sizes = Vec::new();
+    for (name, compressed) in [("stored.E01", false), ("deflated.E01", true)] {
+        let straight = build_e01(&dir, &format!("straight-{name}"), &payloads, compressed);
+        let mixed = build_e01_stored(&dir, name, &payloads, compressed, &order);
+        for path in [straight, mixed] {
+            let image = E01Image::open(&path).expect("open E01 fixture");
+            let mut buf = vec![0u8; 16 * CHUNK];
+            assert_eq!(image.read_at(0, &mut buf).expect("read"), buf.len());
+            assert!(buf == payloads.concat(), "{}", path.display());
+            sizes.push(image.container_read_bytes());
+        }
+    }
+    assert_eq!(sizes[0], (16 * (CHUNK + 4)) as u64);
+    assert_eq!((sizes[0], sizes[2]), (sizes[1], sizes[3]));
     fs::remove_dir_all(&dir).unwrap();
 }
 

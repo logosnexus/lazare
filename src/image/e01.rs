@@ -43,44 +43,69 @@ const MAX_EWF_CHUNK: u64 = 64 * 1024 * 1024;
 /// library default, `ContainerLimits::max_bytes == 0`). 2^26 chunks x 32 KiB is
 /// a 2 TiB logical acquisition. With a byte budget the budget is the limit
 /// (D-118, L4): the CLI always passes `--max-memory`, so a larger acquisition
-/// opens once the user allows ~48 B of metadata per chunk.
+/// opens once the user allows 4 bytes per chunk (D-803).
 const MAX_EWF_CHUNKS: u64 = 1 << 26;
+/// The bit of a table entry that says its chunk is compressed.
+const COMPRESSED: u32 = 0x8000_0000;
 
-/// H-55: resident metadata estimated per chunk: the `ChunkRef` plus the
-/// sorted `starts` copy built while assigning stored lengths.
-fn chunk_table_bytes(chunks: u64) -> u64 {
-    chunks.saturating_mul((size_of::<ChunkRef>() + size_of::<u64>()) as u64)
+/// H-55/D-118: the memory of the chunk index, charged before each part of it
+/// is allocated. A table's entries must physically exist in the segment (the
+/// caller checks the range), so a table can never claim more chunks than the
+/// file can hold and the byte budget bounds the index exactly; the absolute
+/// cap only guards a caller with no budget.
+struct IndexBudget<'a> {
+    limits: &'a ContainerLimits,
+    /// Bytes charged so far.
+    held: u64,
+    /// Chunks in the tables charged so far.
+    chunks: u64,
+    /// Chunks the image declares, once its geometry is known.
+    declared: u64,
 }
 
-/// H-55/D-118: a table's entries must physically exist in the segment (the
-/// caller checks the range before reserving), so the table can never claim
-/// more chunks than the file can hold. The byte budget therefore bounds the
-/// metadata exactly; the absolute cap only guards a caller with no budget.
-fn check_chunk_budget(projected: u64, limits: &ContainerLimits) -> Result<()> {
-    if limits.max_bytes == 0 {
-        if projected > MAX_EWF_CHUNKS {
+impl<'a> IndexBudget<'a> {
+    fn new(limits: &'a ContainerLimits) -> Self {
+        Self {
+            limits,
+            held: 0,
+            chunks: 0,
+            declared: 0,
+        }
+    }
+
+    fn add_table(&mut self, count: usize) -> Result<()> {
+        self.chunks = self.chunks.saturating_add(count as u64);
+        if self.limits.max_bytes == 0 && self.chunks > MAX_EWF_CHUNKS {
             bail!(
-                "E01 declares {projected} chunks (limit {MAX_EWF_CHUNKS} when no byte budget is set)"
+                "E01 declares {} chunks (limit {MAX_EWF_CHUNKS} when no byte budget is set)",
+                self.chunks
             );
         }
-        return Ok(());
+        let entries = (count as u64).saturating_mul(size_of::<u32>() as u64);
+        self.add(entries.saturating_add(size_of::<ChunkTable>() as u64))
     }
-    let bytes = chunk_table_bytes(projected);
-    if bytes > limits.max_bytes {
-        bail!(
-            "E01 chunk table needs {} (> --max-memory {})",
-            human_size(bytes),
-            human_size(limits.max_bytes)
-        );
+
+    fn add(&mut self, bytes: u64) -> Result<()> {
+        self.held = self.held.saturating_add(bytes);
+        if self.limits.max_bytes != 0 && self.held > self.limits.max_bytes {
+            // Name what the whole image needs, not what was read so far.
+            let whole = self.declared.saturating_mul(size_of::<u32>() as u64);
+            bail!(
+                "E01 chunk table needs {} (> --max-memory {})",
+                human_size(self.held.max(whole)),
+                human_size(self.limits.max_bytes)
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn open_stopped(limits: &ContainerLimits) -> bool {
     limits.stop.as_ref().is_some_and(|stop| stop())
 }
 
-#[derive(Debug, Clone)]
+/// Where one chunk is stored, as [`ChunkIndex::get`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ChunkRef {
     segment: usize,
     offset: u64,
@@ -91,6 +116,203 @@ struct ChunkRef {
     /// section data). Compressed chunks are inflated inside this bound; stored
     /// chunks read payload + Adler-32 trailer without touching the next chunk.
     stored_len: u64,
+}
+
+/// D-803: the chunk tables of the set, kept as the files store them: 4 bytes
+/// per chunk, each table in a buffer of its own that is never copied. What an
+/// entry does not say (its segment, the base offset, where the stored bytes
+/// end) is looked up when the chunk is read.
+#[derive(Default)]
+struct ChunkIndex {
+    tables: Vec<ChunkTable>,
+    /// One for each segment file, in the order of the set.
+    segments: Vec<SegmentMap>,
+    /// Chunks in all tables.
+    chunks: usize,
+    /// Bytes held, as charged by [`IndexBudget`].
+    bytes: u64,
+}
+
+struct ChunkTable {
+    /// Logical index of the first chunk.
+    first: usize,
+    segment: usize,
+    /// What the offset of every entry is relative to.
+    base: u64,
+    /// Little-endian `u32` entries: an offset, and the [`COMPRESSED`] bit.
+    entries: Vec<u8>,
+    /// The first chunk start behind this table's last one, in a segment that
+    /// lists its chunks in ascending order.
+    next_start: Option<u64>,
+}
+
+struct SegmentMap {
+    /// Where the section descriptors start, ascending.
+    boundaries: Vec<u64>,
+    /// Every chunk start, ascending, when the tables have another order.
+    starts: Option<Vec<u64>>,
+    file_len: u64,
+}
+
+impl ChunkTable {
+    fn entries(&self) -> &[[u8; 4]] {
+        self.entries.as_chunks().0
+    }
+
+    /// The offset of an entry; [`SegmentTables::push`] checked that it lies
+    /// inside the file.
+    fn offset(&self, entry: [u8; 4]) -> u64 {
+        let relative = u32::from_le_bytes(entry) & !COMPRESSED;
+        self.base.saturating_add(u64::from(relative))
+    }
+
+    /// The first chunk start behind `offset`, from entry `from` on, in a table
+    /// in ascending order.
+    fn first_behind(&self, offset: u64, from: usize) -> Option<u64> {
+        let rest = self.entries().get(from..)?;
+        let at = rest.partition_point(|entry| self.offset(*entry) <= offset);
+        rest.get(at).map(|entry| self.offset(*entry))
+    }
+}
+
+impl ChunkIndex {
+    /// Append the tables of the next segment file.
+    fn push_segment(&mut self, (tables, map): (Vec<ChunkTable>, SegmentMap)) {
+        for mut table in tables {
+            table.first = self.chunks;
+            table.segment = self.segments.len();
+            self.chunks = self.chunks.saturating_add(table.entries().len());
+            self.tables.push(table);
+        }
+        self.segments.push(map);
+    }
+
+    fn get(&self, index: usize) -> Option<ChunkRef> {
+        let at = self.tables.partition_point(|table| table.first <= index);
+        let table = self.tables.get(at.checked_sub(1)?)?;
+        let within = index.checked_sub(table.first)?;
+        let entry = *table.entries().get(within)?;
+        let offset = table.offset(entry);
+        let segment = self.segments.get(table.segment)?;
+        let behind = |sorted: &[u64]| {
+            let at = sorted.partition_point(|start| *start <= offset);
+            sorted.get(at).copied()
+        };
+        let next_chunk = match &segment.starts {
+            Some(starts) => behind(starts),
+            None => table
+                .first_behind(offset, within.saturating_add(1))
+                .or(table.next_start),
+        };
+        // H-49: the next chunk start (or, for the final chunk, the next
+        // section descriptor) bounds the stored extent. This is `e01raw.py`'s
+        // `entries[i + 1]` / `sectors_end` rule and also works for segment
+        // layouts without a `sectors` section, where the chunk blob is
+        // followed directly by the table descriptor.
+        let end = next_chunk
+            .into_iter()
+            .chain(behind(&segment.boundaries))
+            .min()
+            .unwrap_or(segment.file_len);
+        Some(ChunkRef {
+            segment: table.segment,
+            offset,
+            compressed: u32::from_le_bytes(entry) & COMPRESSED != 0,
+            index,
+            stored_len: end.saturating_sub(offset),
+        })
+    }
+}
+
+/// The tables of one segment while its sections are read.
+#[derive(Default)]
+struct SegmentTables {
+    tables: Vec<ChunkTable>,
+    /// The start of the last chunk added.
+    last_start: u64,
+    /// Some chunk starts before the one listed in front of it.
+    unordered: bool,
+}
+
+impl SegmentTables {
+    /// Add one table, whose `entries` are relative to `base`.
+    fn push(
+        &mut self,
+        base: u64,
+        entries: Vec<u8>,
+        file_len: u64,
+        limits: &ContainerLimits,
+    ) -> Result<()> {
+        let table = ChunkTable {
+            first: 0, // set, with the segment, when the set is put together
+            segment: 0,
+            base,
+            entries,
+            next_start: None,
+        };
+        for (i, entry) in table.entries().iter().enumerate() {
+            if i % 4096 == 0 && open_stopped(limits) {
+                return Err(OpenStopped.into());
+            }
+            let relative = u32::from_le_bytes(*entry) & !COMPRESSED;
+            let offset = base
+                .checked_add(u64::from(relative))
+                .context("EWF chunk offset overflow")?;
+            if offset >= file_len {
+                bail!("EWF chunk offset {offset} lies past the segment end");
+            }
+            self.unordered |= offset < self.last_start;
+            self.last_start = offset;
+        }
+        self.tables.push(table);
+        Ok(())
+    }
+
+    /// Work out where the last chunk of each table can end at the latest.
+    fn finish(
+        mut self,
+        mut boundaries: Vec<u64>,
+        file_len: u64,
+        budget: &mut IndexBudget<'_>,
+    ) -> Result<(Vec<ChunkTable>, SegmentMap)> {
+        budget.add((boundaries.len() as u64).saturating_mul(size_of::<u64>() as u64))?;
+        boundaries.sort_unstable();
+        let mut starts = None;
+        if self.unordered {
+            let chunks: usize = self.tables.iter().map(|table| table.entries().len()).sum();
+            budget.add((chunks as u64).saturating_mul(size_of::<u64>() as u64))?;
+            let mut sorted = Vec::new();
+            sorted
+                .try_reserve_exact(chunks)
+                .map_err(|_| anyhow!("cannot reserve E01 chunk table"))?;
+            for table in &self.tables {
+                sorted.extend(table.entries().iter().map(|entry| table.offset(*entry)));
+            }
+            sorted.sort_unstable();
+            sorted.dedup();
+            starts = Some(sorted);
+        } else {
+            for at in (1..self.tables.len()).rev() {
+                let last = self.tables.get(at - 1).and_then(|table| {
+                    let entry = table.entries().last()?;
+                    Some(table.offset(*entry))
+                });
+                let next = self
+                    .tables
+                    .get(at)
+                    .and_then(|table| table.first_behind(last?, 0).or(table.next_start));
+                if let Some(table) = self.tables.get_mut(at - 1) {
+                    table.next_start = next;
+                }
+            }
+        }
+        let map = SegmentMap {
+            boundaries,
+            starts,
+            file_len,
+        };
+        Ok((self.tables, map))
+    }
 }
 
 struct Cache {
@@ -203,7 +425,7 @@ pub struct E01Image {
     /// D-140: opened on demand; see [`SegmentFiles`].
     files: SegmentFiles,
     paths: Vec<PathBuf>,
-    chunks: Vec<ChunkRef>,
+    index: ChunkIndex,
     chunk_size: usize,
     len: u64,
     cache: Mutex<Cache>,
@@ -409,7 +631,7 @@ impl E01Image {
     ) -> Result<Self> {
         let mut set = segment_paths(path)?;
         let mut opened = Vec::with_capacity(set.paths.len());
-        let mut total_chunks = 0u64;
+        let mut budget = IndexBudget::new(limits);
 
         // D-140: each segment is opened, parsed and closed again; reads open
         // segments on demand through `SegmentFiles`, so a set of thousands of
@@ -432,9 +654,7 @@ impl E01Image {
                 bail!("'{}' has an unsupported EWF header", p.display());
             }
             let number = u32::from(le_u16(&header, 9, "EWF segment number")?);
-            let info = parse_sections(&file, index, limits)?;
-            total_chunks = total_chunks.saturating_add(info.chunks.len() as u64);
-            check_chunk_budget(total_chunks, limits)?;
+            let info = parse_sections(&file, &mut budget)?;
             opened.push(OpenedSegment {
                 number,
                 index,
@@ -448,21 +668,20 @@ impl E01Image {
 
         let mut paths = Vec::with_capacity(opened.len());
         let mut lens = Vec::with_capacity(opened.len());
-        let mut chunks = Vec::new();
+        let mut index = ChunkIndex {
+            bytes: budget.held,
+            ..ChunkIndex::default()
+        };
         let mut chunk_size = 0usize;
         let mut len = 0u64;
         let mut stored = StoredHashes::default();
-        for (segment, item) in opened.into_iter().enumerate() {
+        for item in opened {
             let OpenedSegment {
                 path,
                 len: file_len,
                 info,
                 ..
             } = item;
-            let mut seg_chunks = info.chunks;
-            for chunk in &mut seg_chunks {
-                chunk.segment = segment;
-            }
             if info.chunk_size != 0 {
                 if chunk_size != 0 && chunk_size != info.chunk_size {
                     bail!("EWF segments disagree on chunk size");
@@ -478,7 +697,7 @@ impl E01Image {
             stored.absorb(info.stored);
             paths.push(path);
             lens.push(file_len);
-            chunks.extend(seg_chunks);
+            index.push_segment(info.tables);
         }
 
         if chunk_size == 0 {
@@ -490,21 +709,18 @@ impl E01Image {
         if len == 0 {
             bail!("EWF image does not declare a media size");
         }
-        for (index, chunk) in chunks.iter_mut().enumerate() {
-            chunk.index = index;
-        }
         let expected = len.div_ceil(chunk_size as u64) as usize;
-        if chunks.len() < expected {
+        if index.chunks < expected {
             bail!(
                 "EWF image declares {} chunks but only {} table entries were found",
                 expected,
-                chunks.len()
+                index.chunks
             );
         }
-        if chunks.len() > expected {
+        if index.chunks > expected {
             bail!(
                 "EWF image declares {expected} chunks but its tables contain {} entries",
-                chunks.len()
+                index.chunks
             );
         }
 
@@ -520,7 +736,7 @@ impl E01Image {
         Ok(Self {
             files: SegmentFiles::new(paths.clone(), lens),
             paths,
-            chunks,
+            index,
             chunk_size,
             len,
             cache: Mutex::new(Cache::default()),
@@ -594,10 +810,10 @@ impl E01Image {
         let _loading = LoadingChunk { image: self, index };
 
         let reference = self
-            .chunks
+            .index
             .get(index)
             .with_context(|| format!("EWF chunk {index} is missing"))?;
-        let bytes = self.load_chunk(reference)?;
+        let bytes = self.load_chunk(&reference)?;
         let data = Arc::new(bytes);
 
         let mut cache = self.cache.lock().map_err(|_| poisoned())?;
@@ -834,11 +1050,12 @@ impl ImageSource for E01Image {
     /// D-307: the chunk table, and for each concurrent reader the chunk it
     /// decodes before the cache takes it, the inflater and its input.
     fn retained_bytes(&self, readers: usize) -> u64 {
-        let table = (self.chunks.capacity() * std::mem::size_of::<ChunkRef>()) as u64;
         let per_reader = (self.chunk_size as u64)
             .saturating_add(INFLATE_INPUT_CAP as u64)
             .saturating_add(INFLATE_STATE_BYTES);
-        table.saturating_add(per_reader.saturating_mul(readers as u64))
+        self.index
+            .bytes
+            .saturating_add(per_reader.saturating_mul(readers as u64))
     }
 
     fn cache_bytes(&self) -> u64 {
@@ -1021,7 +1238,7 @@ fn inflate_windows(
 
 /// What one segment file contributes to the set.
 struct SegmentInfo {
-    chunks: Vec<ChunkRef>,
+    tables: (Vec<ChunkTable>, SegmentMap),
     chunk_size: usize,
     media_len: u64,
     /// D-140: the set identifier (GUID) of the `volume`/`data` section, when
@@ -1245,7 +1462,7 @@ fn check_entries(
     let (offsets, _) = entries.as_chunks::<4>();
     let first_chunk = offsets
         .iter()
-        .map(|raw| u64::from(u32::from_le_bytes(*raw) & 0x7fff_ffff))
+        .map(|raw| u64::from(u32::from_le_bytes(*raw) & !COMPRESSED))
         .min()
         .and_then(|relative| base.checked_add(relative));
     if first_chunk == entries_offset.checked_add(entries.len() as u64) {
@@ -1285,10 +1502,11 @@ fn check_error2(
     check_entries_adler(file, &array, runs, section_end, seen)
 }
 
-fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> Result<SegmentInfo> {
+fn parse_sections(file: &RawFile, budget: &mut IndexBudget<'_>) -> Result<SegmentInfo> {
+    let limits = budget.limits;
     let file_len = file.len();
     let mut pos = 13u64;
-    let mut chunks = Vec::new();
+    let mut tables = SegmentTables::default();
     let mut geometry = Geometry::default();
     let mut boundaries = Vec::new();
     let mut end = SegmentEnd::Unknown;
@@ -1321,6 +1539,8 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
 
         if matches!(kind.as_str(), "volume" | "data" | "disk") {
             geometry.absorb(file, data_offset, size, &mut seen)?;
+            let declared = geometry.media_len.checked_div(geometry.chunk_size as u64);
+            budget.declared = budget.declared.max(declared.unwrap_or(0));
         }
         if kind == "error2" {
             check_error2(file, data_offset, section_end, &mut seen)?;
@@ -1344,7 +1564,7 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
                     .checked_add(24)
                     .context("EWF table offset overflow")?;
                 let entries_len = count.checked_mul(4).context("EWF table size overflow")?;
-                check_chunk_budget((chunks.len() as u64).saturating_add(count as u64), limits)?;
+                budget.add_table(count)?;
                 if entries_at
                     .checked_add(entries_len as u64)
                     .context("EWF table range overflow")?
@@ -1352,32 +1572,9 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
                 {
                     bail!("EWF table lies past the end of the segment");
                 }
-                chunks
-                    .try_reserve_exact(count)
-                    .map_err(|_| anyhow!("cannot reserve E01 chunk table"))?;
                 let entries = read_vec_at(file, entries_at, entries_len)?;
                 check_entries(file, &entries, (entries_at, base), section_end, &mut seen)?;
-                for i in 0..count {
-                    if i % 4096 == 0 && open_stopped(limits) {
-                        return Err(OpenStopped.into());
-                    }
-                    let raw = le_u32(&entries, i * 4, "EWF table entry")?;
-                    let compressed = (raw & 0x8000_0000) != 0;
-                    let relative = u64::from(raw & 0x7fff_ffff);
-                    let offset = base
-                        .checked_add(relative)
-                        .context("EWF chunk offset overflow")?;
-                    if offset >= file_len {
-                        bail!("EWF chunk offset {offset} lies past the segment end");
-                    }
-                    chunks.push(ChunkRef {
-                        segment,
-                        offset,
-                        compressed,
-                        index: 0, // assigned after all segments are merged
-                        stored_len: 0,
-                    });
-                }
+                tables.push(base, entries, file_len, limits)?;
             }
         }
 
@@ -1398,46 +1595,18 @@ fn parse_sections(file: &RawFile, segment: usize, limits: &ContainerLimits) -> R
         pos = next;
     }
 
-    if chunks.is_empty() {
+    if tables.tables.is_empty() {
         bail!("EWF segment contains no data table");
     }
     seen.finish()?;
-    assign_stored_lengths(&mut chunks, &mut boundaries, file_len);
     Ok(SegmentInfo {
-        chunks,
+        tables: tables.finish(boundaries, file_len, budget)?,
         chunk_size: geometry.chunk_size,
         media_len: geometry.media_len,
         set_id: geometry.set_id,
         end,
         stored,
     })
-}
-
-/// H-49: the next chunk start (or, for the final chunk, the next section
-/// descriptor) bounds the stored extent. This is `e01raw.py`'s
-/// `entries[i + 1]` / `sectors_end` rule and also works for segment layouts
-/// without a `sectors` section, where the chunk blob is followed directly by
-/// the table descriptor.
-fn assign_stored_lengths(chunks: &mut [ChunkRef], boundaries: &mut [u64], file_len: u64) {
-    let mut starts: Vec<u64> = chunks.iter().map(|chunk| chunk.offset).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    boundaries.sort_unstable();
-    for chunk in chunks.iter_mut() {
-        let next_start = starts.partition_point(|start| *start <= chunk.offset);
-        let end = starts
-            .get(next_start)
-            .copied()
-            .into_iter()
-            .chain(
-                boundaries
-                    .get(boundaries.partition_point(|boundary| *boundary <= chunk.offset))
-                    .copied(),
-            )
-            .min()
-            .unwrap_or(file_len);
-        chunk.stored_len = end.saturating_sub(chunk.offset);
-    }
 }
 
 fn section_name(raw: &[u8]) -> String {
@@ -1980,11 +2149,19 @@ mod tests {
         }
     }
 
+    /// Charge one table of `chunks` entries under `limits`.
+    fn charge(chunks: u64, limits: &ContainerLimits) -> Result<u64> {
+        let mut budget = IndexBudget::new(limits);
+        budget.declared = chunks;
+        budget.add_table(usize::try_from(chunks)?)?;
+        Ok(budget.held)
+    }
+
     #[test]
     fn d118_without_a_byte_budget_the_absolute_chunk_cap_applies() {
         let limits = limits_with(0);
-        assert!(check_chunk_budget(MAX_EWF_CHUNKS, &limits).is_ok());
-        let Err(error) = check_chunk_budget(MAX_EWF_CHUNKS + 1, &limits) else {
+        assert!(charge(MAX_EWF_CHUNKS, &limits).is_ok());
+        let Err(error) = charge(MAX_EWF_CHUNKS + 1, &limits) else {
             panic!("the absolute cap must reject {} chunks", MAX_EWF_CHUNKS + 1);
         };
         assert!(error.to_string().contains("no byte budget"), "{error}");
@@ -1992,25 +2169,108 @@ mod tests {
 
     #[test]
     fn d118_a_byte_budget_not_the_absolute_cap_limits_a_large_acquisition() {
-        // 70M chunks (a 2.1 TiB acquisition at 32 KiB) is rejected by the
+        // 300M chunks (a 9 TiB acquisition at 32 KiB) are rejected by the
         // default 1 GiB budget, naming the need and the limit...
-        let chunks = MAX_EWF_CHUNKS + 3_000_000;
+        let chunks = 300_000_000;
         let default_budget = limits_with(1 << 30);
-        let Err(error) = check_chunk_budget(chunks, &default_budget) else {
+        let Err(error) = charge(chunks, &default_budget) else {
             panic!("the default 1 GiB budget must reject {chunks} chunks");
         };
         let message = error.to_string();
         assert!(
-            message.contains("chunk table needs") && message.contains("--max-memory"),
+            message.contains("chunk table needs 1.12 GiB") && message.contains("--max-memory"),
             "{message}"
         );
-        // ...and opens once the operator grants the metadata it needs.
-        let needed = chunk_table_bytes(chunks);
-        assert!(check_chunk_budget(chunks, &limits_with(needed)).is_ok());
-        assert!(check_chunk_budget(chunks, &limits_with(needed - 1)).is_err());
-        // A 4 TB acquisition (131M chunks at 32 KiB) needs about 6 GiB.
+        // ...and open once the operator grants the metadata they need.
+        let needed = charge(chunks, &limits_with(u64::MAX)).unwrap_or_default();
+        assert!(charge(chunks, &limits_with(needed)).is_ok());
+        assert!(charge(chunks, &limits_with(needed - 1)).is_err());
+        // D-803: a 4 TB acquisition (122M chunks at 32 KiB) fits the default.
         let four_tb = 4_000_000_000_000u64 / (32 * 1024);
-        assert!(check_chunk_budget(four_tb, &limits_with(8 << 30)).is_ok());
+        assert!(charge(four_tb, &default_budget).is_ok());
+    }
+
+    /// D-803: the error names what the whole image needs, also when it comes
+    /// at the first of many tables.
+    #[test]
+    fn d803_the_budget_error_counts_the_tables_not_read_yet() {
+        let limits = limits_with(1 << 20);
+        let mut budget = IndexBudget::new(&limits);
+        budget.declared = 30_517_579;
+        let mut tables = 0u32;
+        let error = loop {
+            match budget.add_table(16_375) {
+                Ok(()) => tables += 1,
+                Err(error) => break error.to_string(),
+            }
+        };
+        assert_eq!(tables, 15);
+        assert!(error.contains("needs 116 MiB"), "{error}");
+    }
+
+    /// D-803: a chunk ends at the next chunk start or section descriptor of
+    /// its segment, however the tables split and order the chunks. Compared
+    /// with that definition on seeded segments.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)] // fixture values
+    fn d803_chunk_extents_match_their_definition() {
+        const FILE_LEN: u64 = 50_000;
+        let limits = limits_with(0);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut unordered = 0;
+        for case in 0..600 {
+            let mut index = ChunkIndex::default();
+            let mut want = Vec::new();
+            for segment in 0..1 + next(3) {
+                // Small ranges make equal starts common.
+                let span = [30, 500, FILE_LEN - 200][next(3) as usize];
+                let boundaries: Vec<u64> = (0..1 + next(12)).map(|_| next(span + 100)).collect();
+                let mut starts: Vec<u64> = (0..1 + next(60)).map(|_| next(span)).collect();
+                if case % 3 != 0 {
+                    starts.sort_unstable();
+                }
+                if case % 3 == 1 {
+                    let last = starts.len() - 1;
+                    starts.swap(0, last);
+                }
+                let mut tables = SegmentTables::default();
+                let mut left = starts.as_slice();
+                while !left.is_empty() {
+                    let (table, rest) = left.split_at(1 + next(left.len() as u64) as usize);
+                    left = rest;
+                    let base = next(1 + table.iter().min().unwrap());
+                    let mut entries = Vec::new();
+                    for start in table {
+                        let flag = next(2) == 1;
+                        let end = starts.iter().chain(&boundaries).filter(|at| *at > start);
+                        want.push(ChunkRef {
+                            segment: segment as usize,
+                            offset: *start,
+                            compressed: flag,
+                            index: want.len(),
+                            stored_len: end.min().unwrap_or(&FILE_LEN) - start,
+                        });
+                        let entry = (start - base) as u32 | if flag { COMPRESSED } else { 0 };
+                        entries.extend_from_slice(&entry.to_le_bytes());
+                    }
+                    tables.push(base, entries, FILE_LEN, &limits).unwrap();
+                }
+                unordered += u32::from(tables.unordered);
+                let mut budget = IndexBudget::new(&limits);
+                index.push_segment(tables.finish(boundaries, FILE_LEN, &mut budget).unwrap());
+            }
+            for (at, chunk) in want.iter().enumerate() {
+                assert_eq!(index.get(at).as_ref(), Some(chunk), "case {case}");
+            }
+            assert_eq!(index.get(want.len()), None);
+        }
+        assert!((400..1100).contains(&unordered), "{unordered}");
     }
 
     #[test]

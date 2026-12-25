@@ -10166,3 +10166,36 @@ the last ones. Numbering in writing order would have no gaps, but the same
 file would change its name with the limit.
 
 Tests: `work_budgets::d802_*`, `metadata::d802_*`.
+
+## D-803. The E01 chunk tables are kept as the file stores them (2026-12-24)
+
+Opening an E01 turned each table entry into a 40-byte record and copied the
+records of all segments into one list. A 512 GB disk (15.6 million chunks)
+held 596 MiB for it and peaked at 912 MiB before anything was read; a default
+scan of it peaked at 1.6 GiB. The list was charged at 48 bytes per chunk
+against `--max-memory`, so images over about 683 GiB were refused by default.
+
+The reader now keeps each table's entries in the buffer they were read into,
+4 bytes per chunk, and never copies them. The rest of a record is looked up
+when the chunk is read: the table and its base offset by binary search, and
+the end of the stored bytes (H-49) from the next entry or the next section
+descriptor. A segment whose tables do not list the chunks in the order they
+are stored also keeps a sorted list of the chunk starts, 8 bytes per chunk,
+which is what every segment needed while it was opened before.
+
+The budget is charged for exactly what is held: the entries, the table and
+section lists, the sorted starts. The error names what the whole image needs,
+from its declared size, not what was read until then. Without a byte budget
+the cap of 2^26 chunks stays (D-118).
+
+The plan was a 16-byte record with the length worked out in advance. The
+stored form is a quarter of that, needs no pass over all chunks, and a lookup
+costs about 30 steps, far less than reading and checking a 32 KiB chunk.
+
+Measured on the 512 GB image: opening it peaks at 85 MiB instead of 912 MiB
+and takes 0.55 s instead of 2.6 s, and a default scan peaks at 273 MiB
+instead of 1.6 GiB. A 1 TB disk needs 116 MiB, and the default limit allows
+about 8 TB. Tests: `e01_hostile::d803_*` (the table of a 1 TB
+disk), `e01_exact_reads::d803_*`, and the unit tests `e01::tests::d803_*`,
+which compare every looked-up chunk with the definition of its extent on 600
+seeded segment sets, ordered and not, with equal starts.
