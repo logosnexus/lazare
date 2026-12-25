@@ -10369,3 +10369,44 @@ message now names the volume (or the entry) and the reason; for a volume it
 used to be one more in the count.
 
 Tests: `metadata::d809_*`.
+
+## D-810. Fragment recovery reads what a head can reach (2026-12-25)
+
+With `--recover metadata,fragments` the 26 GB image always ended at
+`--fragment-time-limit` (5 s), so two machines could give two results. A limit
+of ten minutes did not help: more than 87 GB were read and the stage was not
+done.
+
+There were 48 heads, in 44 free extents of 8 KiB (median). Three things cost
+the time:
+
+- The gap flags (H-39: is a cluster filler, does a file start there) were
+  computed per extent, but from the start of the volume to the end of the
+  extent: up to 6.5 million reads for one head that can reach two clusters.
+- Footers were searched in all free space up to `2 * --max-size` behind a head,
+  although a tail has to lie in the head's own extent and the joined file may
+  not exceed `--max-size`.
+- Every tail position was visited once per footer behind it.
+
+Now one window of flags moves along with the heads, which come in image order.
+It holds one byte per cluster, from the head to the last footer it can use, and
+no cluster is read twice. The footer search ends with the extent. A tail is
+visited once: joins with the same cut and tail rank in the order of their
+footers, so only the first ones behind a tail matter. The pool keeps 32 joins,
+as many as a head may try, instead of 1,024.
+
+This replaces the caches of D-143 and D-144 for whole extents and blocks. With
+no memory for the flags of a head they are unknown, as before.
+
+The set of joins and their order do not change. The former code ran next to the
+new one on 60,000 random layouts (clusters, extents, footers, declared lengths,
+limits): the first 32 joins, or all if fewer, were the same each time. The 36
+benchmark images give the same reports and files with two sets of options that
+join fragments. `d810_the_enumeration_gives_the_best_of_all_joins` keeps the
+rules as a plain list to compare with.
+
+Measured from a saved header search with the default limits, none of which was
+reached: the 26 GB image 3.8 s, a 476 GB image with 153 heads 5.6 s, an 80 GB
+VMDK with one head 14 s. Before, the stage alone had not ended after ten
+minutes on the first and after two on the second, and the third took 99 s with
+the time limit raised.

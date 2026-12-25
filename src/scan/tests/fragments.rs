@@ -69,80 +69,59 @@ fn cached_tail_probe_matches_uncached_probe() {
     }
     data[at(4)..at(4) + 8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
     data[at(5)..at(5) + 5].copy_from_slice(b"%PDF-");
+    data.extend_from_slice(&[0x41; 32]);
     let source = CountingSource::new(data);
-    let extent_end = (CLUSTER * 6) as u64;
-    let flags = gap_cluster_flags(
-        &source,
-        0,
-        CLUSTER as u64,
-        extent_end / CLUSTER as u64 + 1,
-        &Stop::new(Instant::now(), Duration::ZERO, None),
-        Instant::now() + Duration::from_secs(60),
-    )
-    .unwrap();
-    for (index, flag) in flags.tail_plausible.iter().enumerate().take(6) {
-        let offset = at(index) as u64;
+    // The last cluster of 32 bytes is too short for the 64-byte sample.
+    let count = 7;
+    let mut window = GapFlagWindow::default();
+    let request = GapFlagRequest {
+        cluster_size: CLUSTER as u64,
+        head: 0,
+        count,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let budget = MemoryBudget::new(1024);
+    let flags = window
+        .cover(&source, &budget, &Stop::never(), &request)
+        .unwrap();
+    for index in 0..count {
         assert_eq!(
-            *flag,
-            tail_window_plausible(&source, offset),
+            flags.tail_plausible(index),
+            Some(tail_window_plausible(&source, index * CLUSTER as u64)),
             "cluster {index} decided differently by the cached flag"
         );
     }
+    assert_eq!(flags.tail_plausible(6), Some(true));
 }
 
-/// D-143 (LZ-04): flags for an extent larger than the budget are never
-/// allocated for the whole extent. The head gets flags for the clusters
-/// it can join, charged to the budget while it holds them; with no room
-/// at all it gets empty flags. A cache hit shares the cached flags.
+/// D-143 (LZ-04): gap flags are charged to `--max-memory` before they are
+/// allocated, one byte for each cluster the head can reach. With no room for
+/// them they are unknown, and nothing stays charged.
 #[test]
 fn d143_gap_flags_are_charged_before_allocation() {
     const CLUSTER: u64 = 4096;
     let source = CountingSource::new(vec![0u8; 64 * CLUSTER as usize]);
-    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
-    // A 4 TiB extent would need 3 GiB of flags; the budget is 64 KiB.
-    let request = GapFlagRequest {
-        key: (0, CLUSTER, 4u64 << 40),
+    let stop = Stop::never();
+    let request = |count: u64| GapFlagRequest {
+        cluster_size: CLUSTER,
         head: 8 * CLUSTER,
-        span: 16 * CLUSTER,
+        count,
         deadline: Instant::now() + Duration::from_secs(60),
     };
-    // Room for this head's clusters but not for a two-block window
-    // (D-144): the window is held by the guard and not cached.
-    let budget = MemoryBudget::new(gap_flag_bytes(17) + 8);
-    let mut cache = GapFlagCache::default();
-    let (flags, permit) = cache.fetch(&source, &budget, &stop, &request).unwrap();
-    assert_eq!(flags.start, 8 * CLUSTER);
-    assert_eq!(flags.filler.len(), 17);
-    assert!(flags.bytes() <= gap_flag_bytes(17));
-    assert!(flags.filler(8 * CLUSTER));
-    assert!(!flags.filler(7 * CLUSTER), "before the window is unknown");
-    assert_eq!(
-        permit.as_ref().map(BudgetGuard::held),
-        Some(gap_flag_bytes(17))
-    );
-    assert!(cache.entries.is_empty() && cache.windows.is_empty());
-    drop(permit);
+    let budget = MemoryBudget::new(17);
+    let mut window = GapFlagWindow::default();
+    let flags = window.cover(&source, &budget, &stop, &request(17)).unwrap();
+    assert!(flags.filler(0) && flags.filler(16));
+    assert_eq!(flags.tail_plausible(16), Some(false));
+    assert!(!flags.filler(17), "behind the window is unknown");
+    assert_eq!(flags.tail_plausible(17), None);
+    assert_eq!(window.charged, 17);
+    assert_eq!(*budget.used.lock().unwrap(), 17);
+
+    let flags = window.cover(&source, &budget, &stop, &request(18)).unwrap();
+    assert_eq!(flags.tail_plausible(0), None);
+    assert_eq!(window.charged, 0);
     assert_eq!(*budget.used.lock().unwrap(), 0);
-    let budget = MemoryBudget::new(64 * 1024);
-
-    // No room even for the window: empty flags, nothing charged.
-    let tiny = MemoryBudget::new(8);
-    let (flags, permit) = cache.fetch(&source, &tiny, &stop, &request).unwrap();
-    assert!(flags.filler.is_empty() && permit.is_none());
-    assert_eq!(*tiny.used.lock().unwrap(), 0);
-
-    // An extent that fits is cached once and shared on a hit.
-    let small = GapFlagRequest {
-        key: (0, CLUSTER, 64 * CLUSTER),
-        ..request
-    };
-    let (first, permit) = cache.fetch(&source, &budget, &stop, &small).unwrap();
-    assert!(permit.is_none());
-    let (second, _) = cache.fetch(&source, &budget, &stop, &small).unwrap();
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(cache.bytes, first.bytes());
-    assert_eq!(*budget.used.lock().unwrap(), cache.bytes);
-    budget.release(cache.bytes);
 }
 
 /// D-144 (LZ-14): the report's commit comes from the marker string that
@@ -154,69 +133,60 @@ fn d144_build_commit_comes_from_the_marker() {
     assert_eq!(build_commit(), env!("LAZARE_GIT_COMMIT"));
 }
 
-/// D-144 (LZ-16): when the extent is too large to cache whole, heads in
-/// the same span-sized block share one cached window instead of each
-/// re-reading their clusters; the window cache stays bounded and charged.
+/// D-810: the gap flags move along with the heads. Each cluster is read once,
+/// and only when a head can reach it; a head that comes out of order or in a
+/// volume with other clusters starts anew.
 #[test]
-fn d144_nearby_heads_share_a_cached_window() {
+fn d810_gap_flags_read_each_reachable_cluster_once() {
     const CLUSTER: u64 = 4096;
-    let source = CountingSource::new(vec![0u8; 256 * CLUSTER as usize]);
-    let stop = Stop::new(Instant::now(), Duration::ZERO, None);
-    let request = |head: u64| GapFlagRequest {
-        key: (0, CLUSTER, 4u64 << 40),
-        head,
-        span: 16 * CLUSTER,
-        deadline: Instant::now() + Duration::from_secs(60),
-    };
+    let mut data = vec![0u8; 256 * CLUSTER as usize];
+    data[30 * CLUSTER as usize..31 * CLUSTER as usize].fill(0x41);
+    data[31 * CLUSTER as usize..][..64]
+        .copy_from_slice(&std::array::from_fn::<u8, 64, _>(|i| i as u8));
+    data[31 * CLUSTER as usize..][..5].copy_from_slice(b"%PDF-");
+    let source = CountingSource::new(data);
+    let stop = Stop::never();
     let budget = MemoryBudget::new(64 * 1024);
-    let mut cache = GapFlagCache::default();
-
-    let (first, permit) = cache
-        .fetch(&source, &budget, &stop, &request(18 * CLUSTER))
-        .unwrap();
-    assert!(permit.is_none(), "the window is cached, not guarded");
-    assert_eq!(first.start, 16 * CLUSTER, "aligned to the block");
-    assert_eq!(first.filler.len(), 32, "two blocks cover head + span");
-    assert!(first.filler(18 * CLUSTER) && first.filler(34 * CLUSTER));
-    let reads = source.reads.load(Ordering::SeqCst);
-    assert!(reads > 0);
-
-    // Another head in the same block: no new reads, same flags.
-    let (second, permit) = cache
-        .fetch(&source, &budget, &stop, &request(31 * CLUSTER))
-        .unwrap();
-    assert!(permit.is_none());
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(source.reads.load(Ordering::SeqCst), reads);
-
-    // Heads in later blocks add windows up to the bound; the oldest is
-    // evicted and its bytes released.
-    for block in 2..2 + GAP_FLAG_WINDOWS as u64 {
-        let _ = cache
-            .fetch(&source, &budget, &stop, &request(block * 16 * CLUSTER))
-            .unwrap();
-    }
-    assert_eq!(cache.windows.len(), GAP_FLAG_WINDOWS);
-    assert!(cache
-        .windows
-        .iter()
-        .all(|(_, flags, _)| !Arc::ptr_eq(flags, &first)));
-    assert_eq!(cache.bytes, GAP_FLAG_WINDOWS as u64 * gap_flag_bytes(32));
-    assert_eq!(*budget.used.lock().unwrap(), cache.bytes);
-
-    // A tighter budget evicts the cached windows before giving up on one.
-    let tight = MemoryBudget::new(gap_flag_bytes(32));
-    let mut cache = GapFlagCache::default();
-    let _ = cache.fetch(&source, &tight, &stop, &request(0)).unwrap();
-    let (flags, permit) = cache
-        .fetch(&source, &tight, &stop, &request(64 * CLUSTER))
-        .unwrap();
-    assert!(permit.is_none());
-    assert_eq!(flags.start, 64 * CLUSTER);
-    assert_eq!(cache.windows.len(), 1);
-    assert_eq!(*tight.used.lock().unwrap(), gap_flag_bytes(32));
-    budget.release(GAP_FLAG_WINDOWS as u64 * gap_flag_bytes(32));
+    let mut window = GapFlagWindow::default();
+    let mut reads = |head: u64, count: u64, cluster_size: u64| {
+        let before = source.reads.load(Ordering::SeqCst);
+        let request = GapFlagRequest {
+            cluster_size,
+            head: head * CLUSTER,
+            count,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let flags = window.cover(&source, &budget, &stop, &request).unwrap();
+        // The answers belong to the head of this request.
+        for (cluster, filler, explains, tail) in [
+            (29, true, true, false),
+            (30, true, true, true),
+            (31, false, true, false),
+        ] {
+            if cluster_size == CLUSTER && (head..head + count).contains(&cluster) {
+                let index = cluster - head;
+                assert_eq!(flags.filler(index), filler, "cluster {cluster}");
+                assert_eq!(flags.explains_gap(index), explains, "cluster {cluster}");
+                assert_eq!(flags.tail_plausible(index), Some(tail), "cluster {cluster}");
+            }
+        }
+        source.reads.load(Ordering::SeqCst) - before
+    };
+    assert_eq!(reads(10, 17, CLUSTER), 17);
+    assert_eq!(reads(12, 10, CLUSTER), 0, "inside the window");
+    assert_eq!(reads(20, 17, CLUSTER), 10, "only what lies behind it");
+    assert_eq!(reads(100, 5, CLUSTER), 5, "nothing in between");
+    assert_eq!(reads(28, 6, CLUSTER), 6, "out of order");
+    assert_eq!(reads(28, 6, 512), 6, "other clusters");
+    assert_eq!(
+        window.charged, 17,
+        "one byte per cluster of the longest window"
+    );
+    assert_eq!(*budget.used.lock().unwrap(), window.charged);
+    window.clear(&budget);
     assert_eq!(*budget.used.lock().unwrap(), 0);
+    let end = source.max_read_end.load(Ordering::SeqCst);
+    assert_eq!(end, 104 * CLUSTER + 64, "nothing behind the last cluster");
 }
 
 /// H-39: keeping the best `limit` joins in a heap yields exactly the same
@@ -570,16 +540,21 @@ fn d621_png_crc_probes_are_counted_work() {
 #[test]
 fn d507_refused_gap_flags_are_a_fatal_allocation_failure() {
     let source = CountingSource::new(vec![0u8; 4096]);
-    let error = gap_cluster_flags(
-        &source,
-        0,
-        4096,
-        u64::MAX >> 2,
-        &Stop::new(Instant::now(), Duration::ZERO, None),
-        Instant::now() + Duration::from_secs(60),
-    )
-    .err()
-    .expect("the allocator cannot hold 2^62 flags");
+    let request = GapFlagRequest {
+        cluster_size: 4096,
+        head: 0,
+        count: u64::MAX >> 2,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let error = GapFlagWindow::default()
+        .cover(
+            &source,
+            &MemoryBudget::new(u64::MAX),
+            &Stop::never(),
+            &request,
+        )
+        .err()
+        .expect("the allocator cannot hold 2^62 flags");
     assert!(crate::scan::budget::is_fatal(&error), "{error:#}");
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
 }

@@ -698,24 +698,22 @@ fn scan_fragment_footers(
         opts.types.iter().map(|&kind| (kind, Vec::new())).collect();
     let mut footer_failed = false;
     // H-39: bound the footer scan to the union of the heads' usable windows.
-    // A footer farther than `head + 2*max_size + max_gap*cluster` can never be
-    // joined to any head (see `has_plausible_footer`), so limiting the scan
-    // there preserves exactly the usable footer set.
     // D-291: the union of the windows, not one range up to the farthest end,
     // so a head high in a large extent does not make the scan read every
     // byte before it.
+    // D-810: a joined file is at most `--max-size` long without its gap, and
+    // its tail lies in the head's extent, so no footer behind either end can
+    // be used.
     let windows = merge_windows(
         heads
             .iter()
             .filter(|(_, fs)| fs.cluster_size != 0)
             .map(|(cand, fs)| {
-                (
-                    cand.offset,
-                    cand.offset
-                        .saturating_add(opts.max_size.saturating_mul(2))
-                        .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size))
-                        .saturating_add(64),
-                )
+                let reach = cand
+                    .offset
+                    .saturating_add(opts.max_size)
+                    .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size));
+                (cand.offset, reach.min(cand.extent_end))
             })
             .collect(),
     );
@@ -756,8 +754,8 @@ pub(super) struct FragmentJoinCtx<'a> {
     pub(super) stop: &'a Stop,
     /// H-39: fragment-stage wall-clock safety net shared by the inner loops.
     pub(super) frag_deadline: Instant,
-    /// H-39: shared gap flags for all heads in the same volume extent.
-    gap_flags: &'a RefCell<GapFlagCache>,
+    /// What is known about the clusters behind the head.
+    gap_flags: &'a RefCell<GapFlagWindow>,
 }
 
 #[derive(Default)]
@@ -1231,18 +1229,18 @@ pub(super) struct FragmentRecoveryCtx<'a> {
     pub(super) signs: &'a SignsByHead,
 }
 
-/// D-502: the fragment pass's gap-flag cache together with its budget
-/// charge. Dropping it frees the cached flags first and only then returns
-/// their bytes to the budget, also when the pass ends early with an error.
+/// D-502: the fragment pass's gap flags together with their budget charge.
+/// Dropping it frees the flags first and only then returns their bytes to the
+/// budget, also when the pass ends early with an error.
 struct HeldGapFlags<'a> {
-    cache: RefCell<GapFlagCache>,
+    window: RefCell<GapFlagWindow>,
     budget: &'a MemoryBudget,
 }
 
 impl<'a> HeldGapFlags<'a> {
     fn new(budget: &'a MemoryBudget) -> Self {
         Self {
-            cache: RefCell::new(GapFlagCache::default()),
+            window: RefCell::new(GapFlagWindow::default()),
             budget,
         }
     }
@@ -1250,10 +1248,7 @@ impl<'a> HeldGapFlags<'a> {
 
 impl Drop for HeldGapFlags<'_> {
     fn drop(&mut self) {
-        let cache = std::mem::take(self.cache.get_mut());
-        let bytes = cache.bytes;
-        drop(cache);
-        self.budget.release(bytes);
+        self.window.get_mut().clear(self.budget);
     }
 }
 
@@ -1351,7 +1346,7 @@ pub(super) fn recover_fragments(
                 budget,
                 stop,
                 frag_deadline: state.deadline(opts),
-                gap_flags: &gap_flags.cache,
+                gap_flags: &gap_flags.window,
             };
             let joined = match attempt_head_joins(&join_ctx, &mut state, warnings, internal_errors)?
             {
@@ -1367,8 +1362,8 @@ pub(super) fn recover_fragments(
         }
     }
 
-    // D-502: the cache is freed before its charge goes back to the budget,
-    // so image reassembly cannot reserve memory the cache still holds.
+    // D-502: the flags are freed before their charge goes back to the budget,
+    // so image reassembly cannot reserve memory they still hold.
     drop(gap_flags);
     // D-155: the JPEG and PNG heads left over, reassembled by boundary score.
     if opts.image_reassembly {

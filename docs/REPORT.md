@@ -586,6 +586,21 @@ fields; CSV columns are unchanged. Bounded warnings are
 `FRAGMENT_RECOVERY_SKIPPED`, `FRAGMENT_FOOTER_SCAN_FAILED`,
 `FRAGMENT_CANDIDATE_LIMIT` and `FRAGMENT_TIME_LIMIT`.
 
+**Update, 2026-12-25.** The cost bound described above still let the stage read
+most of a large volume. It classified the clusters from the start of the volume
+to the end of a head's extent, once for every extent with a head, and searched
+all free space within two `--max-size` of a head for footers. On a 26 GB NTFS
+image whose 48 heads lie in extents of 8 KiB (median) that took 15 to 25 s per
+head, so `--fragment-time-limit` ended the stage after the first one. Now only
+the clusters that a head can be joined to are read, each once, and footers are
+searched only in the head's own extent. The joins of a head are found by
+visiting every tail once instead of once per footer behind it. On that image
+the stage tries every head within the default limits: a run with
+`--recover metadata,fragments` from a saved header search takes 3.8 s, exits 0
+and has `nondeterministic_stop: false`. The joins and their order are the same:
+the old and the new search gave the same list for 60,000 random layouts, and
+the benchmark's 36 images give the same files.
+
 **Update, 2026-12-19.** `FRAGMENT_RECOVERY_SKIPPED` and
 `INDEX_REASSEMBLY_SKIPPED` now put a run in the exit-3 incomplete set: the
 method the examiner asked for did not run.

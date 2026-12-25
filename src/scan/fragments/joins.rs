@@ -84,8 +84,8 @@ pub(in crate::scan) struct CandidateJoinsCtx<'a> {
     /// H-39: B-06's fragment-stage wall-clock safety net. Work units remain
     /// authoritative; this only bounds a single head's expensive enumeration.
     pub(in crate::scan) frag_deadline: Instant,
-    /// H-39: one gap-flag pass per volume extent, shared by every head in it.
-    pub(in crate::scan) gap_flags: &'a RefCell<GapFlagCache>,
+    /// What is known about the clusters behind the head.
+    pub(in crate::scan) gap_flags: &'a RefCell<GapFlagWindow>,
     /// D-152: the length of the file as its head declares it, for the types
     /// that do (SQLite, MP4 with its index first).
     pub(in crate::scan) declared: Option<u64>,
@@ -438,299 +438,281 @@ pub(super) fn png_crc_joins(
 /// H-39: keep only the best `limit` filler joins by [`join_rank`]. This is
 /// exactly equivalent to enumerating every join, sorting and truncating: a
 /// candidate ranked after the current worst retained one can never enter the
-/// final prefix.
+/// final prefix. Returns whether the join was kept.
 pub(in crate::scan) fn offer_join(
     pool: &mut BinaryHeap<RankedJoin>,
     limit: usize,
     join: FragmentJoin,
-) {
+) -> bool {
     let ranked = RankedJoin {
         rank: join_rank(&join),
         join,
     };
-    if pool.len() < limit {
-        pool.push(ranked);
-    } else if pool.peek().is_some_and(|worst| ranked.rank < worst.rank) {
-        pool.pop();
-        pool.push(ranked);
-    }
-}
-
-struct GapJoinCtx<'a, 'b> {
-    ctx: &'a CandidateJoinsCtx<'b>,
-    head_span: u64,
-    flags: &'a GapFlags,
-}
-
-/// Enumerate the gaps in front of one plausible tail, offering each candidate
-/// to the bounded pool. H-39: for a fixed tail, `unexplained_gap = gap -
-/// matches` is monotone non-decreasing as the cut moves backwards (each extra
-/// cluster adds one to `gap` and at most one to `matches`). Once it exceeds the
-/// worst rank still retained, no later gap can enter the final top-K.
-///
-/// D-622 (review R16): returns `false` once a stop or the fragment deadline
-/// ended it, so the caller ends its own loops too.
-fn tail_gap_joins(
-    g: &GapJoinCtx<'_, '_>,
-    footer_end: u64,
-    tail_start: u64,
-    pool: &mut BinaryHeap<RankedJoin>,
-    limit: usize,
-) -> bool {
-    let ctx = g.ctx;
-    let worst_unexplained = if pool.len() >= limit {
-        pool.peek().map(|worst| worst.rank.1)
-    } else {
-        None
-    };
-    for gap in 1..=ctx.opts.max_gap {
-        if ctx.out_of_time() {
+    if pool.len() >= limit {
+        if pool.peek().is_none_or(|worst| ranked.rank >= worst.rank) {
             return false;
         }
-        let Some(gap_bytes) = ctx.fs.cluster_size.checked_mul(gap) else {
-            break;
-        };
-        let Some(cut) = tail_start.checked_sub(gap_bytes) else {
-            break;
-        };
-        // D-622: the cut only moves back as the gap grows, so once it reaches
-        // the head no longer gap has a head fragment left.
-        if cut <= ctx.cand.offset {
-            break;
-        }
-        if cut.saturating_sub(ctx.cand.offset) > g.head_span {
-            continue;
-        }
-        if !range_covered(ctx.extents, ctx.cand.offset, cut) {
-            continue;
-        }
-        let gap_matches = gap_cluster_matches(g.flags, cut, tail_start);
-        if let Some(worst) = worst_unexplained {
-            if gap.saturating_sub(gap_matches) > worst {
+        pool.pop();
+    }
+    pool.push(ranked);
+    true
+}
+
+/// The gap joins of one head. Clusters are counted from the head, whose own is
+/// number 0: a cut in front of cluster `cut` leaves the clusters before it in
+/// the head fragment.
+struct GapJoins<'a, 'b> {
+    ctx: &'a CandidateJoinsCtx<'b>,
+    flags: &'a GapFlags,
+    /// Joins kept: the best ones, and no more than a head may try.
+    limit: usize,
+    pool: BinaryHeap<RankedJoin>,
+}
+
+impl GapJoins<'_, '_> {
+    fn cluster(&self) -> u64 {
+        self.ctx.fs.cluster_size
+    }
+
+    /// The image offset of a cluster.
+    fn offset(&self, cluster: u64) -> u64 {
+        let rel = cluster.saturating_mul(self.cluster());
+        self.ctx.cand.offset.saturating_add(rel)
+    }
+
+    /// Whether a tail may start at `cluster`; `None` when time is up. A
+    /// cluster that `--max-memory` left without flags is read.
+    fn tail_plausible(&self, cluster: u64) -> Option<bool> {
+        self.flags.tail_plausible(cluster).or_else(|| {
+            let offset = self.offset(cluster);
+            (!self.ctx.out_of_time()).then(|| tail_window_plausible(self.ctx.source, offset))
+        })
+    }
+
+    /// A real split has file data on both sides of the gap, so a cut right
+    /// behind filler only extends the head into it. The head's own first
+    /// cluster is exempt: compact fixtures use repeated-byte markers.
+    fn cut_behind_filler(&self, cut: u64) -> bool {
+        cut >= 2 && self.flags.filler(cut - 1)
+    }
+
+    /// Every tail that ends at one of `footers` ([`usable_footers`]), with
+    /// every cut before it. Returns `false` when time is up.
+    ///
+    /// D-810: between the same cut and tail, joins rank in the order of their
+    /// footers, so all but the first few behind a tail are of no use. Each
+    /// tail is therefore visited once, not once per footer that follows it.
+    fn footer_joins(&mut self, footers: &[u64], span: u64) -> bool {
+        let mut ends = footers;
+        for tail in 2..=span {
+            if tail % 1024 == 2 && self.ctx.out_of_time() {
+                return false;
+            }
+            let start = self.offset(tail);
+            let passed = ends.partition_point(|&end| end <= start);
+            ends = ends.get(passed..).unwrap_or(&[]);
+            if ends.is_empty() {
                 break;
             }
+            // A tail that begins with filler is not a file remainder. A short
+            // one is exempt for the zeros behind its end.
+            let mut allowed = ends;
+            if self.flags.filler(tail) {
+                let short = ends.partition_point(|&end| end - start < self.cluster());
+                allowed = ends.get(..short).unwrap_or(&[]);
+            }
+            if allowed.is_empty() {
+                continue;
+            }
+            match self.tail_plausible(tail) {
+                None => return false,
+                Some(false) => continue,
+                Some(true) => {}
+            }
+            if !self.cuts_before(tail, allowed) {
+                return false;
+            }
         }
-        // A real split has file data on both sides of the gap. A sub-gap of
-        // filler extends the head into zeros, and a tail that begins with
-        // filler is not a file remainder. The head's own first cluster and a
-        // short tail's zero padding are exempt: compact fixtures use
-        // repeated-byte markers.
-        let previous = cut.saturating_sub(ctx.fs.cluster_size);
-        let head_has_room = previous >= ctx.cand.offset.saturating_add(ctx.fs.cluster_size);
-        let tail_spans_cluster = footer_end.saturating_sub(tail_start) >= ctx.fs.cluster_size;
-        if (head_has_room && g.flags.filler(previous))
-            || (tail_spans_cluster && g.flags.filler(tail_start))
-        {
-            continue;
-        }
-        offer_join(
-            pool,
-            limit,
-            FragmentJoin {
-                cut,
-                tail_start,
-                footer_end,
-                gap_clusters: gap,
-                gap_matches,
-                png_oracle: false,
-            },
-        );
+        true
     }
-    true
+
+    /// The joins of one tail with every cut before it. Returns `false` when
+    /// time is up.
+    fn cuts_before(&mut self, tail: u64, ends: &[u64]) -> bool {
+        let mut gap_matches = 0;
+        for gap in 1..=self.ctx.opts.max_gap.min(tail - 1) {
+            if gap.is_multiple_of(1024) && self.ctx.out_of_time() {
+                return false;
+            }
+            let cut = tail - gap;
+            gap_matches += u64::from(self.flags.explains_gap(cut));
+            // H-39: one more cluster in the gap adds at most one match, so
+            // the unexplained part never shrinks. Once it exceeds that of the
+            // worst join kept, no longer gap can be kept.
+            let unexplained = gap - gap_matches;
+            let worst = self.pool.peek().filter(|_| self.pool.len() >= self.limit);
+            if worst.is_some_and(|worst| unexplained > worst.join.unexplained_gap()) {
+                break;
+            }
+            if self.cut_behind_filler(cut) {
+                continue;
+            }
+            for &footer_end in ends {
+                let join = FragmentJoin {
+                    cut: self.offset(cut),
+                    tail_start: self.offset(tail),
+                    footer_end,
+                    gap_clusters: gap,
+                    gap_matches,
+                    png_oracle: false,
+                };
+                if !offer_join(&mut self.pool, self.limit, join) {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// D-152: the joins of a head that declares the length of its file. The
+    /// tail has to be the rest of that file, so it ends where the file would
+    /// end plus the gap; nothing is searched for. The gap clusters must all be
+    /// filler or another file's header, which keeps the candidates few.
+    fn declared_joins(&mut self, file: &DeclaredFile) {
+        for cut in 1..file.clusters {
+            // D-622 (review R16): the deadline ends this loop, and the one
+            // over the gaps, which a run of filler makes as long as
+            // `--max-gap`.
+            if cut % 1024 == 1 && self.ctx.out_of_time() {
+                return;
+            }
+            if self.cut_behind_filler(cut) {
+                continue;
+            }
+            for gap in 1..=file.max_gap {
+                if gap.is_multiple_of(1024) && self.ctx.out_of_time() {
+                    return;
+                }
+                let tail = cut + gap;
+                // A cluster that is neither filler nor a header ends every
+                // longer gap as well.
+                if !self.flags.explains_gap(tail - 1) {
+                    break;
+                }
+                let footer_end = file.end.saturating_add(gap.saturating_mul(self.cluster()));
+                let tail_start = self.offset(tail);
+                let spans_cluster = footer_end.saturating_sub(tail_start) >= self.cluster();
+                if spans_cluster && self.flags.filler(tail) {
+                    continue;
+                }
+                match self.tail_plausible(tail) {
+                    None => return,
+                    Some(false) => continue,
+                    Some(true) => {}
+                }
+                let join = FragmentJoin {
+                    cut: self.offset(cut),
+                    tail_start,
+                    footer_end,
+                    gap_clusters: gap,
+                    gap_matches: gap,
+                    png_oracle: false,
+                };
+                offer_join(&mut self.pool, self.limit, join);
+            }
+        }
+    }
 }
 
-/// D-152: the joins of one cut for a head that declares the length of its file.
-/// The tail has to be the rest of that file, so it ends where the file would
-/// end plus the gap; nothing is searched for. The gap clusters must all be
-/// filler or another file's header, which keeps the candidates few.
-fn declared_cut_joins(
-    g: &GapJoinCtx<'_, '_>,
-    cut: u64,
-    file_end: u64,
+/// D-152: the file of a head that declares its length.
+struct DeclaredFile {
+    /// Where it would end if it were in one piece.
+    end: u64,
+    /// Clusters from the head to that end, the last one being partial.
+    clusters: u64,
+    /// The largest gap that leaves the tail inside the head's extent.
     max_gap: u64,
-    pool: &mut BinaryHeap<RankedJoin>,
-    limit: usize,
-) -> bool {
-    let ctx = g.ctx;
-    let cluster = ctx.fs.cluster_size;
-    // The same two rules as for footer joins: file data on both sides of the
-    // gap, so a cut right behind filler or a tail that starts with filler is
-    // not a split.
-    let previous = cut.saturating_sub(cluster);
-    let head_has_room = previous >= ctx.cand.offset.saturating_add(cluster);
-    if head_has_room && g.flags.filler(previous) {
-        return true;
-    }
-    for gap in 1..=max_gap {
-        // D-622 (review R16): a long run of filler makes this loop as long
-        // as `--max-gap`, so it ends at a stop or the fragment deadline too.
-        if ctx.out_of_time() {
-            return false;
-        }
-        let Some(gap_bytes) = gap.checked_mul(cluster) else {
-            break;
-        };
-        let Some(tail_start) = cut.checked_add(gap_bytes) else {
-            break;
-        };
-        // A cluster that is neither filler nor a header ends every longer gap
-        // as well.
-        if gap_cluster_matches(g.flags, cut, tail_start) < gap {
-            break;
-        }
-        let footer_end = file_end.saturating_add(gap_bytes);
-        let tail_spans_cluster = footer_end.saturating_sub(tail_start) >= cluster;
-        if tail_spans_cluster && g.flags.filler(tail_start) {
-            continue;
-        }
-        let plausible = g
-            .flags
-            .tail_plausible(tail_start)
-            .unwrap_or_else(|| tail_window_plausible(ctx.source, tail_start));
-        if !plausible {
-            continue;
-        }
-        offer_join(
-            pool,
-            limit,
-            FragmentJoin {
-                cut,
-                tail_start,
-                footer_end,
-                gap_clusters: gap,
-                gap_matches: gap,
-                png_oracle: false,
-            },
-        );
-    }
-    true
 }
 
-/// D-152: every cut of a head that declares `length` bytes for its file, with
-/// every gap that fits behind the file inside the head's extent.
-fn declared_gap_joins(
-    g: &GapJoinCtx<'_, '_>,
-    length: u64,
-    pool: &mut BinaryHeap<RankedJoin>,
-    limit: usize,
-) {
-    let ctx = g.ctx;
-    let cluster = ctx.fs.cluster_size;
-    if cluster == 0 {
-        return;
+impl DeclaredFile {
+    fn new(ctx: &CandidateJoinsCtx<'_>, length: u64) -> Option<Self> {
+        let cluster = ctx.fs.cluster_size;
+        let end = ctx.cand.offset.checked_add(length)?;
+        let room = ctx.cand.extent_end.checked_sub(end)? / cluster;
+        let max_gap = ctx.opts.max_gap.min(room);
+        (max_gap > 0).then_some(Self {
+            end,
+            clusters: length.div_ceil(cluster),
+            max_gap,
+        })
     }
-    let head = ctx.cand.offset;
-    let file_end = head.saturating_add(length);
-    // The tail ends `gap` clusters behind where the whole file would end and
-    // has to stay in the head's extent, which bounds the gap.
-    let room = ctx.cand.extent_end.saturating_sub(file_end) / cluster;
-    let max_gap = ctx.opts.max_gap.min(room);
-    let mut cut = head.saturating_add(cluster);
-    // D-622 (review R16): the deadline is asked before every cut, not every
-    // 4096th, and inside each cut's gap loop.
-    while max_gap > 0 && cut < file_end {
-        if ctx.out_of_time() || !declared_cut_joins(g, cut, file_end, max_gap, pool, limit) {
-            break;
-        }
-        cut = cut.saturating_add(cluster);
-    }
+}
+
+/// D-810: the part of `footers` (sorted) that a tail of this head can end at:
+/// behind the cluster of the head, inside its extent, and not so far away that
+/// the joined file is longer than `--max-size`. `span` is the last cluster in
+/// which a tail may start; a footer behind it ends no tail at all, also none
+/// that starts earlier, because the search has always begun at the footer.
+fn usable_footers<'f>(ctx: &CandidateJoinsCtx<'_>, footers: &'f [u64], span: u64) -> &'f [u64] {
+    let (head, cluster) = (ctx.cand.offset, ctx.fs.cluster_size);
+    let first = head.saturating_add(cluster);
+    let reach = head.saturating_add(cluster.saturating_mul(span.saturating_add(1)));
+    let last = reach.min(ctx.cand.extent_end);
+    let from = footers.partition_point(|&end| end <= first);
+    let to = footers.partition_point(|&end| end <= last);
+    footers.get(from..to).unwrap_or(&[])
 }
 
 fn filler_candidate_joins(
     ctx: &CandidateJoinsCtx<'_>,
     footers: &[u64],
 ) -> Result<Vec<FragmentJoin>> {
-    let mut joins = Vec::new();
-    if ctx.fs.cluster_size == 0 || !is_cluster_boundary(ctx.cand.offset, ctx.fs) {
-        return Ok(joins);
+    let (head, cluster_size) = (ctx.cand.offset, ctx.fs.cluster_size);
+    if cluster_size == 0 || !is_cluster_boundary(head, ctx.fs) {
+        return Ok(Vec::new());
     }
-    // H-39: the same tail start is probed once per footer that can follow it.
-    // A bounded memo avoids millions of identical 32-byte reads without
-    // changing which joins are considered. Keep the first offsets once full:
-    // footers are visited in ascending order, so later footers reuse exactly
-    // those probes; evicting would destroy the useful part of the memo.
-    const TAIL_PROBE_CACHE: usize = 8192;
-    let mut tail_probe: HashMap<u64, bool> = HashMap::new();
-    let base = cluster_base(ctx.fs);
-    let available = ctx.cand.extent_end.saturating_sub(ctx.cand.offset);
-    let head_span = ctx.opts.max_size.min(available);
-    let max_tail_clusters = (ctx.opts.max_size / ctx.fs.cluster_size).max(1);
-    let join_pool_limit = ctx.opts.max_frag_candidates.max(1);
-    let mut pool: BinaryHeap<RankedJoin> = BinaryHeap::with_capacity(join_pool_limit);
-    let (flags, _flags_permit) = ctx.gap_flags.borrow_mut().flags(ctx, base, head_span)?;
-
-    let mut checked = 0u64;
-    // D-622 (review R16): a stop or the deadline ends every loop below, the
-    // footer loop and the declared joins included, not only the inner loop.
-    let mut in_time = !ctx.out_of_time();
-    'footers: for &footer_end in footers {
-        if !in_time || ctx.out_of_time() {
-            in_time = false;
-            break;
-        }
-        if footer_end <= ctx.cand.offset.saturating_add(ctx.fs.cluster_size) {
-            continue;
-        }
-        let end_before_footer = footer_end.saturating_sub(1);
-        if end_before_footer < base {
-            continue;
-        }
-        let mut tail_start = base
-            .checked_add((end_before_footer - base) / ctx.fs.cluster_size * ctx.fs.cluster_size)
-            .unwrap_or(base);
-        for _tail_clusters in 1..=max_tail_clusters {
-            checked = checked.wrapping_add(1);
-            if checked.is_multiple_of(4096) && ctx.out_of_time() {
-                in_time = false;
-                break 'footers;
-            }
-            if tail_start <= ctx.cand.offset.saturating_add(ctx.fs.cluster_size)
-                || tail_start.saturating_sub(ctx.cand.offset) > head_span
-            {
-                break;
-            }
-            let tail_len = footer_end - tail_start;
-            if tail_len > ctx.opts.max_size {
-                break;
-            }
-            let plausible = match tail_probe.get(&tail_start) {
-                Some(plausible) => *plausible,
-                None => {
-                    let plausible = flags
-                        .tail_plausible(tail_start)
-                        .unwrap_or_else(|| tail_window_plausible(ctx.source, tail_start));
-                    if tail_probe.len() < TAIL_PROBE_CACHE {
-                        tail_probe.insert(tail_start, plausible);
-                    }
-                    plausible
-                }
-            };
-            if plausible && range_covered(ctx.extents, tail_start, footer_end) {
-                let gap_ctx = GapJoinCtx {
-                    ctx,
-                    head_span,
-                    flags: &flags,
-                };
-                if !tail_gap_joins(&gap_ctx, footer_end, tail_start, &mut pool, join_pool_limit) {
-                    in_time = false;
-                    break 'footers;
-                }
-            }
-            let Some(previous) = tail_start.checked_sub(ctx.fs.cluster_size) else {
-                break;
-            };
-            tail_start = previous;
+    let available = ctx.cand.extent_end.saturating_sub(head);
+    let span = ctx.opts.max_size.min(available) / cluster_size;
+    let footers = usable_footers(ctx, footers, span);
+    let declared = ctx
+        .declared
+        .and_then(|length| DeclaredFile::new(ctx, length));
+    // The clusters that the joins can look at: up to the last footer, or to
+    // the last tail of a file that declares its length.
+    let to_footer = footers
+        .last()
+        .map_or(0, |&end| (end - head).div_ceil(cluster_size).min(span + 1));
+    let to_length = declared
+        .as_ref()
+        .map_or(0, |file| file.clusters.saturating_add(file.max_gap));
+    let count = to_footer.max(to_length);
+    if count == 0 || ctx.out_of_time() {
+        return Ok(Vec::new());
+    }
+    let request = GapFlagRequest {
+        cluster_size,
+        head,
+        count,
+        deadline: ctx.frag_deadline,
+    };
+    let mut window = ctx.gap_flags.borrow_mut();
+    let mut joins = GapJoins {
+        ctx,
+        flags: window.cover(ctx.source, ctx.budget, ctx.stop, &request)?,
+        limit: ctx
+            .opts
+            .max_frag_candidates
+            .clamp(1, MAX_JOIN_ATTEMPTS_PER_HEAD),
+        pool: BinaryHeap::new(),
+    };
+    // D-622 (review R16): a stop or the deadline ends every loop, with the
+    // joins found until then.
+    if joins.footer_joins(footers, span) {
+        if let Some(file) = &declared {
+            joins.declared_joins(file);
         }
     }
-    if let (true, Some(length)) = (in_time, ctx.declared) {
-        let gap_ctx = GapJoinCtx {
-            ctx,
-            head_span,
-            flags: &flags,
-        };
-        declared_gap_joins(&gap_ctx, length, &mut pool, join_pool_limit);
-    }
-    joins.extend(pool.into_iter().map(|ranked| ranked.join));
+    let mut joins: Vec<FragmentJoin> = joins.pool.into_iter().map(|ranked| ranked.join).collect();
     // The pool holds the best prefix in heap order; sort it back into the
     // deterministic rank order the join attempt pass consumes.
     joins.sort_by_key(join_rank);

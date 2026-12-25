@@ -9,6 +9,9 @@ const CLUSTER: u64 = 512;
 struct CountingSource {
     data: Vec<u8>,
     reads: AtomicU64,
+    /// The first and the last byte read.
+    lowest: AtomicU64,
+    highest: AtomicU64,
 }
 
 impl CountingSource {
@@ -16,6 +19,8 @@ impl CountingSource {
         Self {
             data,
             reads: AtomicU64::new(0),
+            lowest: AtomicU64::new(u64::MAX),
+            highest: AtomicU64::new(0),
         }
     }
 
@@ -37,6 +42,9 @@ impl ImageSource for CountingSource {
         }
         let n = buf.len().min(self.data.len() - start);
         buf[..n].copy_from_slice(&self.data[start..start + n]);
+        self.lowest.fetch_min(offset, Ordering::SeqCst);
+        self.highest
+            .fetch_max(offset + n as u64 - 1, Ordering::SeqCst);
         Ok(n)
     }
 }
@@ -104,7 +112,7 @@ struct Fixture {
     opts: ScanOptions,
     budget: MemoryBudget,
     stop: Stop,
-    gap_flags: RefCell<GapFlagCache>,
+    gap_flags: RefCell<GapFlagWindow>,
 }
 
 impl Fixture {
@@ -127,7 +135,7 @@ impl Fixture {
             },
             budget: MemoryBudget::new(64 * 1024 * 1024),
             stop: Stop::never(),
-            gap_flags: RefCell::new(GapFlagCache::default()),
+            gap_flags: RefCell::new(GapFlagWindow::default()),
         }
     }
 
@@ -337,35 +345,28 @@ fn d624_png_oracle_stitches_with_the_same_bytes_are_one_solution() {
     assert_eq!(other.join_alternatives.as_ref().unwrap().len(), 2);
 }
 
-/// D-632 (review R35): the D-502 regression. The gap-flag cache's charge is
-/// held for as long as the cache, and both end together when it is dropped.
+/// D-632 (review R35): the D-502 regression. The charge of the gap flags is
+/// held for as long as they are, and both end together when they are dropped.
 #[test]
-fn d632_gap_flag_charge_lives_as_long_as_the_cache() {
+fn d632_gap_flag_charge_lives_as_long_as_the_flags() {
     let budget = MemoryBudget::new(64 * 1024 * 1024);
     let source = CountingSource::new(noise(64 * CLUSTER as usize));
     let held = HeldGapFlags::new(&budget);
     let request = GapFlagRequest {
-        key: (0, CLUSTER, 64 * CLUSTER),
+        cluster_size: CLUSTER,
         head: 0,
-        span: 64 * CLUSTER,
+        count: 64,
         deadline: later(),
     };
-    let (flags, guard) = held
-        .cache
-        .borrow_mut()
-        .fetch(&source, &budget, &Stop::never(), &request)
-        .unwrap();
-    assert!(guard.is_none(), "the whole extent is cached");
-    let weak = Arc::downgrade(&flags);
-    drop(flags);
-    let bytes = held.cache.borrow().bytes;
-    assert!(bytes > 0);
-    // Nothing returns the charge while the cache holds the flags.
-    assert_eq!(*budget.used.lock().unwrap(), bytes);
-    assert!(weak.upgrade().is_some());
+    for _ in 0..2 {
+        held.window
+            .borrow_mut()
+            .cover(&source, &budget, &Stop::never(), &request)
+            .unwrap();
+        assert_eq!(*budget.used.lock().unwrap(), 64);
+    }
     drop(held);
-    assert!(weak.upgrade().is_none(), "the flags are freed");
-    assert_eq!(*budget.used.lock().unwrap(), 0, "and their charge returned");
+    assert_eq!(*budget.used.lock().unwrap(), 0, "the charge is returned");
 }
 
 /// D-632 (review R35): the D-504 regression. The PNG CRC tail probes share
@@ -484,4 +485,218 @@ fn d723_a_deadline_reached_in_join_enumeration_marks_the_time_limit() {
             .is_none()
     );
     assert!(state.time_limit, "a JPEG head past the deadline");
+}
+
+/// A small generator, so that the cases below are the same in every run.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit.max(1)
+    }
+
+    fn pick(&mut self, values: &[u64]) -> u64 {
+        values[self.below(values.len() as u64) as usize]
+    }
+}
+
+/// Clusters of file data, filler and file headers behind a head somewhere in
+/// one of up to three extents, with random limits.
+fn random_fixture(random: &mut Random) -> Option<Fixture> {
+    let cluster = random.pick(&[64, 96, 512]);
+    let base = random.pick(&[0, 512, 7 * 512]);
+    let clusters = 4 + random.below(24);
+    let kinds = random.pick(&[8, 24]);
+    let mut data = vec![0x5A; base as usize];
+    for _ in 0..clusters {
+        let mut bytes: Vec<u8> = (0..cluster).map(|_| random.below(256) as u8 | 1).collect();
+        match random.below(kinds) {
+            0 | 1 => bytes.fill(0),
+            2 => bytes.fill(0xEE),
+            3 => bytes[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]),
+            4 => bytes[..4].copy_from_slice(b"PK\x03\x04"),
+            5 => bytes[..32].fill(0),
+            _ => {}
+        }
+        data.extend_from_slice(&bytes);
+    }
+    data.resize(data.len() + random.below(cluster) as usize, 0x77);
+    let len = data.len() as u64;
+    let mut cuts = vec![0, len];
+    if random.below(2) == 0 {
+        cuts = (0..6).map(|_| random.below(len + 1)).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
+    let extents: Vec<Extent> = cuts
+        .windows(2)
+        .step_by(2)
+        .map(|pair| Extent {
+            offset: pair[0],
+            len: pair[1] - pair[0],
+        })
+        .collect();
+    let extent = *extents.get(random.below(extents.len() as u64) as usize)?;
+    let first = extent.offset.saturating_sub(base).div_ceil(cluster);
+    let room = (extent.end().saturating_sub(base) / cluster).checked_sub(first)?;
+    let mut fixture = Fixture::new(data, FileType::Jpeg);
+    fixture.fs.cluster_size = cluster;
+    fixture.fs.data_start = base;
+    fixture.cand.offset = base + (first + random.below(room.min(4))) * cluster;
+    fixture.cand.extent_end = extent.end();
+    fixture.extents = extents;
+    fixture.opts.max_gap = random.pick(&[1, 3, 16]);
+    fixture.opts.max_size = 1 + random.below(random.0 % 3 * clusters * cluster + cluster);
+    fixture.opts.max_frag_candidates = random.pick(&[1, 5, 1024]) as usize;
+    (room > 0).then_some(fixture)
+}
+
+/// Every join that the rules allow, the best first.
+fn every_join(f: &Fixture, footers: &[u64], declared: Option<u64>) -> Vec<FragmentJoin> {
+    let (head, cluster, end) = (f.cand.offset, f.fs.cluster_size, f.cand.extent_end);
+    let span = f.opts.max_size.min(end - head) / cluster;
+    let at = |index: u64| head + index * cluster;
+    let mut window = GapFlagWindow::default();
+    let request = GapFlagRequest {
+        cluster_size: cluster,
+        head,
+        count: 64,
+        deadline: later(),
+    };
+    let budget = MemoryBudget::new(64);
+    let flags = window
+        .cover(&f.source, &budget, &Stop::never(), &request)
+        .unwrap();
+    let mut joins = Vec::new();
+    // Both kinds of join have file data on either side of the gap.
+    let mut add = |cut: u64, tail: u64, footer_end: u64| {
+        let spliced = cut >= 2 && flags.filler(cut - 1);
+        let empty = footer_end - at(tail) >= cluster && flags.filler(tail);
+        if !spliced && !empty && tail_window_plausible(&f.source, at(tail)) {
+            joins.push(FragmentJoin {
+                cut: at(cut),
+                tail_start: at(tail),
+                footer_end,
+                gap_clusters: tail - cut,
+                gap_matches: (cut..tail).filter(|&i| flags.explains_gap(i)).count() as u64,
+                png_oracle: false,
+            });
+        }
+    };
+    let cuts = |tail: u64| tail.saturating_sub(f.opts.max_gap).max(1)..tail;
+    for tail in 2..=span {
+        for &footer in footers {
+            if footer > at(tail) && footer <= at(span + 1).min(end) {
+                cuts(tail).for_each(|cut| add(cut, tail, footer));
+            }
+        }
+    }
+    let file_end = head + declared.unwrap_or(0);
+    for tail in 2..64 {
+        for cut in cuts(tail) {
+            let tail_end = file_end + (tail - cut) * cluster;
+            if at(cut) < file_end && tail_end <= end && (cut..tail).all(|i| flags.explains_gap(i)) {
+                add(cut, tail, tail_end);
+            }
+        }
+    }
+    joins.sort_by_key(join_rank);
+    joins
+}
+
+/// D-810: the enumeration visits each tail once and stops early where it can.
+/// It still gives the best of all joins that the rules allow, in their order.
+#[test]
+fn d810_the_enumeration_gives_the_best_of_all_joins() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let (mut footer_joins, mut declared_joins) = (0, 0);
+    for case in 0..3000 {
+        let Some(fixture) = random_fixture(&mut random) else {
+            continue;
+        };
+        let len = fixture.source.len();
+        let mut footers: Vec<u64> = (0..random.pick(&[0, 2, 60]))
+            .map(|_| random.below(len + 1))
+            .collect();
+        footers.sort_unstable();
+        footers.dedup();
+        let declared = match random.below(3) {
+            0 => Some(1 + random.below(fixture.opts.max_size)),
+            _ => None,
+        };
+        let mut expected = every_join(&fixture, &footers, declared);
+        expected.truncate(
+            fixture
+                .opts
+                .max_frag_candidates
+                .min(MAX_JOIN_ATTEMPTS_PER_HEAD),
+        );
+        let joins = fixture.joins(&footers, declared, later());
+        let ranks = |joins: &[FragmentJoin]| joins.iter().map(join_rank).collect::<Vec<_>>();
+        assert_eq!(ranks(&joins), ranks(&expected), "case {case}");
+        match declared {
+            None => footer_joins += joins.len(),
+            Some(_) => declared_joins += joins.len(),
+        }
+    }
+    assert!(
+        footer_joins > 1000 && declared_joins > 1000,
+        "{footer_joins} {declared_joins}"
+    );
+}
+
+/// D-810: the stage reads nothing outside the free extent of a head. It used
+/// to sample every cluster from the start of the volume, once for each extent
+/// with a head, and to search the extents that follow for footers.
+#[test]
+fn d810_the_stage_reads_only_the_extent_of_a_head() {
+    let mut data = noise(256 * CLUSTER as usize);
+    let extent = |first: u64, count: u64| Extent {
+        offset: first * CLUSTER,
+        len: count * CLUSTER,
+    };
+    let extents = vec![extent(8, 20), extent(100, 30), extent(200, 50)];
+    // A cut JPEG at the start of the second extent, and an end marker in each.
+    let head = 100 * CLUSTER;
+    data[head as usize..][..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+    for at in [20, 120, 220] {
+        data[(at * CLUSTER) as usize..][..2].copy_from_slice(&[0xFF, 0xD9]);
+    }
+    let mut fixture = Fixture::new(data, FileType::Jpeg);
+    fixture.cand = Candidate {
+        offset: head,
+        extent_end: extents[1].end(),
+        extent_id: 1,
+        kind: FileType::Jpeg,
+    };
+    fixture.fs.free_extents.clone_from(&extents);
+    fixture.extents = extents;
+    let mut warnings = Vec::new();
+    let result = recover_fragments(
+        &FragmentRecoveryCtx {
+            source: &fixture.source,
+            candidates: std::slice::from_ref(&fixture.cand),
+            extents: &fixture.extents,
+            volumes: std::slice::from_ref(&fixture.fs),
+            opts: &fixture.opts,
+            budget: &Arc::new(MemoryBudget::new(64 * 1024 * 1024)),
+            stop: &fixture.stop,
+            signs: &SignsByHead::new(),
+        },
+        Vec::new(),
+        &mut warnings,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        result.files.is_empty() && warnings.is_empty(),
+        "{warnings:?}"
+    );
+    assert!(fixture.source.reads() > 30, "the joins were tried");
+    let end = fixture.cand.extent_end - 1;
+    assert_eq!(fixture.source.lowest.load(Ordering::SeqCst), head);
+    assert_eq!(fixture.source.highest.load(Ordering::SeqCst), end);
 }

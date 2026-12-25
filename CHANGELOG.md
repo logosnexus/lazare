@@ -92,6 +92,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   position of the backup. Only a detail of the volume said so before. The exit
   code does not change.
 
+- **`--recover fragments` finishes on large images.** The stage read most of the
+  volume again for every file it tried to join, and on a 26 GB image
+  `--fragment-time-limit` stopped it after the first of 48. What it found then
+  depended on the speed of the machine. It now reads only the free space that
+  a file can be joined to, and tries all 48 in about 3 s. The joined files are
+  the same as those of a run that was not stopped.
+
 ### Behavior changes
 
 - **Complete files are written before truncated ones.** Near `--max-output`,

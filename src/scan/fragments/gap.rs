@@ -332,10 +332,13 @@ pub(super) fn next_cluster_boundary(offset: u64, fs: &FsInfo) -> Option<u64> {
     }
 }
 
+/// Whether one of `extents` holds `[start, end)`. They are sorted and do not
+/// overlap, as `plan_extents` leaves them.
 pub(in crate::scan) fn range_covered(extents: &[Extent], start: u64, end: u64) -> bool {
-    extents
-        .iter()
-        .any(|e| start >= e.offset && end <= e.end() && start < end)
+    debug_assert!(extents.is_sorted_by(|a, b| a.end() <= b.offset));
+    let behind = extents.partition_point(|e| e.offset <= start);
+    let holder = behind.checked_sub(1).and_then(|index| extents.get(index));
+    start < end && holder.is_some_and(|e| end <= e.end())
 }
 
 /// Whether `window` begins another file of a type B-06 knows. The ZIP header
@@ -478,356 +481,184 @@ pub(super) fn contiguous_range_has_gap(
     false
 }
 
-/// Precompute which clusters begin with filler (zeros, a repeated byte/pattern)
-/// or another file's header. Footer-only joins can reassemble a contiguous
-/// carve with a few bytes cut out of its tail; those gaps contain ordinary file
-/// bytes and score worse than a real split. One pass per head keeps the cheap
-/// signal cheap even when many tail/cut combinations are enumerated.
-///
-/// D-143 (LZ-04): `count` clusters from `start` are reserved fallibly; the
-/// caller has already charged them to the scan budget. After an early stop
-/// the vectors are shrunk so the charge can follow their real size.
-///
-/// D-507 (review R4): the bytes are charged, so an allocator that still
-/// refuses them is the system running out of memory below `--max-memory`.
-/// That ends the scan, as it does for a fragment head (D-346), instead of
-/// passing the gap over as unexplained without a word.
-pub(in crate::scan) fn gap_cluster_flags(
-    source: &dyn ImageSource,
-    start: u64,
-    cluster_size: u64,
-    count: u64,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<GapFlags> {
-    let sample_len = cluster_size.min(64) as usize;
-    let mut window = vec![0u8; sample_len];
-    let refused = || AllocationFailed("cannot allocate fragment-recovery gap flags".into());
-    let capacity = usize::try_from(count).map_err(|_| refused())?;
-    let mut filler: Vec<bool> = Vec::new();
-    let mut header: Vec<bool> = Vec::new();
-    let mut tail_plausible: Vec<bool> = Vec::new();
-    for flags in [&mut filler, &mut header, &mut tail_plausible] {
-        flags.try_reserve_exact(capacity).map_err(|_| refused())?;
+/// What the first bytes of a cluster say; the bits of a [`GapFlags`] entry.
+/// Filler: zeros, a few distinct bytes or a short repeated pattern.
+const FILLER: u8 = 1;
+/// Another file starts there ([`starts_gap_file`]).
+const FILE_START: u8 = 2;
+/// The cluster may be the start of a tail ([`tail_window_plausible`]).
+const TAIL: u8 = 4;
+
+/// Read the first bytes of the cluster at `offset`. Joins that only cut a few
+/// ordinary bytes out of a contiguous carve score worse than those whose gap
+/// these signals explain.
+fn sample_cluster(source: &dyn ImageSource, offset: u64, sample: &mut [u8]) -> u8 {
+    let readable = read_exact_at(source, sample, offset).is_ok();
+    // H-39: `tail_window_plausible` samples exactly 32 bytes, so its answer
+    // comes from the same prefix. If the 64-byte sample crossed the end of the
+    // image but 32 bytes are still readable, the one fallback read keeps the
+    // two paths identical.
+    let mut probe = [0u8; 32];
+    let prefix: Option<&[u8]> = if readable {
+        sample.get(..sample.len().min(probe.len()))
+    } else if read_exact_at(source, &mut probe, offset).is_ok() {
+        Some(&probe)
+    } else {
+        None
+    };
+    let mut flags = 0;
+    if readable && window_is_gap_like(sample) {
+        flags |= FILLER;
     }
-    for index in 0..count {
-        if index % 4096 == 0 && (stop.check() || Instant::now() >= deadline) {
-            break;
-        }
-        let Some(offset) = start.checked_add(index.saturating_mul(cluster_size)) else {
-            filler.push(false);
-            header.push(false);
-            tail_plausible.push(false);
-            continue;
-        };
-        let readable = read_exact_at(source, &mut window, offset).is_ok();
-        let is_header = readable && starts_gap_file(&window);
-        // H-39: `tail_window_plausible` samples exactly 32 bytes, so derive
-        // the cached decision from the same prefix. If the 64-byte filler
-        // sample crossed the extent end but 32 bytes are still readable, make
-        // the one fallback read needed to keep the two paths identical.
-        let mut probe = [0u8; 32];
-        let (probe_ok, probe_bytes): (bool, &[u8]) = if readable {
-            (
-                true,
-                window
-                    .get(..window.len().min(probe.len()))
-                    .map_or(&[], |slice| slice),
-            )
-        } else if read_exact_at(source, &mut probe, offset).is_ok() {
-            (true, probe.as_slice())
-        } else {
-            (false, &[])
-        };
-        let probe_is_header = probe_ok && starts_with_file_header(probe_bytes);
-        let probe_all_zero = probe_ok && probe_bytes.iter().all(|&byte| byte == 0);
-        filler.push(readable && window_is_gap_like(&window));
-        header.push(is_header);
-        // H-39: same semantics as tail_window_plausible() but from the
-        // already-read window, so the tail probe is O(1) per lookup.
-        tail_plausible.push(probe_ok && !probe_all_zero && !probe_is_header);
+    if readable && starts_gap_file(sample) {
+        flags |= FILE_START;
     }
-    if filler.len() < capacity {
-        filler.shrink_to_fit();
-        header.shrink_to_fit();
-        tail_plausible.shrink_to_fit();
+    if prefix.is_some_and(|bytes| {
+        !bytes.iter().all(|&byte| byte == 0) && !starts_with_file_header(bytes)
+    }) {
+        flags |= TAIL;
     }
-    Ok(GapFlags {
-        start,
-        cluster_size,
-        filler,
-        header,
-        tail_plausible,
-    })
+    flags
 }
 
-pub(super) fn gap_cluster_matches(flags: &GapFlags, cut: u64, tail_start: u64) -> u64 {
-    if tail_start <= cut || flags.cluster_size == 0 {
-        return 0;
-    }
-    // Clusters before the flags' first cluster are unknown and do not match.
-    let first = cut.max(flags.start).saturating_sub(flags.start) / flags.cluster_size;
-    let last = tail_start.saturating_sub(flags.start) / flags.cluster_size;
-    (first..last)
-        .filter(|&index| {
-            let index = usize::try_from(index).unwrap_or(usize::MAX);
-            flags.filler.get(index).copied().unwrap_or(false)
-                || flags.header.get(index).copied().unwrap_or(false)
-        })
-        .count() as u64
-}
-
-type GapFlagKey = (u64, u64, u64);
-
-/// H-39/D-143: filler, header and tail-plausibility flags of consecutive
-/// clusters, index 0 being the cluster at `start`. An offset outside the
-/// flags is unknown: no filler, no header, and the tail probe falls back to a
-/// direct read.
+/// H-39/D-810: what the first bytes of the clusters behind a head say. The
+/// first entry is the head's own cluster. A cluster without an entry is
+/// unknown: no filler, no file start, and the tail probe reads it.
+#[derive(Default)]
 pub(in crate::scan) struct GapFlags {
-    pub(in crate::scan) start: u64,
-    cluster_size: u64,
-    pub(in crate::scan) filler: Vec<bool>,
-    header: Vec<bool>,
-    pub(in crate::scan) tail_plausible: Vec<bool>,
+    clusters: Vec<u8>,
 }
 
 impl GapFlags {
-    fn empty(start: u64, cluster_size: u64) -> Self {
-        Self {
-            start,
-            cluster_size,
-            filler: Vec::new(),
-            header: Vec::new(),
-            tail_plausible: Vec::new(),
-        }
+    fn get(&self, index: u64) -> Option<u8> {
+        self.clusters.get(usize::try_from(index).ok()?).copied()
     }
 
-    fn index(&self, offset: u64) -> Option<usize> {
-        if self.cluster_size == 0 {
-            return None;
-        }
-        let delta = offset.checked_sub(self.start)?;
-        usize::try_from(delta / self.cluster_size).ok()
+    fn has(&self, index: u64, flags: u8) -> bool {
+        self.get(index).is_some_and(|found| found & flags != 0)
     }
 
-    pub(in crate::scan) fn filler(&self, offset: u64) -> bool {
-        self.index(offset)
-            .and_then(|index| self.filler.get(index))
-            .copied()
-            .unwrap_or(false)
+    pub(in crate::scan) fn filler(&self, index: u64) -> bool {
+        self.has(index, FILLER)
     }
 
-    pub(in crate::scan) fn tail_plausible(&self, offset: u64) -> Option<bool> {
-        self.index(offset)
-            .and_then(|index| self.tail_plausible.get(index))
-            .copied()
+    /// Filler or the start of another file: what a real gap consists of.
+    pub(in crate::scan) fn explains_gap(&self, index: u64) -> bool {
+        self.has(index, FILLER | FILE_START)
     }
 
-    /// Bytes held, counted from capacity (one byte per `bool`).
-    pub(in crate::scan) fn bytes(&self) -> u64 {
-        (self.filler.capacity() + self.header.capacity() + self.tail_plausible.capacity()) as u64
+    /// `None` when the cluster is unknown.
+    pub(in crate::scan) fn tail_plausible(&self, index: u64) -> Option<bool> {
+        self.get(index).map(|flags| flags & TAIL != 0)
     }
 }
 
-/// One head's request for gap flags: the extent key, the head offset and the
-/// span its joins can reach.
+/// The clusters that the joins of one head can look at.
 #[derive(Clone, Copy)]
 pub(in crate::scan) struct GapFlagRequest {
-    pub(in crate::scan) key: GapFlagKey,
+    pub(in crate::scan) cluster_size: u64,
+    /// The head, on a cluster boundary.
     pub(in crate::scan) head: u64,
-    pub(in crate::scan) span: u64,
+    /// Clusters from the head on.
+    pub(in crate::scan) count: u64,
     pub(in crate::scan) deadline: Instant,
 }
 
-/// Bytes charged for `count` clusters: three one-byte flags each.
-pub(in crate::scan) fn gap_flag_bytes(count: u64) -> u64 {
-    count.saturating_mul(3)
-}
-
-/// D-144 (LZ-16): head windows kept at once. Heads close together share a
-/// window, so a few cover a run of candidates without holding much memory.
-pub(in crate::scan) const GAP_FLAG_WINDOWS: usize = 4;
-
-/// A cached head window: the extent key, its first cluster offset and its
-/// cluster count.
-type GapFlagWindowKey = (GapFlagKey, u64, u64);
-
+/// The flags of the clusters behind the current head.
+///
+/// D-810: heads come in image order, so one window moves along with them. It
+/// drops the clusters in front of the new head and reads only those behind
+/// its end: no cluster is read twice, and none that no head can reach. One
+/// byte per cluster is charged to `--max-memory` (D-143) and given back when
+/// the fragment pass ends.
 #[derive(Default)]
-pub(in crate::scan) struct GapFlagCache {
-    pub(in crate::scan) entries: HashMap<GapFlagKey, Arc<GapFlags>>,
-    /// D-144 (LZ-16): recently used head windows, oldest first. Their bytes
-    /// are part of `bytes` and released when a window is evicted.
-    pub(in crate::scan) windows: VecDeque<(GapFlagWindowKey, Arc<GapFlags>, u64)>,
-    pub(in crate::scan) bytes: u64,
+pub(in crate::scan) struct GapFlagWindow {
+    start: u64,
+    cluster_size: u64,
+    flags: GapFlags,
+    /// Bytes charged for `flags`.
+    pub(in crate::scan) charged: u64,
 }
 
-impl GapFlagCache {
-    /// Return the flags for one volume extent, computing and caching them on
-    /// first use; a hit shares the cached flags without copying them. The
-    /// cache is released to the shared budget when the fragment pass ends.
+impl GapFlagWindow {
+    /// The flags of the clusters that `request` names, or of as many as fit in
+    /// the budget: none, if it has no room for them.
     ///
-    /// D-143 (LZ-04): the flags are charged to the budget before they are
-    /// allocated. When the whole extent does not fit, a window around the
-    /// head is used instead. D-144 (LZ-16): that window starts at a
-    /// span-sized block boundary and covers two blocks, so every head in the
-    /// same block reuses it; the last few windows stay cached. When the
-    /// window does not fit either, only the clusters this head can join
-    /// (`head` to `head + span`) are computed, held by the returned guard and
-    /// not cached. When even those do not fit, the flags are empty: gaps
-    /// count as unexplained and tails are probed directly.
-    pub(in crate::scan) fn flags<'b>(
-        &mut self,
-        ctx: &CandidateJoinsCtx<'b>,
-        base: u64,
-        span: u64,
-    ) -> Result<(Arc<GapFlags>, Option<BudgetGuard<'b>>)> {
-        let request = GapFlagRequest {
-            key: (base, ctx.fs.cluster_size, ctx.cand.extent_end),
-            head: ctx.cand.offset,
-            span,
-            deadline: ctx.frag_deadline,
-        };
-        self.fetch(ctx.source, ctx.budget, ctx.stop, &request)
-    }
-
-    pub(in crate::scan) fn fetch<'b>(
+    /// D-507 (review R4): the bytes are charged, so an allocator that still
+    /// refuses them is the system running out of memory below `--max-memory`.
+    /// That ends the scan, as it does for a fragment head (D-346).
+    pub(in crate::scan) fn cover(
         &mut self,
         source: &dyn ImageSource,
-        budget: &'b MemoryBudget,
+        budget: &MemoryBudget,
         stop: &Stop,
         request: &GapFlagRequest,
-    ) -> Result<(Arc<GapFlags>, Option<BudgetGuard<'b>>)> {
+    ) -> Result<&GapFlags> {
         let GapFlagRequest {
-            key,
+            cluster_size,
             head,
-            span,
+            count,
             deadline,
         } = *request;
-        if let Some(flags) = self.entries.get(&key) {
-            return Ok((Arc::clone(flags), None));
+        self.move_to(head, cluster_size);
+        let known = self.flags.clusters.len() as u64;
+        if count <= known || cluster_size == 0 {
+            return Ok(&self.flags);
         }
-        let (base, cluster_size, extent_end) = key;
-        if cluster_size == 0 {
-            return Ok((Arc::new(GapFlags::empty(base, cluster_size)), None));
-        }
-        let count = (extent_end.saturating_sub(base) / cluster_size).saturating_add(1);
-        let want = gap_flag_bytes(count);
-        // H-53: a non-blocking probe cannot make the fragment stage wait
-        // while it holds other buffers.
-        if budget
-            .try_reserve(want, "caching fragment-recovery gap flags")
+        // H-53: a probe that does not block cannot make the fragment stage
+        // wait while it holds other buffers.
+        let more = count.saturating_sub(self.charged);
+        if !budget
+            .try_reserve(more, "caching fragment-recovery gap flags")
             .unwrap_or(false)
         {
-            // An error below returns the charge; success keeps it in the cache.
-            let mut guard = BudgetGuard::assume(budget, want);
-            let flags = gap_cluster_flags(source, base, cluster_size, count, stop, deadline)?;
-            guard.disarm();
-            let held = flags.bytes().min(want);
-            budget.release(want - held);
-            self.bytes = self.bytes.saturating_add(held);
-            let flags = Arc::new(flags);
-            self.entries.insert(key, Arc::clone(&flags));
-            return Ok((flags, None));
+            self.clear(budget);
+            return Ok(&self.flags);
         }
-        if let Some(found) = self.window(source, budget, stop, request)? {
-            return Ok(found);
-        }
-        let first = head.saturating_sub(base) / cluster_size;
-        let start = base.saturating_add(first.saturating_mul(cluster_size));
-        let last = head.saturating_add(span).min(extent_end);
-        let count = (last.saturating_sub(start) / cluster_size).saturating_add(1);
-        let want = gap_flag_bytes(count);
-        if budget
-            .try_reserve(want, "fragment-recovery gap flags for one head")
-            .unwrap_or(false)
-        {
-            let guard = BudgetGuard::assume(budget, want);
-            let flags = gap_cluster_flags(source, start, cluster_size, count, stop, deadline)?;
-            return Ok((Arc::new(flags), Some(guard)));
-        }
-        Ok((Arc::new(GapFlags::empty(base, cluster_size)), None))
-    }
-
-    /// D-144 (LZ-16): the block-aligned window holding `head` and every
-    /// cluster up to `head + span`, from the cache or newly computed. A
-    /// complete window is cached, evicting the oldest past
-    /// [`GAP_FLAG_WINDOWS`]; one cut short by the deadline is returned with
-    /// its guard and not cached. `None` when it cannot be charged.
-    fn window<'b>(
-        &mut self,
-        source: &dyn ImageSource,
-        budget: &'b MemoryBudget,
-        stop: &Stop,
-        request: &GapFlagRequest,
-    ) -> Result<Option<(Arc<GapFlags>, Option<BudgetGuard<'b>>)>> {
-        let (base, cluster_size, extent_end) = request.key;
-        let block = request.span.div_ceil(cluster_size).max(1);
-        let last = extent_end.saturating_sub(base) / cluster_size;
-        let first = request.head.saturating_sub(base) / cluster_size / block * block;
-        if first > last {
-            return Ok(None);
-        }
-        let count = block
-            .saturating_mul(2)
-            .min(last.saturating_sub(first).saturating_add(1));
-        let Some(start) = first
-            .checked_mul(cluster_size)
-            .and_then(|rel| base.checked_add(rel))
-        else {
-            return Ok(None);
+        self.charged = self.charged.saturating_add(more);
+        let refused = || AllocationFailed("cannot allocate fragment-recovery gap flags".into());
+        let missing = usize::try_from(count - known).map_err(|_| refused())?;
+        let clusters = &mut self.flags.clusters;
+        clusters.try_reserve_exact(missing).map_err(|_| refused())?;
+        let mut sample = [0u8; 64];
+        let sample_len = usize::try_from(cluster_size).map_or(sample.len(), |c| c.min(64));
+        let Some(sample) = sample.get_mut(..sample_len) else {
+            return Ok(&self.flags);
         };
-        let window_key = (request.key, start, count);
-        if let Some(index) = self.windows.iter().position(|(k, _, _)| *k == window_key) {
-            if let Some(entry) = self.windows.remove(index) {
-                let flags = Arc::clone(&entry.1);
-                self.windows.push_back(entry);
-                return Ok(Some((flags, None)));
+        for index in known..count {
+            let read = index - known;
+            if read.is_multiple_of(4096) && (stop.check() || Instant::now() >= deadline) {
+                break;
             }
+            let offset = index
+                .checked_mul(cluster_size)
+                .and_then(|rel| head.checked_add(rel));
+            clusters.push(offset.map_or(0, |offset| sample_cluster(source, offset, sample)));
         }
-        let want = gap_flag_bytes(count);
-        let mut reserved = budget
-            .try_reserve(want, "caching fragment-recovery gap flags for nearby heads")
-            .unwrap_or(false);
-        if !reserved && !self.windows.is_empty() {
-            while let Some((_, _, held)) = self.windows.pop_front() {
-                self.release_window(budget, held);
-            }
-            reserved = budget
-                .try_reserve(want, "caching fragment-recovery gap flags for nearby heads")
-                .unwrap_or(false);
-        }
-        if !reserved {
-            return Ok(None);
-        }
-        let mut guard = BudgetGuard::assume(budget, want);
-        let flags = Arc::new(gap_cluster_flags(
-            source,
-            start,
-            cluster_size,
-            count,
-            stop,
-            request.deadline,
-        )?);
-        if flags.filler.len() as u64 != count {
-            // Cut short by the deadline: usable for this head only.
-            return Ok(Some((flags, Some(guard))));
-        }
-        guard.disarm();
-        let held = flags.bytes().min(want);
-        budget.release(want - held);
-        if self.windows.len() >= GAP_FLAG_WINDOWS {
-            if let Some((_, _, old)) = self.windows.pop_front() {
-                self.release_window(budget, old);
-            }
-        }
-        self.bytes = self.bytes.saturating_add(held);
-        self.windows
-            .push_back((window_key, Arc::clone(&flags), held));
-        Ok(Some((flags, None)))
+        Ok(&self.flags)
     }
 
-    fn release_window(&mut self, budget: &MemoryBudget, held: u64) {
-        self.bytes = self.bytes.saturating_sub(held);
-        budget.release(held);
+    /// Make `head` the first cluster, keeping what is known behind it.
+    fn move_to(&mut self, head: u64, cluster_size: u64) {
+        let passed = head
+            .checked_sub(self.start)
+            .filter(|delta| {
+                self.cluster_size == cluster_size
+                    && cluster_size != 0
+                    && delta.is_multiple_of(cluster_size)
+            })
+            .and_then(|delta| usize::try_from(delta / cluster_size).ok())
+            .unwrap_or(usize::MAX);
+        let clusters = &mut self.flags.clusters;
+        clusters.drain(..passed.min(clusters.len()));
+        self.start = head;
+        self.cluster_size = cluster_size;
+    }
+
+    /// Free the flags, then their charge.
+    pub(in crate::scan) fn clear(&mut self, budget: &MemoryBudget) {
+        self.flags = GapFlags::default();
+        budget.release(self.charged);
+        self.charged = 0;
     }
 }
