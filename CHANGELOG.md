@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **ZIP archives of many streamed entries are carved again.** An intact
+  archive whose entries store their sizes after the data (common for JAR
+  files and for archives written to a pipe) used up `--max-work-per-candidate`
+  after a few hundred entries and was reported as `WORK_LIMIT` instead of
+  being written. The limit now counts the bytes actually searched.
+
 ## [0.1.0] — 2026-12-23
 
 First public version, *Lazare, veni foras*.

@@ -9876,3 +9876,26 @@ the ext backup superblock, exit code 5 and the `--no-fs` rules of each
 recovery method are now described where users look for them. Tests:
 `ui::banner::tests::the_text_rows_end_in_the_same_column_and_carry_the_version`
 and `ui_output` window-banner tests updated to the new row.
+
+## D-792. Finding a ZIP data descriptor costs the bytes searched (2026-12-24)
+
+`find_descriptor` charged the whole rest of the carve buffer to
+`--max-work-per-candidate` for every entry whose sizes follow its data
+(general-purpose bit 3), although the search normally ends a few KB further
+on. An intact archive of a few hundred such entries therefore passed the
+512 MiB default and was not written: on a 26 GB case image two whole archives
+(1,136 and 1,050 entries, 3.9 and 2.0 MB) were lost to 1,489 `WORK_LIMIT`
+candidates. The search now charges the span up to each signature it looks
+at, and the rest of the buffer only when it finds no descriptor, so a buffer
+of false signatures still meets the limit.
+
+Measured on that image: both archives are written with default options, and
+the 80 MiB around them scan in 2.9 s without a `WORK_LIMIT` (2.6 s before,
+with it). The entries inside an intact archive are still each walked to its
+end before they are rejected, as they always were for archives that store
+their sizes: a 17 MB archive of 8,000 entries takes 22 s when streamed (5 s
+before, not written) and 30 s with stored sizes (unchanged). Skipping the
+known entries of an archive already carved is left to the work on partial
+archives. Tests:
+`work_budgets::d792_a_zip_of_many_streamed_entries_fits_the_default_work_limit`,
+`work_budgets::d792_a_missing_zip_descriptor_is_still_charged`.

@@ -295,3 +295,114 @@ fn d497_large_png_under_the_default_max_size_fits_the_default_work_limit() {
         lazare::scan::default_max_work_per_candidate(64 << 20)
     );
 }
+
+/// A ZIP written to a stream: every entry has bit 3 set, no sizes in its
+/// local header, and a data descriptor after its data.
+fn streamed_zip(entries: usize, body_len: usize) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for index in 0..entries {
+        let body: Vec<u8> = (0..body_len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&body).unwrap();
+        let packed = encoder.finish().unwrap();
+        let name = format!("d/{index:05}.bin");
+        let offset = u32::try_from(out.len()).unwrap();
+        let sizes = [
+            crc32fast::hash(&body),
+            u32::try_from(packed.len()).unwrap(),
+            u32::try_from(body.len()).unwrap(),
+        ];
+        // Version 2.0, bit 3, deflate, then time and date.
+        let shared = [20u16, 8, 8, 0, 0x21];
+        out.extend_from_slice(b"PK\x03\x04");
+        shared
+            .iter()
+            .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&packed);
+        out.extend_from_slice(b"PK\x07\x08");
+        sizes
+            .iter()
+            .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        shared
+            .iter()
+            .for_each(|v| central.extend_from_slice(&v.to_le_bytes()));
+        sizes
+            .iter()
+            .for_each(|v| central.extend_from_slice(&v.to_le_bytes()));
+        central.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let directory = u32::try_from(out.len()).unwrap();
+    let count = u16::try_from(entries).unwrap().to_le_bytes();
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&count);
+    out.extend_from_slice(&count);
+    out.extend_from_slice(&u32::try_from(central.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    out
+}
+
+/// D-792: finding an entry's data descriptor costs the bytes searched, not
+/// the whole rest of the buffer. An intact archive of 1,000 streamed entries
+/// (1.6 MB) used to pass 512 MiB of work and was not written.
+#[test]
+fn d792_a_zip_of_many_streamed_entries_fits_the_default_work_limit() {
+    let zip = streamed_zip(1000, 1500);
+    let mut image = vec![0u8; 4096];
+    image.extend_from_slice(&zip);
+    image.extend_from_slice(&[0u8; 4096]);
+    let mut opts = scan_options(vec![FileType::Zip], ScanMode::Raw);
+    opts.max_work_per_candidate = lazare::scan::default_max_work_per_candidate(opts.max_size);
+
+    let report = run_raw(image, &opts).unwrap();
+    assert!(
+        report.warnings.iter().all(|w| w.code != "WORK_LIMIT"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].offset, 4096);
+    assert_eq!(report.files[0].size, zip.len() as u64);
+    assert_eq!(report.files[0].sha256, lazare::util::sha256_hex(&zip));
+}
+
+/// D-792: the search for a descriptor that never comes is still charged: the
+/// reads of the growing buffer take 1.6 MB of the 2.5 MB allowed, the search
+/// takes the rest.
+#[test]
+fn d792_a_missing_zip_descriptor_is_still_charged() {
+    let mut image = streamed_zip(1, 600);
+    image.truncate(300);
+    for _ in 0..40_000 {
+        // A descriptor signature whose compressed size does not match.
+        image.extend_from_slice(b"PK\x07\x08\0\0\0\0\x01\0\0\0\x01\0\0\0");
+    }
+    let mut opts = scan_options(vec![FileType::Zip], ScanMode::Raw);
+    opts.max_work_per_candidate = 2_500_000;
+
+    let report = run_raw(image, &opts).unwrap();
+    assert_code(&report, "WORK_LIMIT");
+    assert!(report.files.is_empty());
+}

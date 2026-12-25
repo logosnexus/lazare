@@ -224,6 +224,11 @@ struct Descriptor {
 
 /// Locate the data descriptor of a bit-3 entry without inflating: the
 /// descriptor's compressed size must equal the distance from the data start.
+///
+/// D-792: the work charged is the bytes searched. The searched spans of an
+/// intact archive's entries do not overlap, so walking it costs its length;
+/// charging the whole rest of the buffer for every entry made an archive of a
+/// few hundred streamed entries exceed the default work limit.
 fn find_descriptor(
     data: &[u8],
     data_start: usize,
@@ -232,8 +237,10 @@ fn find_descriptor(
     let Some(tail) = data.get(data_start..) else {
         return Ok(None);
     };
-    charge(work, tail.len())?;
+    let mut searched = 0usize;
     for rel in memchr::memmem::find_iter(tail, b"PK") {
+        charge(work, rel.saturating_sub(searched))?;
+        searched = rel;
         let q = data_start.saturating_add(rel);
         let Some(sig) = le32(data, q) else {
             continue;
@@ -272,6 +279,7 @@ fn find_descriptor(
             }
         }
     }
+    charge(work, tail.len().saturating_sub(searched))?;
     Ok(None)
 }
 
