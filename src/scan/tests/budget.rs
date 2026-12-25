@@ -775,7 +775,10 @@ fn d741_crop_repair_rebuild_uses_the_recorded_limits() {
     data.custom = None;
     data.candidate.kind = FileType::Png;
     data.output_len = replacement.len() as u64;
-    data.crop_repair = Some(full);
+    data.crop_repair = Some(CropRepair {
+        limits: full,
+        kept: None,
+    });
     // A pool whose pinned records leave little more than the rebuild needs.
     let need = cut.len() as u64 + data.output_len;
     let budget = Arc::new(MemoryBudget::new(64 << 20));

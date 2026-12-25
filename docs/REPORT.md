@@ -766,7 +766,7 @@ streamed through a buffered writer into the atomic temporary file, so it is not
 first materialised as a second complete byte vector; the emitted bytes are
 unchanged.
 
-Nested suppression applies only when the parent file has `status = complete` and a `carved_size` larger than the child, and never to a file that merely lies between the pieces of a fragmented parent. The parent ends at the parsed footer rather than extending to the end of the cluster, so it does not swallow a physically subsequent file.
+Nested suppression applies only when the parent file has `status = complete` and a `carved_size` larger than the child, and never to a file that merely lies between the pieces of a fragmented parent. The parent ends at the parsed footer rather than extending to the end of the cluster, so it does not swallow a physically subsequent file. A repaired ZIP counts only up to the last entry it holds.
 
 ### 3.8. Repairing truncated files
 

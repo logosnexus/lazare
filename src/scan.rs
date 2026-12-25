@@ -233,12 +233,11 @@ struct CarvedData {
     repaired: bool,
     /// Dynamic repair bytes appended by the write stage (empty when unchanged).
     repair_suffix: Vec<u8>,
-    /// The output is a PNG/JPEG crop repair. D-310: its bytes are not kept;
-    /// the write stage rebuilds them from the source prefix (the repair is
-    /// deterministic) and the recorded digest proves the rebuild matches.
-    /// D-741 (review N16): the limits it was built under, so the rebuild
-    /// uses the same ones and not the smaller pool left at write time.
-    crop_repair: Option<ValidationLimits>,
+    /// The output is a repair that replaces the carved bytes. D-310: its
+    /// bytes are not kept; the write stage rebuilds them from the source
+    /// prefix (the repair is deterministic) and the recorded digest proves
+    /// the rebuild matches.
+    crop_repair: Option<CropRepair>,
     /// Row coverage of a successful crop repair.
     recovered_rows: Option<u32>,
     total_rows: Option<u32>,
@@ -260,6 +259,28 @@ struct CarvedData {
     join_alternatives: Option<Vec<JoinAlternative>>,
     /// D-411: set only for a carve from a user-defined signature.
     custom: Option<custom::CustomCarve>,
+}
+
+/// A PNG, JPEG or ZIP repair that replaces the carved bytes.
+#[derive(Debug, Clone, Copy)]
+struct CropRepair {
+    /// D-741 (review N16): the limits it was built under, so the rebuild
+    /// uses the same ones and not the smaller pool left at write time.
+    limits: ValidationLimits,
+    /// D-800: for a ZIP, how many of the carved bytes it holds. It ends
+    /// before the first damaged entry; what follows is not in the output.
+    kept: Option<u64>,
+}
+
+impl CarvedData {
+    /// D-800: where the part of the image that the output holds ends.
+    fn covered_end(&self) -> u64 {
+        let len = self
+            .crop_repair
+            .and_then(|repair| repair.kept)
+            .unwrap_or(self.analysis.end as u64);
+        self.candidate.offset.saturating_add(len)
+    }
 }
 
 /// Result of the optional B-06 stage (H-29).

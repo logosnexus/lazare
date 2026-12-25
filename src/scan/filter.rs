@@ -162,7 +162,7 @@ fn suppressed_flags(
         candidates
             .get(i)
             .map_or((u64::MAX, std::cmp::Reverse(0)), |c| {
-                (c.candidate.offset, std::cmp::Reverse(c.analysis.end))
+                (c.candidate.offset, std::cmp::Reverse(c.covered_end()))
             })
     });
     let mut stack: Vec<usize> = Vec::new();
@@ -171,14 +171,9 @@ fn suppressed_flags(
             continue;
         };
         let child_start = child.candidate.offset;
-        let child_end = child_start.saturating_add(child.analysis.end as u64);
+        let child_end = child.covered_end();
         while let Some(&top) = stack.last() {
-            let parent_end = candidates.get(top).map_or(0, |candidate| {
-                candidate
-                    .candidate
-                    .offset
-                    .saturating_add(candidate.analysis.end as u64)
-            });
+            let parent_end = candidates.get(top).map_or(0, CarvedData::covered_end);
             if parent_end <= child_start {
                 stack.pop();
             } else {
@@ -191,9 +186,9 @@ fn suppressed_flags(
                 return false;
             };
             let p_start = p.candidate.offset;
-            let p_end = p_start.saturating_add(p.analysis.end as u64);
+            let p_end = p.covered_end();
             let surrounds = p.analysis.complete
-                && p.analysis.end > child.analysis.end
+                && p_end.saturating_sub(p_start) > child_end.saturating_sub(child_start)
                 && p_start <= child_start
                 && p_end >= child_end;
             if !surrounds {

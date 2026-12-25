@@ -1463,6 +1463,16 @@ pub(crate) fn build_repair(
     Ok(Ok(out))
 }
 
+/// D-800: how many bytes of the damaged archive a file made by
+/// [`build_repair`] starts with; the rebuilt directory follows them.
+pub(crate) fn repaired_prefix(rebuilt: &[u8]) -> Option<u64> {
+    let record = rebuilt.len().checked_sub(EOCD_LEN)?;
+    if le32(rebuilt, record)? != EOCD_SIG {
+        return None;
+    }
+    le32(rebuilt, record + 16).map(u64::from)
+}
+
 /// The signature that opens an end-of-central-directory record, as the
 /// bytes B-06 searches for (D-152).
 pub(crate) const EOCD_NEEDLE: &[u8] = b"PK\x05\x06";

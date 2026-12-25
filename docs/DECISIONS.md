@@ -10069,3 +10069,20 @@ loses none; 97.5 % of them pass an independent decoder, and the 461 damaged
 PNGs among them are all labelled `suspect`.
 Tests: `cli_contract::d799_*`, `metadata::d799_*`,
 `custom_signatures::d799_*`.
+
+## D-800. A repaired ZIP covers only the entries it holds (2026-12-24)
+
+`--repair` rebuilds a cut ZIP from its leading entries and stops before the
+first one whose data does not verify. The repaired file still counted as
+covering everything up to the cut, so the nested-file rule dropped the intact
+entries behind the damaged one: a ZIP with nine entries, the last cut and the
+fourth damaged, came out as entries 0 to 2, and entries 4 to 7 were lost
+without a word. The same scan without `--repair` keeps their bytes.
+
+The record of such a repair now says how many of the carved bytes the output
+holds, read from the rebuilt directory's offset, and the nested-file rule uses
+that as the file's end. The damaged entry is written as it is in the image,
+and the intact ones behind it are repaired into an archive of their own.
+`carved_size` and `sha256_original` still describe all bytes read. PNG and
+JPEG repairs are unchanged. Test:
+`cut_zips::a_repaired_zip_does_not_hide_the_entries_behind_a_damaged_one`.

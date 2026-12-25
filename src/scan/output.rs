@@ -614,7 +614,7 @@ fn stage_output(
     // D-310: a crop repair is rebuilt here, under the pool, instead of being
     // held from carving to writing. The guard covers the prefix and the
     // rebuilt bytes until the file is written.
-    let (_crop_guard, replacement) = if let Some(limits) = data.crop_repair {
+    let (_crop_guard, replacement) = if let Some(CropRepair { limits, .. }) = data.crop_repair {
         // D-340: a stop while waiting for the memory skips this file; the
         // write loop then ends at its next stop check.
         let Some((guard, bytes)) = rebuild_crop_repair(source, data, (limits, stop), budget)?

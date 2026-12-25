@@ -31,6 +31,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
   in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
   note `NESTED_KEPT` counts the files that are kept for this reason.
+- **`--repair` no longer loses the end of a damaged ZIP.** A cut ZIP, DOCX,
+  XLSX or PPTX is repaired from the entries in front of the first damaged one.
+  The intact entries behind it were then dropped as if they were part of the
+  repaired file. They are now written as an archive of their own, and the
+  damaged part as it is in the image.
 - **A stopped run says what it did not write.** Carved files are written at
   the end of a run, so a Ctrl-C or `--time-budget` before that leaves none of
   them, while the exit code table said that the files already written are

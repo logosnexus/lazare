@@ -386,7 +386,14 @@ fn finalize_carved(ctx: CarveFinalize<'_>) -> Result<CarvedData, CarveOutcome> {
         sha256_original: repair.sha256_original,
         repaired: repair.repaired,
         repair_suffix: repair.suffix,
-        crop_repair: repair.replacement.is_some().then_some(limits),
+        crop_repair: repair.replacement.as_deref().map(|rebuilt| CropRepair {
+            limits,
+            kept: if cand.kind.is_zip_container() {
+                crate::signatures::zip::repaired_prefix(rebuilt)
+            } else {
+                None
+            },
+        }),
         recovered_rows: repair.recovered_rows,
         total_rows: repair.total_rows,
         validation,
