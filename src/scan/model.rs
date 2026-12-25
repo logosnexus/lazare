@@ -189,8 +189,10 @@ pub struct ReportOptions {
     pub types: Vec<String>,
     /// Scan mode (raw or filesystem-aware).
     pub mode: String,
-    /// Minimum carved file size in bytes.
+    /// Smallest truncated or repaired file to write, in bytes.
     pub min_size: u64,
+    /// Smallest complete file to write, in bytes (D-799).
+    pub min_complete_size: u64,
     /// Maximum carved file size in bytes.
     pub max_size: u64,
     /// Maximum size for truncated/partial carvings in bytes.

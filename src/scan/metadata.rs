@@ -145,7 +145,11 @@ pub(super) fn metadata_limits(opts: &ScanOptions, held_bytes: u64) -> (MetadataL
     if output < cap.0 {
         cap = (output, CapSource::Output);
     }
-    limits.min_size = opts.min_size.max(limits.min_size);
+    // D-799: which floor holds is known once an entry's data is parsed.
+    limits.min_size = opts
+        .min_size
+        .min(opts.min_complete_size)
+        .max(limits.min_size);
     limits.max_entry_bytes = cap.0;
     limits.max_output_bytes = output;
     limits.max_candidates = effective_max_candidates(opts);
@@ -643,15 +647,19 @@ fn metadata_analysis_for_entry(
     data: &[u8],
 ) -> Option<(FileType, Analysis, WorkCounter)> {
     if data.len() < ctx.limits.min_size as usize {
-        state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
         return None;
     }
+    // D-799: below `--min-size` only a complete file is wanted. Anything else
+    // that small is left out for its size and is no parse failure.
+    let small = (data.len() as u64) < ctx.opts.min_size;
     let matching: Vec<FileType> = FileType::all()
         .into_iter()
         .filter(|kind| kind.matches_head(data))
         .collect();
     if matching.is_empty() {
-        state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+        if !small {
+            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+        }
         return None;
     }
     // The OOXML types and ZIP share one header (D-137, D-142): try each selected type and
@@ -691,11 +699,14 @@ fn metadata_analysis_for_entry(
     let Some((kind, analysis, work)) = found else {
         if work_limited {
             state.stats.work_limited = state.stats.work_limited.saturating_add(1);
-        } else {
+        } else if !small {
             state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
         }
         return None;
     };
+    if small && !analysis.complete {
+        return None;
+    }
     let prefix = analysis.end.min(data.len());
     // D-151: an entry that the per-entry cap clipped is the front of a real
     // file, bounded already by `--max-size`, the memory left and `--max-output`,

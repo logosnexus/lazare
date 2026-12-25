@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::mixed_raw_image;
+use common::{mixed_raw_image, png_1x1};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -851,6 +851,53 @@ fn verbose_prints_each_carved_file_exactly_once() {
         .filter(|line| line.starts_with("[+] "))
         .collect();
     assert_eq!(lines.len(), 3, "verbose lines: {lines:#?}");
+}
+
+/// D-799: without `--min-size` a complete file is written whatever its size
+/// and only a truncated one has to reach 256 bytes. A size that is given holds
+/// for both.
+#[test]
+fn d799_the_default_size_floor_is_for_truncated_files_only() {
+    let png = png_1x1();
+    let (whole, cut) = (png.len(), png.len() - 12);
+    let mut bytes = vec![0u8; 4096];
+    bytes.extend_from_slice(&png);
+    bytes.resize(8192, 0);
+    bytes.extend_from_slice(&png[..cut]);
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("small.img");
+    fs::write(&image, bytes).unwrap();
+    let between = (cut + 1).to_string();
+    let cases: [(&[&str], &[u64], [u64; 2]); 4] = [
+        (&[], &[4096], [256, 0]),
+        (&["--min-size", "1"], &[4096, 8192], [1, 1]),
+        (&["--min-size", &between], &[4096], [cut as u64 + 1; 2]),
+        (&["--min-size", "256"], &[], [256, 256]),
+    ];
+    assert!(whole < 256);
+    for (extra, offsets, floors) in cases {
+        let name = extra.join("");
+        let report_path = dir.path().join(format!("{name}.json"));
+        let out_dir = dir.path().join(format!("out{name}"));
+        let mut args = vec!["scan", image.to_str().unwrap(), "--mode", "raw", "--no-fs"];
+        args.extend(["--quiet", "-o", out_dir.to_str().unwrap()]);
+        args.extend(["--json-report", report_path.to_str().unwrap()]);
+        args.extend(extra);
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+        let files = report["files"].as_array().unwrap();
+        let written: Vec<u64> = files
+            .iter()
+            .map(|f| f["offset"].as_u64().unwrap())
+            .collect();
+        assert_eq!(written, offsets, "{extra:?}: {report:#}");
+        assert_eq!(report["stats"]["below_min_size"], 2 - offsets.len());
+        let options = &report["options"];
+        assert_eq!(options["min_size"], floors[0]);
+        assert_eq!(options["min_complete_size"], floors[1]);
+    }
 }
 
 #[test]

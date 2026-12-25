@@ -43,6 +43,9 @@ pub const DEFAULT_TIME_BUDGET_SECS: u64 = 0;
 pub const MAX_THREADS: usize = 1024;
 /// Default cap on detailed `regions[]` rows (0 = unlimited; H-27).
 pub const DEFAULT_MAX_REGIONS: u64 = 4096;
+/// Default of `--min-size` for a truncated file, in bytes. A complete file
+/// is written whatever its size unless the option is given.
+pub const DEFAULT_MIN_SIZE: u64 = 256;
 
 pub(super) fn effective_max_candidates(opts: &ScanOptions) -> u64 {
     if opts.max_candidates == 0 {
@@ -136,8 +139,10 @@ pub struct ScanOptions {
     pub types: Vec<FileType>,
     /// Scan mode (raw or filesystem-aware).
     pub mode: ScanMode,
-    /// Minimum carved file size in bytes.
+    /// Smallest truncated or repaired file to write, in bytes.
     pub min_size: u64,
+    /// Smallest complete file to write, in bytes (`--min-size` sets both).
+    pub min_complete_size: u64,
     /// Maximum carved file size in bytes.
     pub max_size: u64,
     /// Maximum size for truncated/partial carvings in bytes.
@@ -224,6 +229,16 @@ pub struct ScanOptions {
 }
 
 impl ScanOptions {
+    /// D-799: the smallest size worth writing. A small prefix is hardly ever
+    /// of use, but a complete file is a file whatever its size.
+    pub(super) fn size_floor(&self, complete: bool) -> u64 {
+        if complete {
+            self.min_complete_size
+        } else {
+            self.min_size
+        }
+    }
+
     /// Serialisable snapshot of the effective options for the report.
     pub fn report_options(&self) -> ReportOptions {
         let max_candidates = effective_max_candidates(self);
@@ -232,6 +247,7 @@ impl ScanOptions {
             types: self.types.iter().map(|t| t.ext().to_string()).collect(),
             mode: self.mode.as_str().to_string(),
             min_size: self.min_size,
+            min_complete_size: self.min_complete_size,
             max_size: self.max_size,
             max_truncated_size: self.max_truncated_size,
             max_memory: self.max_memory,
@@ -288,7 +304,8 @@ impl Default for ScanOptions {
         Self {
             types: FileType::all().to_vec(),
             mode: ScanMode::Auto,
-            min_size: 256,
+            min_size: DEFAULT_MIN_SIZE,
+            min_complete_size: 0,
             max_size: 64 * 1024 * 1024,
             max_truncated_size: 16 * 1024 * 1024,
             max_memory: 1024 * 1024 * 1024,

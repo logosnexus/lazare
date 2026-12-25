@@ -43,7 +43,7 @@ fn head_quality_ok(analysis: &Analysis, bytes_len: usize, opts: &ScanOptions) ->
         && analysis.end <= bytes_len
         && analysis.complete
         && analysis.score >= opts.min_score
-        && (analysis.end as u64) >= opts.min_size
+        && (analysis.end as u64) >= opts.size_floor(true)
 }
 
 /// H-30: a PNG head split inside a chunk fails deep validation but still has a

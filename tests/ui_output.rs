@@ -234,7 +234,7 @@ fn quiet_and_verbose_conflict() {
 
 #[test]
 fn verbosity_adds_rejections_then_signature_matches() {
-    // Default --min-size (256) rejects the tiny fixtures.
+    // --min-size 256 rejects the tiny fixtures.
     let dir = tempfile::tempdir().unwrap();
     let image = image_file(dir.path());
     let run = |extra: &[&str]| {
@@ -242,7 +242,7 @@ fn verbosity_adds_rejections_then_signature_matches() {
         let o = Command::new(bin())
             .args(["scan", image.to_str().unwrap(), "-o"])
             .arg(out_dir.path().join("o"))
-            .args(["--mode", "raw", "--no-fs"])
+            .args(["--mode", "raw", "--no-fs", "--min-size", "256"])
             .args(extra)
             .output()
             .unwrap();

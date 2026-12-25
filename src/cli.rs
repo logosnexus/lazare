@@ -15,7 +15,7 @@ use crate::io::{
 use crate::report;
 use crate::scan::{
     self, Fragment, MetadataPassStats, MetadataResult, ScanContext, ScanMode, ScanOptions,
-    ScanReport, VolumeSummary, Warning, DEFAULT_MAX_FRAGMENTS, SCHEMA_VERSION,
+    ScanReport, VolumeSummary, Warning, DEFAULT_MAX_FRAGMENTS, DEFAULT_MIN_SIZE, SCHEMA_VERSION,
 };
 use crate::signatures::DEFAULT_MAX_VALIDATOR_MEMORY;
 use crate::ui;
@@ -1213,7 +1213,8 @@ fn build_scan_options(
     let opts = ScanOptions {
         types: args.types.clone(),
         mode: args.mode,
-        min_size: args.min_size,
+        min_size: args.min_size.unwrap_or(DEFAULT_MIN_SIZE),
+        min_complete_size: args.min_size.unwrap_or(0),
         max_size: args.max_size,
         max_truncated_size: if args.max_truncated_size == 0 {
             u64::MAX

@@ -453,9 +453,9 @@ pub(super) struct ScanArgs {
     /// Validate structure only, or also decode the payload
     #[arg(help_heading = "Keep", display_order = 400, long, value_enum, value_name = "DEPTH", default_value_t = ValidationMode::Structure)]
     pub(super) validate: ValidationMode,
-    /// Smallest file to write (suffix K/M/G allowed)
-    #[arg(help_heading = "Keep", display_order = 410, long, value_name = "SIZE", value_parser = parse_size, default_value = "256")]
-    pub(super) min_size: u64,
+    /// Smallest file to write (suffix K/M/G allowed; default: 256 for a truncated file, any size for a complete one)
+    #[arg(help_heading = "Keep", display_order = 410, long, value_name = "SIZE", value_parser = parse_size)]
+    pub(super) min_size: Option<u64>,
     /// Lowest validation score to write (0-100)
     #[arg(help_heading = "Keep", display_order = 420, long, value_name = "SCORE", value_parser = clap::value_parser!(u8).range(0..=100), default_value_t = 50)]
     pub(super) min_score: u8,

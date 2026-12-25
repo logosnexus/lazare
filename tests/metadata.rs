@@ -58,6 +58,13 @@ fn scan(image: &[u8], dir: &Path, metadata: bool) -> Scan {
 }
 
 fn scan_with(image: &[u8], dir: &Path, metadata: bool, extra: &[&str]) -> Scan {
+    let mut args = vec!["--min-size", "1"];
+    args.extend(extra);
+    scan_sized(image, dir, metadata, &args)
+}
+
+/// [`scan_with`] without its `--min-size`.
+fn scan_sized(image: &[u8], dir: &Path, metadata: bool, extra: &[&str]) -> Scan {
     let img_path = dir.join("image.img");
     let out = dir.join("out");
     let json = dir.join("report.json");
@@ -77,7 +84,7 @@ fn scan_with(image: &[u8], dir: &Path, metadata: bool, extra: &[&str]) -> Scan {
     if !extra.contains(&"--types") {
         cmd.args(["--types", "jpeg,png,pdf"]);
     }
-    cmd.args(["--validate", "decode", "--min-size", "1"]);
+    cmd.args(["--validate", "decode"]);
     if !extra.contains(&"--max-output") {
         cmd.args(["--max-output", "134217728"]);
     }
@@ -297,6 +304,30 @@ fn fat_deleted_jpeg_png_pdf_are_recovered_with_exact_sha256_and_size() {
         assert!(row["original_name"].as_str().is_some());
         assert!(scan.files.iter().any(|f| sha256(f) == sha256(&payload)));
         assert_eq!(scan.report["options"]["metadata"], true);
+    }
+}
+
+/// D-799: by default a deleted file under 256 bytes is recovered when it is
+/// complete. One that is something else is left out and is no parse failure.
+#[test]
+fn d799_small_deleted_files_are_recovered_by_default() {
+    let picture = png_1x1();
+    let dir = tempfile::tempdir().unwrap();
+    let image = fat_image(&picture, None, true, false);
+    let found = scan_sized(&image, dir.path(), true, &[]);
+    let row = row_by_hash(&found.report, &sha256(&picture));
+    assert_eq!(row["contiguous_assumed"], true, "{}", found.report);
+
+    let cut = &picture[..picture.len() - 12];
+    for other in [
+        &b"a short text file, not a type that is searched for"[..],
+        cut,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = fat_image(other, None, true, false);
+        let found = scan_sized(&image, dir.path(), true, &[]);
+        assert_eq!(found.exit, 0, "{}", found.report);
+        assert!(found.files.is_empty(), "{}", found.report);
     }
 }
 

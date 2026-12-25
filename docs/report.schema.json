@@ -185,7 +185,8 @@
       "properties": {
         "types": { "type": "array", "items": { "type": "string" } },
         "mode": { "enum": ["auto", "unallocated", "raw", "allocated"] },
-        "min_size": { "type": "integer", "minimum": 0 },
+        "min_size": { "type": "integer", "minimum": 0, "description": "Smallest truncated or repaired file that is written, in bytes" },
+        "min_complete_size": { "type": "integer", "minimum": 0, "description": "Smallest complete file that is written, in bytes: 0 by default, and equal to min_size when --min-size is given" },
         "max_size": { "type": "integer", "minimum": 0 },
         "max_truncated_size": { "type": "integer", "minimum": 0 },
         "max_memory": { "type": "integer", "minimum": 0 },

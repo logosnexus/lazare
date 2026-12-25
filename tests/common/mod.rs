@@ -50,6 +50,7 @@ pub fn scan_options(types: Vec<FileType>, mode: ScanMode) -> ScanOptions {
         types,
         mode,
         min_size: 256,
+        min_complete_size: 0,
         max_size: 64 * 1024 * 1024,
         max_truncated_size: 16 * 1024 * 1024,
         max_memory: 1024 * 1024 * 1024,

@@ -229,7 +229,9 @@ files:
 lazare scan disk.img -o photos --types jpeg,png
 ```
 
-`--min-size` (default 256 bytes) drops tiny carves and `--max-size` (default
+A complete file is written whatever its size; a truncated one has to reach 256
+bytes. `--min-size` replaces both rules with one size, so `--min-size 256`
+also leaves out small complete files, such as icons. `--max-size` (default
 64 MiB) bounds how far past a header Lazare looks for the end of a file. Raise
 `--max-size` when looking for videos or large archives; a longer file is
 reported truncated at the limit. A truncated file longer than
@@ -814,7 +816,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--save-session <FILE>` | `off` | Save the candidates found by discovery so a later run can skip it |
 | `--resume <FILE>` | `off` | Skip discovery and carve the candidates saved by --save-session |
 | `--validate <DEPTH>` | `structure` | Validate structure only, or also decode the payload |
-| `--min-size <SIZE>` | `256` | Smallest file to write (suffix K/M/G allowed) |
+| `--min-size <SIZE>` | `256 for a truncated file, any size for a complete one` | Smallest file to write (suffix K/M/G allowed; default: 256 for a truncated file, any size for a complete one) |
 | `--min-score <SCORE>` | `50` | Lowest validation score to write (0-100) |
 | `--max-truncated-size <SIZE>` | `16M` | Largest truncated file to write without --repair (0 = unlimited) |
 | `--complete-only` | `off` | Only write files whose footer was found |

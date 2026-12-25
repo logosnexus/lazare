@@ -583,7 +583,7 @@ fn finalize_analyzed_candidate<'a, 'b>(
         || (end as u64).saturating_add(repair.suffix.len() as u64),
         |bytes| bytes.len() as u64,
     );
-    if output_len < opts.min_size {
+    if output_len < opts.size_floor(analysis.complete) {
         return Ok(CarveOutcome::TooSmall(output_len));
     }
 

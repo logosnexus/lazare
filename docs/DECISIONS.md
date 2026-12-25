@@ -10041,3 +10041,31 @@ files are written; 274 PDFs stay `verified` and all of them pass
 fail `qpdf`) and one for its `startxref`. Tests:
 `pdf_structure_validation::d798_*`,
 `fragment_recovery::d798_split_linearized_pdf_is_joined_and_structural`.
+
+## D-799. The default size floor holds for truncated files only (2026-12-24)
+
+`--min-size` defaulted to 256 bytes for every file, a value kept since the
+first release (D-12). It is a good floor for a file without an end, where a
+short prefix is hardly ever of use. A complete file is another matter: its end
+was found and its structure checked, and small icons are common. On the
+benchmark images this floor was the whole gap in PNG recall to Foremost.
+
+Without the option, a complete file is now written whatever its size, and a
+truncated or repaired one still has to reach 256 bytes. `--min-size N` sets
+one floor for both, as before, so `--min-size 256` gives the old result.
+`options.min_size` keeps its meaning for truncated files and
+`options.min_complete_size` is new in the report. Carving, custom signatures
+and the metadata pass follow the same rule. The metadata pass now looks at
+deleted entries from 32 bytes up; one under `--min-size` that is not a
+supported type is left out for its size and no longer counts as a parse
+failure, which would have turned every small text file into an error.
+
+Dropping the floor for truncated files as well was not chosen: such a fragment
+holds a header and little else. Measured against known files, PNG recall goes
+from 20.8 points below Foremost to equal, no other type changes, and precision
+does not fall (84.1 % to 84.3 %). All 65 new files on the T1 images are exact
+copies. On a 26 GB case image it adds 18,378 files of 3.4 MB together and
+loses none; 97.5 % of them pass an independent decoder, and the 461 damaged
+PNGs among them are all labelled `suspect`.
+Tests: `cli_contract::d799_*`, `metadata::d799_*`,
+`custom_signatures::d799_*`.

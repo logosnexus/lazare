@@ -46,6 +46,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   1 and name the format. The same holds for a container (E01, VHD, VMDK, …)
   piped to standard input. `--input-format raw`, or `--input-format stdin`,
   still reads the bytes as they are.
+- **Small complete files are written.** A file under 256 bytes was dropped
+  even when it was whole, which cost most of the small PNG icons on a disk.
+  Without `--min-size`, the 256 bytes now apply to truncated files only, for
+  carving, custom signatures and `--recover metadata` alike. `--min-size 256`
+  gives the old result. `options.min_complete_size` in the JSON report shows
+  which rule was used. A deleted file under 256 bytes that is not one of the
+  supported types no longer counts as `METADATA_PARSE_FAILED`.
 - **Fewer PDFs are `verified`.** Lazare does not check the hint tables of a
   linearized ("fast web view") PDF, so such a file is now `structural`, with
   the reason `not_checked:linearization`. The same holds for a PDF whose

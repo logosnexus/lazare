@@ -359,7 +359,7 @@ fn carve_one(
     };
     cursor.next_free = end;
     let len = end.saturating_sub(hit.start);
-    if len < opts.min_size {
+    if len < opts.size_floor(complete) {
         stats.below_min_size = stats.below_min_size.saturating_add(1);
         return Ok(Carve::Dropped);
     }

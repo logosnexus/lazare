@@ -159,7 +159,7 @@ fn a_resume_with_other_second_stage_settings_equals_a_fresh_scan_with_them() {
         ("default", Box::new(|_| {})),
         (
             "drop the smaller type",
-            Box::new(move |o| o.min_size = larger),
+            Box::new(move |o| (o.min_size, o.min_complete_size) = (larger, larger)),
         ),
         (
             "lower score and repair",

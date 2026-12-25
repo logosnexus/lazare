@@ -366,6 +366,20 @@ header = "41 41 42"
 max-size = 4096
 "#;
 
+/// D-799: the default size floor holds for a custom file cut at a limit, not
+/// for one whose footer was found.
+#[test]
+fn d799_a_small_custom_file_with_its_footer_is_written() {
+    let sigs = AAB.replace("max-size = 4096", "footer = \"5A 5A\"\nmax-size = 100");
+    let mut img = vec![0u8; 3 * MIB];
+    img[MIB..MIB + 3].copy_from_slice(b"AAB");
+    img[MIB + 40..MIB + 42].copy_from_slice(b"ZZ");
+    img[2 * MIB..2 * MIB + 3].copy_from_slice(b"AAB");
+    let (out, report) = scan_image(&sigs, &img, &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(carve_offsets(&report), vec![MIB as u64]);
+}
+
 /// D-498: a header whose anchor overlaps that of an earlier, failed match
 /// is still found: `41 41 ?? 43` starts at the second byte of `41 41 41 41
 /// 43`, where the anchors `41 41` overlap.

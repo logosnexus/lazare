@@ -743,7 +743,7 @@ benchmark metrics are unchanged.
 
 After carving:
 
-- **`--min-size`:** discard files that are too small.
+- **`--min-size`:** discard files that are too small. By default only a truncated or repaired file has to reach 256 bytes (`options.min_size`); a complete one is kept whatever its size (`options.min_complete_size` is 0). The option sets both, and the metadata pass follows the same rule.
 - **`--min-score`:** discard weak structures.
 - **`--complete-only`:** discard files with no footer found (footer found is not a verification claim).
 - **`--verified-only`:** discard files whose authoritative `validity` is not `verified`.
