@@ -1865,12 +1865,17 @@ fn merge_metadata_report(
             stats.clipped, stats.extended
         )
     };
+    let failed = if stats.parse_failed == 0 {
+        String::new()
+    } else {
+        format!("; {} could not be analysed", stats.parse_failed)
+    };
     report.warnings.push(Warning::new(
         "METADATA",
         format!(
             "deleted-metadata pass examined {} candidate(s), added {} file(s), \
-             annotated {} existing row(s) and suppressed {} duplicate(s){}{}",
-            stats.candidates, stats.added, stats.attached, stats.duplicates, limited, mft
+             annotated {} existing row(s) and suppressed {} duplicate(s){}{failed}{limited}{mft}",
+            stats.candidates, stats.added, stats.attached, stats.duplicates, stats.lost
         ),
     ));
 }

@@ -13,10 +13,12 @@ pub struct MetadataPassStats {
     pub attached: usize,
     /// Candidates suppressed because their content hash was already known.
     pub duplicates: usize,
-    /// Candidates that could not be parsed or validated.
+    /// Volumes and candidates whose analysis failed.
     pub parse_failed: usize,
     /// Candidates using unsupported metadata features.
     pub unsupported: usize,
+    /// Candidates without a usable file in what is left of their content.
+    pub lost: LostEntries,
     /// Entries of which the per-entry cap kept only a prefix (D-151).
     pub clipped: usize,
     /// New rows whose bytes extend a prefix the normal scan had carved (D-151).
@@ -40,6 +42,54 @@ pub struct MetadataPassStats {
     /// D-742: entries skipped because their analysis or decode check reached
     /// `--max-work-per-candidate`.
     pub work_limited: usize,
+}
+
+/// Deleted entries whose content is no file any more, by reason. None of them
+/// is a failure of the pass: a file system keeps the entry of a deleted file
+/// long after its space went to other files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LostEntries {
+    /// Other files use some of its clusters now.
+    pub reused: usize,
+    /// It uses a feature that is not supported.
+    pub unsupported: usize,
+    /// The source could not read all of it.
+    pub unreadable: usize,
+    /// None of these, and the content is damaged.
+    pub damaged: usize,
+}
+
+impl LostEntries {
+    fn add(&mut self, entry: &fsx::DeletedEntry, read_failed: bool) {
+        let count = if entry.unsupported {
+            &mut self.unsupported
+        } else if read_failed {
+            &mut self.unreadable
+        } else if entry.overwritten_clusters > 0 {
+            &mut self.reused
+        } else {
+            &mut self.damaged
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+impl std::fmt::Display for LostEntries {
+    /// For the `METADATA` note; empty when there are none.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reasons = [
+            (self.reused, "whose clusters other files use now"),
+            (self.unsupported, "with unsupported features"),
+            (self.unreadable, "with unreadable content"),
+            (self.damaged, "with damaged content"),
+        ];
+        let mut lead = "; no file is left of ";
+        for (count, reason) in reasons.into_iter().filter(|(count, _)| *count > 0) {
+            write!(f, "{lead}{count} {reason}")?;
+            lead = ", ";
+        }
+        Ok(())
+    }
 }
 
 /// One metadata result, either a new row or additive fields for an existing one.
@@ -565,19 +615,27 @@ fn deleted_entries_for_volume(
         // D-601: a volume whose reads the deadline or Ctrl-C cut short is
         // reported by the pass's own stop, not as a parse failure.
         Ok(Err(_)) if metadata_stop_reached(ctx, state.stats) => None,
-        Ok(Err(_)) => {
-            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+        Ok(Err(error)) => {
+            volume_failed(state, volume, &format!("{error:#}"));
             None
         }
-        Err(_) => {
-            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
-            state.warnings.push(Warning::new(
-                "METADATA_PARSE_FAILED",
-                "deleted-metadata parser panic was contained for one volume",
-            ));
+        Err(payload) => {
+            let why = panic_message(payload.as_ref());
+            volume_failed(state, volume, &format!("panic, contained: {why}"));
             None
         }
     }
+}
+
+fn volume_failed(state: &mut MetadataPassState<'_>, volume: &FsInfo, why: &str) {
+    state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+    state.warnings.push(Warning::new(
+        "METADATA_PARSE_FAILED",
+        format!(
+            "the deleted entries of the {} volume at byte {} could not be read: {why}",
+            volume.kind, volume.offset
+        ),
+    ));
 }
 
 /// D-153: say what the NTFS history sources found, and what they could not.
@@ -644,13 +702,13 @@ fn metadata_analysis_for_entry(
     ctx: &MetadataPassCtx<'_>,
     state: &mut MetadataPassState<'_>,
     entry: &fsx::DeletedEntry,
-    data: &[u8],
+    (data, read_failed): (&[u8], bool),
 ) -> Option<(FileType, Analysis, WorkCounter)> {
     if data.len() < ctx.limits.min_size as usize {
         return None;
     }
     // D-799: below `--min-size` only a complete file is wanted. Anything else
-    // that small is left out for its size and is no parse failure.
+    // that small is left out for its size.
     let small = (data.len() as u64) < ctx.opts.min_size;
     let matching: Vec<FileType> = FileType::all()
         .into_iter()
@@ -658,7 +716,7 @@ fn metadata_analysis_for_entry(
         .collect();
     if matching.is_empty() {
         if !small {
-            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+            state.stats.lost.add(entry, read_failed);
         }
         return None;
     }
@@ -700,7 +758,7 @@ fn metadata_analysis_for_entry(
         if work_limited {
             state.stats.work_limited = state.stats.work_limited.saturating_add(1);
         } else if !small {
-            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+            state.stats.lost.add(entry, read_failed);
         }
         return None;
     };
@@ -1049,14 +1107,15 @@ fn analyze_entry_contained(
     ctx: &MetadataPassCtx<'_>,
     state: &mut MetadataPassState<'_>,
     entry: &fsx::DeletedEntry,
-    data: &[u8],
+    (data, read_failed): (&[u8], bool),
 ) -> Option<(FileType, Analysis, ValidationDetail)> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         test_panic_probe(
             entry.record_offset.unwrap_or(u64::MAX - 1),
             "metadata_analyze",
         );
-        let (kind, analysis, work) = metadata_analysis_for_entry(ctx, state, entry, data)?;
+        let (kind, analysis, work) =
+            metadata_analysis_for_entry(ctx, state, entry, (data, read_failed))?;
         let prefix = analysis.end.min(data.len());
         let checked = data.get(..prefix).unwrap_or(data);
         // D-742: the decode check is metered with the analysis.
@@ -1107,7 +1166,7 @@ fn process_metadata_entry(
         mut clipped,
     } = materialize_metadata(ctx.source, entry, ctx.limits);
     let Some((mut kind, mut analysis, mut detail)) =
-        analyze_entry_contained(ctx, state, entry, &data)
+        analyze_entry_contained(ctx, state, entry, (&data, read_failed))
     else {
         return Ok(true);
     };
@@ -1119,7 +1178,8 @@ fn process_metadata_entry(
         let mut cut = entry.clone();
         cut.trim_to(analysis.end as u64);
         let again = materialize_metadata(ctx.source, &cut, ctx.limits);
-        let Some(found) = analyze_entry_contained(ctx, state, &cut, &again.data) else {
+        let content = (&again.data[..], again.read_failed);
+        let Some(found) = analyze_entry_contained(ctx, state, &cut, content) else {
             return Ok(true);
         };
         (kind, analysis, detail) = found;
@@ -1254,15 +1314,6 @@ fn append_metadata_pass_warnings(
                 "deleted-metadata pass skipped {} candidate(s) whose analysis or validation \
                  reached --max-work-per-candidate ({} bytes); raise it to examine them",
                 state.stats.work_limited, max_work
-            ),
-        ));
-    }
-    if state.stats.parse_failed > 0 {
-        state.warnings.push(Warning::new(
-            "METADATA_PARSE_FAILED",
-            format!(
-                "{} deleted metadata candidate(s) could not be parsed",
-                state.stats.parse_failed
             ),
         ));
     }

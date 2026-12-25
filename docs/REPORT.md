@@ -686,6 +686,15 @@ the CSV header is unchanged. Stable warnings are `METADATA`,
 `METADATA_MFT_LIMIT` are in the exit-3 incomplete set because they indicate
 dropped evidence.
 
+A file system keeps the entry of a deleted file long after its clusters went to
+other files, so on a used disk most entries lead to nothing. They are not
+warnings. The `METADATA` note counts the entries without a usable file by
+reason: clusters that other files use now, unsupported features, unreadable
+content (which also raises `UNREADABLE_REGION`), damaged content.
+`METADATA_PARSE_FAILED` means that the entries of a volume could not be read at
+all, or that the analysis of one entry panicked and was contained; it names the
+volume or the entry and the reason.
+
 With `--recover ntfs-history`, `options.metadata_history` lists the
 sources read (`logfile`, `usn`, `vss`), history rows have `metadata_source`
 `ntfs_logfile` or `ntfs_vss` and a `history_source` check, and their notes say

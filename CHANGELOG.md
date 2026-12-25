@@ -116,8 +116,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Without `--min-size`, the 256 bytes now apply to truncated files only, for
   carving, custom signatures and `--recover metadata` alike. `--min-size 256`
   gives the old result. `options.min_complete_size` in the JSON report shows
-  which rule was used. A deleted file under 256 bytes that is not one of the
-  supported types no longer counts as `METADATA_PARSE_FAILED`.
+  which rule was used.
+- **A deleted file whose space was used again is no error.** `--recover
+  metadata` ended with exit code 3 and `METADATA_PARSE_FAILED` as soon as one
+  deleted entry had no usable content left, which is the case on every used
+  disk. The `METADATA` note now counts these entries by reason, and the exit
+  code stays 0. `METADATA_PARSE_FAILED` is left for a volume whose entries
+  cannot be read; the message names the volume and the reason.
 - **Fewer PDFs are `verified`.** Lazare does not check the hint tables of a
   linearized ("fast web view") PDF, so such a file is now `structural`, with
   the reason `not_checked:linearization`. The same holds for a PDF whose

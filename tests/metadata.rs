@@ -1149,14 +1149,29 @@ fn direct_metadata_pass(
     Vec<lazare::scan::Warning>,
 ) {
     let source = common::MemSource::new(image.to_vec());
-    let set = lazare::fs::detect_all(&source, image.len() as u64).unwrap();
+    metadata_pass_on(image, &source, dir, configure)
+}
+
+/// The pass over the volumes of `image`, which it reads through `source`.
+fn metadata_pass_on(
+    image: &[u8],
+    source: &dyn ImageSource,
+    dir: &Path,
+    configure: impl FnOnce(&mut ScanOptions),
+) -> (
+    Vec<lazare::scan::MetadataResult>,
+    lazare::scan::MetadataPassStats,
+    Vec<lazare::scan::Warning>,
+) {
+    let whole = common::MemSource::new(image.to_vec());
+    let set = lazare::fs::detect_all(&whole, image.len() as u64).unwrap();
     let mut opts = scan_options(FileType::all().to_vec(), ScanMode::Unallocated);
     opts.metadata = true;
     opts.min_size = 1;
     configure(&mut opts);
     let mut known = HashSet::new();
     lazare::scan::run_metadata_pass(MetadataPassSpec {
-        source: &source,
+        source,
         volumes: &set.volumes,
         existing: &[],
         opts: &opts,
@@ -3167,6 +3182,81 @@ fn d703_ntfs_resident_bytes_are_charged_to_the_piece_budget() {
         .unwrap();
     assert_eq!(first.total_length(), 512, "a resident value is kept whole");
     assert!(cut.scan.mft_unscanned > 0, "{:?}", cut.scan);
+}
+
+/// D-809: a deleted file whose content is gone is no failure of the pass. The
+/// note counts such entries by reason, and the exit code does not change.
+#[test]
+fn d809_entries_without_content_are_counted_by_reason() {
+    let mut image = synthetic_ntfs_image();
+    let mut add = |index: usize, name: &str, cluster: i8, flags: u16| {
+        let attrs = [
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value(name)),
+            nonresident_attr(0x80, &runlist(1, cluster), CLUSTER as u64, flags),
+        ];
+        insert_mft_record(&mut image, index, &attrs, false);
+    };
+    // The `$MFT` is in cluster 4 now, as records 0 and 1 of the image say, which
+    // look deleted too. The other clusters are free; the third entry is
+    // compressed.
+    add(8, "reused.jpg", 4, 0);
+    add(9, "damaged.png", 100, 0);
+    add(10, "packed.jpg", 101, 1);
+    add(11, "unreadable.jpg", 102, 0);
+    image[100 * CLUSTER..][..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    let source = FailingSource {
+        data: image.clone(),
+        fail_start: (102 * CLUSTER) as u64,
+        fail_end: (103 * CLUSTER) as u64,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) = metadata_pass_on(&image, &source, dir.path(), |_| {});
+    let lost = lazare::scan::LostEntries {
+        reused: 3,
+        unsupported: 1,
+        unreadable: 1,
+        damaged: 1,
+    };
+    assert_eq!(stats.lost, lost, "{results:?}");
+    assert_eq!(stats.parse_failed, 0);
+    let codes: Vec<&str> = warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, ["METADATA_UNSUPPORTED"], "{warnings:?}");
+
+    // In a scan the cluster can be read and holds no file.
+    let dir = tempfile::tempdir().unwrap();
+    let scanned = scan(&image, dir.path(), true);
+    assert_eq!(scanned.exit, 0, "{}", scanned.report);
+    let notes = scanned.report["warnings"].as_array().unwrap();
+    let note = notes.iter().find(|w| w["code"] == "METADATA").unwrap();
+    let text = note["message"].as_str().unwrap();
+    let counts = "no file is left of 3 whose clusters other files use now, \
+                  1 with unsupported features, 1 with damaged content";
+    assert!(text.contains(counts), "{text}");
+}
+
+/// D-809: entries that could not be read at all are a failure, named with its
+/// volume and reason.
+#[test]
+fn d809_a_volume_whose_entries_cannot_be_read_is_named() {
+    let image = synthetic_ntfs_image();
+    let source = FailingSource {
+        data: image.clone(),
+        fail_start: 0,
+        fail_end: 512,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (_, stats, warnings) = metadata_pass_on(&image, &source, dir.path(), |_| {});
+    assert_eq!(stats.parse_failed, 1);
+    let failed: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.code == "METADATA_PARSE_FAILED")
+        .collect();
+    assert_eq!(failed.len(), 1, "{warnings:?}");
+    assert!(failed[0].incomplete());
+    let text = &failed[0].message;
+    assert!(text.contains("NTFS volume at byte 0"), "{text}");
+    assert!(text.contains("synthetic metadata read failure"), "{text}");
 }
 
 /// D-742 (review N17): `--max-work-per-candidate` meters the metadata pass's

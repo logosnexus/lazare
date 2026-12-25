@@ -10344,3 +10344,28 @@ sector and ext has both. Like the other code it does not change the exit
 status: the volume was read.
 
 Test: `ext4::d808_*`.
+
+## D-809. Deleted entries without content are counted, not warned about (2026-12-25)
+
+`METADATA_PARSE_FAILED` said "N deleted metadata candidate(s) could not be
+parsed" and set exit code 3. It counted every deleted entry whose content is
+not a supported file, for whatever reason. On the 26 GB NTFS image that was 297
+of 364 entries, and nothing in the report told whether something had gone
+wrong. Counted by reason: 248 have clusters that other files use now, 49 use a
+feature that Lazare does not support, none was unreadable, none was damaged
+without such a cause. So nothing had gone wrong. A file system keeps an entry
+long after its space was used again, and every used disk ended with exit 3.
+
+The `METADATA` note now gives these four counts, and they do not change the
+exit code. Unsupported features have their own warning already
+(`METADATA_UNSUPPORTED`), and a sector that cannot be read raises
+`UNREADABLE_REGION`, which is in the exit-3 set. An entry with more than one
+cause is counted once, under the first of: unsupported, unreadable, clusters
+in use, damaged.
+
+`METADATA_PARSE_FAILED` stays in the exit-3 set for what it says: the entries
+of a volume could not be read, or an analysis panicked and was contained. The
+message now names the volume (or the entry) and the reason; for a volume it
+used to be one more in the count.
+
+Tests: `metadata::d809_*`.
