@@ -427,12 +427,15 @@ rendered page content. The report still carries the explicit check note
 "page content was not rendered"; other formats keep `validator_passed`.
 A PDF that passes every check but has a part that was not checked is
 `structural` with `validation: decoded`, and `validity_reason` is
-`not_checked:` and the name of the open check (`ok: null`): `linearization`
-for the hint tables of a linearized file, `startxref_target` for a
-cross-reference offset that points at white space before its section. A
-linearization dictionary whose `/L` is not the file's length counts for
-nothing, as in a reader. The JPEG seam check (`content_continuity`) may stay
-open without lowering the label: it is a heuristic that needs a large image.
+`not_checked:` and the name of the open check (`ok: null`): `linearization` for
+the hint tables of a linearized file, `startxref_target` for a cross-reference
+offset that points at white space before its section, `xref_entries` for
+objects that are listed as in use at offset 0. Some writers mark deleted
+objects that way. Readers take them for missing, and whether the file refers to
+one of them is not checked. A linearization dictionary whose `/L` is not the
+file's length counts for nothing, as in a reader. The JPEG seam check
+(`content_continuity`) may stay open without lowering the label: it is a
+heuristic that needs a large image.
 
 A `repaired` row is produced only after the rebuilt bytes pass the deep
 validator (§3.8); an unvalidated suffix is not represented by this label. The

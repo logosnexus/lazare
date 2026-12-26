@@ -319,6 +319,27 @@ fn d798_white_space_before_the_xref_section_is_not_verified() {
     assert_eq!(file["validity_reason"], "not_checked:startxref_target");
 }
 
+/// D-813: a deleted object that is listed as one in use at offset 0 is a
+/// common mistake of PDF writers, and readers handle it. The file used to be
+/// `suspect`; it is not `verified` either, because it may need the object.
+#[test]
+fn d813_an_object_at_offset_zero_does_not_make_a_pdf_suspect() {
+    let pdf = pdf_from_objects(&[
+        (1, "\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+        (2, PAGES),
+        (3, "\n<< >>\nendobj\n"),
+    ]);
+    let text = String::from_utf8(pdf).unwrap();
+    let entry = format!("{:010} 00000 n", text.find("3 0 obj").unwrap());
+    let deleted = text.replace(&entry, "0000000000 00000 n");
+    assert_ne!(deleted, text);
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = scan_bytes("d813_zero.pdf", deleted.as_bytes(), dir.path(), &[]);
+    assert_eq!(file["validation"], "decoded", "{file:#}");
+    assert_eq!(file["validity"], "structural", "{file:#}");
+    assert_eq!(file["validity_reason"], "not_checked:xref_entries");
+}
+
 /// A classic PDF whose trailer dictionary is `trailer`.
 fn pdf_with_trailer(objects: &[(u64, &str)], trailer: &str) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();

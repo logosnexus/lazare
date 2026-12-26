@@ -42,7 +42,9 @@ enum StreamKind {
 
 #[derive(Debug)]
 struct Section {
-    entries: Vec<(u64, ObjEntry)>,
+    /// The entries in use. D-813: `None` is one at offset 0, where no object
+    /// can be.
+    entries: Vec<(u64, Option<ObjEntry>)>,
     /// D-760 (review N4): object numbers this section marks free (`f` in a
     /// classic table, type 0 in a stream). They are tombstones in the
     /// newest-first merge, so an older revision cannot bring a freed object
@@ -373,12 +375,18 @@ fn validate_inner(
     let mut entries: Vec<(u64, ObjEntry)> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     let mut lookup: HashMap<u64, usize> = HashMap::new();
+    let mut at_zero = 0u64;
     for section in &sections {
         for (number, entry) in &section.entries {
             charge(work, 16)?;
-            if seen.insert(*number) {
+            if !seen.insert(*number) {
+                continue;
+            }
+            if let Some(entry) = entry {
                 lookup.insert(*number, entries.len());
                 entries.push((*number, entry.clone()));
+            } else {
+                at_zero += 1;
             }
         }
         for number in &section.free {
@@ -400,6 +408,14 @@ fn validate_inner(
             entries.len()
         ),
     );
+    // D-813: some writers mark a deleted object this way instead of as free.
+    // Readers take it for missing, which harms only a file that refers to it.
+    if at_zero > 0 {
+        out.open(
+            "xref_entries",
+            format!("{at_zero} object(s) in use have offset 0, as if deleted; whether the file needs them was not checked"),
+        );
+    }
     let view = XrefView {
         data: selected,
         entries: &entries,
@@ -759,7 +775,9 @@ fn parse_classic(
                 )
             })?;
             pos = kind_pos + 1;
-            if kind == b'n' {
+            if kind == b'n' && offset == 0 {
+                entries.push((object_number, None));
+            } else if kind == b'n' {
                 let generation = u16::try_from(generation).map_err(|_| {
                     Issue::fail(
                         "xref_entries",
@@ -788,7 +806,8 @@ fn parse_classic(
                 // object's end is work, not only the body it finds; charge it
                 // so a huge classic table meets the work budget.
                 charge(work, 16u64.saturating_add(scanned))?;
-                entries.push((object_number, ObjEntry::Uncompressed { offset, generation }));
+                let entry = ObjEntry::Uncompressed { offset, generation };
+                entries.push((object_number, Some(entry)));
             } else if kind == b'f' {
                 // D-760: kept as a tombstone for the revision merge.
                 free.push(object_number);
@@ -970,6 +989,7 @@ fn decode_xref_entries(
             match field_type {
                 // D-760: a free entry is a tombstone for the revision merge.
                 0 => free.push(number),
+                1 if field_two == 0 => entries.push((number, None)),
                 1 => {
                     let offset = usize::try_from(field_two).map_err(|_| {
                         Issue::fail(
@@ -998,18 +1018,18 @@ fn decode_xref_entries(
                     charge(work, 16u64.saturating_add(scanned))?;
                     entries.push((
                         number,
-                        ObjEntry::Uncompressed {
+                        Some(ObjEntry::Uncompressed {
                             offset: field_two,
                             generation,
-                        },
+                        }),
                     ));
                 }
                 2 => entries.push((
                     number,
-                    ObjEntry::Compressed {
+                    Some(ObjEntry::Compressed {
                         object_stream: field_two,
                         index: field_three,
-                    },
+                    }),
                 )),
                 other => {
                     return Err(ValidatorAbort::from(Issue::fail(
@@ -1024,7 +1044,7 @@ fn decode_xref_entries(
 }
 
 /// The in-use entries and the free object numbers of one xref section.
-type XrefEntries = (Vec<(u64, ObjEntry)>, Vec<u64>);
+type XrefEntries = (Vec<(u64, Option<ObjEntry>)>, Vec<u64>);
 
 fn parse_xref_stream(
     data: &[u8],
@@ -2194,6 +2214,52 @@ mod tests {
         pdf.footer(xref);
         let detail = validate_pdf(&pdf.data);
         assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+    }
+
+    /// D-813: an entry in use at offset 0, where no object can be, is how some
+    /// writers mark a deleted object. Readers take the object for missing, so
+    /// the check stays open, in a classic table and in an xref stream alike.
+    #[test]
+    fn d813_an_object_at_offset_zero_is_a_missing_one() {
+        let (mut pdf, prev) = first_revision();
+        pdf.offsets.insert(3, 0);
+        let trailer = format!("/Size 6 /Root 5 0 R /Prev {prev}");
+        let xref = pdf.classic(&[(3, Some(0))], &trailer);
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+        assert_eq!(check_ok(&detail, "xref_entries"), None);
+
+        // A newer revision that has the object somewhere settles it.
+        pdf.obj(3, 0, b"<< >>");
+        let xref = pdf.classic(
+            &[(3, Some(0))],
+            &format!("/Size 6 /Root 5 0 R /Prev {xref}"),
+        );
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(check_ok(&detail, "xref_entries"), Some(true));
+
+        let (mut pdf, prev) = first_revision();
+        let xref = pdf.xref_stream(
+            6,
+            &[(1, 0, 0)],
+            &format!("/Size 7 /Index [3 1] /Root 5 0 R /Prev {prev}"),
+        );
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Decoded, "{:?}", detail.notes);
+        assert_eq!(check_ok(&detail, "xref_entries"), None);
+
+        // The document needs its catalog, and an older one does not come back.
+        let (mut pdf, prev) = first_revision();
+        pdf.offsets.insert(5, 0);
+        let trailer = format!("/Size 6 /Root 5 0 R /Prev {prev}");
+        let xref = pdf.classic(&[(5, Some(0))], &trailer);
+        pdf.footer(xref);
+        let detail = validate_pdf(&pdf.data);
+        assert_eq!(detail.validation, Validation::Partial, "{:?}", detail.notes);
+        assert_eq!(check_ok(&detail, "root_catalog"), Some(false));
     }
 
     /// D-760: the generation of the `/Root` reference is the generation of

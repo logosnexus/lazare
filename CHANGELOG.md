@@ -108,6 +108,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   candidates were checked before the first join, which could use up the limit
   and join nothing. When it is reached now, the files in front have been tried
   completely, and the ones behind them have not.
+- **A PDF that lists objects at offset 0 is no longer `suspect`.** Some writers
+  mark deleted objects that way, and readers handle it. With
+  `--validate decode` such a file is now `structural`, and `validity_reason` is
+  `not_checked:xref_entries`.
 - **One unreadable place no longer stops fragment recovery.** It ended the
   search for the ends of files, and nothing that needs one was joined. Only the
   files that end at that place are lost now, and

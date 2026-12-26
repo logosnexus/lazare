@@ -82,11 +82,12 @@ A `complete` file is not the same claim as a `verified` file. Use
 object graph, xref and page tree decode (`validity_reason:
 decoded_object_graph`); page content is not rendered. A linearized PDF ("fast
 web view") is `structural` at most, because its hint tables are not checked,
-and so is a PDF whose `startxref` or `/Prev` offset points at white space
-before the cross-reference section: `validity_reason` then names the open
-check, as in `not_checked:linearization`. For SQLite, the page
-graph and record sizes are checked but not row values, so run
-`PRAGMA integrity_check` on a recovered database before relying on it.
+and so are a PDF whose `startxref` or `/Prev` offset points at white space
+before the cross-reference section, and one that lists objects at offset 0, as
+some writers do with deleted ones: `validity_reason` then names the open check,
+as in `not_checked:linearization`. For SQLite, the page graph and record sizes
+are checked but not row values, so run `PRAGMA integrity_check` on a recovered
+database before relying on it.
 
 ## The JSON report
 

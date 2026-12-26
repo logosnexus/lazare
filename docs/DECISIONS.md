@@ -10456,3 +10456,18 @@ The default is 5 minutes now, ten times what the units took in the slowest case
 measured, to leave room for slower disks and processors. It does not make the
 time limit unreachable, since a single unit may read up to `--max-size`; a run
 that must end in time has `--time-budget`. The range stays 1 ms to 10 minutes.
+
+## D-813. An object at offset 0 is a missing object (2026-12-25)
+
+A 4 MB PDF of the 26 GB image was `suspect` under `--validate decode`. Its
+cross-reference table lists 82 deleted objects as in use at offset 0, where the
+check found no object header. qpdf calls this "a common error handled correctly
+by qpdf and most other applications": it reads such an object as null.
+
+An entry in use at offset 0, in a table or a cross-reference stream, is now a
+missing object. Like a free one, it also hides an older revision's object of
+the same number. The check `xref_entries` stays open, so the file is
+`structural` with the reason `not_checked:xref_entries`. It is not `verified`:
+the checks here do not follow every reference, so they cannot say whether the
+file needs one of these objects, and qpdf itself gives a warning. A catalog at
+offset 0 is absent, and the file stays `suspect`.

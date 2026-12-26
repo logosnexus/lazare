@@ -5503,7 +5503,7 @@ publish_tests, write_durability, regress_e01_safety, free_stream, metadata,
 fragment_recovery and fragment_kinds d805_*.
 ```
 
-### Production fixes, phase 3 — D-806 to D-812 (2026-12-25, branch `fix/production-phase-1`)
+### Production fixes, phase 3 — D-806 to D-813 (2026-12-25, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 3 of the same plan (errors and reports that mislead),
@@ -5517,8 +5517,10 @@ fragment recovery reads only the clusters a head can be joined to, so it ends
 within the default limits on the three large images; D-811 it goes from head to
 head in image order, each with the footers behind it, instead of one capped
 footer list for the whole image; D-812 the default time limit is 5 minutes, so
-the work units end the stage.
+the work units end the stage; D-813 a PDF that lists deleted objects at offset
+0 is structural, not suspect.
 Tests: free_stream d806_*, d188_exit_three_set; verify_and_docs d807_*; ext4
 d808_*; metadata d809_*; fragments d810_* (flags, enumeration, whole stage),
-d811_* (footer window; work limit and split end marker in fragment_recovery).
+d811_* (footer window; work limit and split end marker in fragment_recovery);
+pdf_validate and pdf_structure_validation d813_*.
 ```
