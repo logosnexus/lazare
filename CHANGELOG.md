@@ -19,6 +19,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files and for archives written to a pipe) used up `--max-work-per-candidate`
   after a few hundred entries and was reported as `WORK_LIMIT` instead of
   being written. The limit now counts the bytes actually searched.
+- **`--validate decode` no longer drops intact PDFs with many objects.** The
+  check searched up to 64 KiB behind every object without a stream, so a few
+  thousand objects used up `--max-work-per-candidate` and the file was reported
+  as `WORK_LIMIT` instead of being written. The check now reads each object
+  once, up to its own end.
 - **E01 images in the original EWF and the SMART layout open.** Images
   written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
   were refused with "EWF table entries … Adler-32", although `ewfverify`

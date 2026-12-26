@@ -5525,12 +5525,13 @@ d811_* (footer window; work limit and split end marker in fragment_recovery);
 pdf_validate and pdf_structure_validation d813_*.
 ```
 
-### Production fixes after the second benchmark — D-814 (2026-12-26, branch `fix/production-phase-1`)
+### Production fixes after the second benchmark — D-814 to D-815 (2026-12-26, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix the memory defect and the `--validate decode` defect that the
 benchmark of ac417b7 found, one commit per fix, no push.
 Done: D-814 the JSON report is written row by row instead of through one tree
-of the whole report.
-Tests: report_rows d814_*.
+of the whole report; D-815 the decode check finds the end of a PDF object in
+one walk, so an intact PDF of many objects no longer reaches the work limit.
+Tests: report_rows d814_*; pdf_validate and work_budgets d815_*.
 ```

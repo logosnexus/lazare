@@ -1156,9 +1156,7 @@ fn object_body(
     object_body_scan(data, offset, expected_number, expected_generation).map(|(range, _)| range)
 }
 
-/// [`object_body`] and the bytes its searches read (D-270): the `stream`
-/// search reads up to the keyword or the whole window, and the `endobj` and
-/// next-header searches read up to the body's end.
+/// [`object_body`] and the bytes the search for its end read (D-270).
 fn object_body_scan(
     data: &[u8],
     offset: usize,
@@ -1176,33 +1174,27 @@ fn object_body_scan(
     }
     // D-229: the body is the object's dictionary or value. It ends at its
     // `endobj`, or just after its `stream` keyword, so stream data is never
-    // searched for keys or for the next object header.
+    // searched for keys or for the next object header. D-173 (H2): an object
+    // without its own `endobj` must not borrow the next object's dictionary,
+    // so the body also ends at the next `N G obj` header. D-815: one walk
+    // stops at the first of the three, so an object costs its own length.
     let window = data.len().min(body.saturating_add(MAX_OBJECT_SCAN));
-    let stream = find_token(data, body, window, b"stream");
-    let limit = stream.unwrap_or(window);
-    let end = match find_token(data, body, limit, b"endobj") {
-        Some(end) => end,
-        None => stream.map_or(window, |at| at + b"stream".len()),
-    };
-    // D-173 (H2): an object without its own `endobj` must not borrow the next
-    // object's dictionary, so the body also ends at the next `N G obj` header.
-    let end = next_object_header(data, body, end).unwrap_or(end);
-    let stream_scan = stream.map_or(window, |at| at + b"stream".len());
-    let scanned = (stream_scan.saturating_sub(body) as u64)
-        .saturating_add((limit.saturating_sub(body) as u64).saturating_mul(2));
-    Ok((body..end, scanned))
-}
-
-/// Start of the first `N G obj` header in `data[start..end]`, if any.
-fn next_object_header(data: &[u8], start: usize, end: usize) -> Option<usize> {
-    let mut from = start;
-    while let Some(obj) = find_token(data, from, end, b"obj") {
-        if let Some(header) = header_before(data, start, obj) {
-            return Some(header);
-        }
-        from = obj.saturating_add(1);
-    }
-    None
+    let mut end = window;
+    let stop = walk_code(data, body, window, |pos, _, _| {
+        let at = |token: &[u8]| pos + token.len() <= window && is_token(data, pos, token);
+        end = match data.get(pos) {
+            Some(b'e') if at(b"endobj") => pos,
+            Some(b's') if at(b"stream") => pos + b"stream".len(),
+            Some(b'o') if at(b"obj") => match header_before(data, body, pos) {
+                Some(header) => header,
+                None => return false,
+            },
+            _ => return false,
+        };
+        true
+    });
+    let read = stop.unwrap_or(window).saturating_sub(body) as u64;
+    Ok((body..end, read))
 }
 
 /// Where the `N G` of a header ending in the `obj` at `obj` starts, when the
@@ -1800,16 +1792,29 @@ fn find_code(
     mut accept: impl FnMut(usize, usize, usize) -> bool,
 ) -> Option<usize> {
     let end = end.min(data.len());
-    let first = *pat.first()?;
+    let first = pat.first()?;
+    walk_code(data, start, end, |pos, dicts, arrays| {
+        data.get(pos) == Some(first)
+            && pos.saturating_add(pat.len()) <= end
+            && data.get(pos..pos + pat.len()) == Some(pat)
+            && accept(pos, dicts, arrays)
+    })
+}
+
+/// The first position of PDF code in `data[start..end]` that `stop` takes.
+/// It gets the position and the dictionary and array depth there.
+fn walk_code(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    mut stop: impl FnMut(usize, usize, usize) -> bool,
+) -> Option<usize> {
+    let end = end.min(data.len());
     let mut pos = start;
     let (mut dicts, mut arrays) = (0usize, 0usize);
     while pos < end {
         let byte = *data.get(pos)?;
-        if byte == first
-            && pos.saturating_add(pat.len()) <= end
-            && data.get(pos..pos + pat.len()) == Some(pat)
-            && accept(pos, dicts, arrays)
-        {
+        if stop(pos, dicts, arrays) {
             return Some(pos);
         }
         pos = match byte {
@@ -1878,10 +1883,14 @@ fn skip_hex(data: &[u8], pos: usize, end: usize) -> usize {
 
 fn find_token(data: &[u8], start: usize, end: usize, token: &[u8]) -> Option<usize> {
     find_code(data, start, end, token, |pos, _, _| {
-        let before = pos.checked_sub(1).and_then(|p| data.get(p)).copied();
-        let after = data.get(pos + token.len()).copied();
-        before.is_none_or(is_delim) && after.is_none_or(is_delim)
+        is_token(data, pos, token)
     })
+}
+
+/// Whether `token` stands at `pos` with a delimiter on both sides.
+fn is_token(data: &[u8], pos: usize, token: &[u8]) -> bool {
+    let before = pos.checked_sub(1).and_then(|p| data.get(p)).copied();
+    before.is_none_or(is_delim) && starts_token(data, pos, token)
 }
 
 /// D-229: a key of the dictionary in `data[start..end]`. A name delimits
@@ -2436,5 +2445,56 @@ mod tests {
             decode_xref_entries(data, &payload, &[1, 1], (1, 2, 1), 10, Some(&tight)),
             Err(ValidatorAbort::Work(_))
         ));
+    }
+
+    /// The search for an object's end before D-815: `stream` first, then
+    /// `endobj` in front of it, then the next header in front of both.
+    fn end_by_three_searches(data: &[u8], body: usize) -> usize {
+        let window = data.len().min(body + MAX_OBJECT_SCAN);
+        let stream = find_token(data, body, window, b"stream");
+        let end = find_token(data, body, stream.unwrap_or(window), b"endobj")
+            .unwrap_or_else(|| stream.map_or(window, |at| at + b"stream".len()));
+        let mut from = body;
+        while let Some(obj) = find_token(data, from, end, b"obj") {
+            if let Some(header) = header_before(data, body, obj) {
+                return header;
+            }
+            from = obj + 1;
+        }
+        end
+    }
+
+    /// D-815: one walk ends an object where the three searches did, on random
+    /// rows of the tokens that matter, some of them across the window's end.
+    #[test]
+    fn d815_one_walk_ends_an_object_where_three_searches_did() {
+        let tokens: Vec<&str> = "endobj|stream|endstream|obj| 3 0 obj|\n12 0 obj|7 0|(|)|\\|%|\n|<|>|<<|>>|[|]|/Key| | |a|0|\0"
+            .split('|')
+            .collect();
+        let mut state = 0x2026_1226_u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let mut ends = [0usize; 2];
+        for case in 0..40_000 {
+            let mut data = b"1 0 obj ".to_vec();
+            if case % 100 == 0 {
+                let filler = MAX_OBJECT_SCAN - random(60);
+                data.extend(std::iter::repeat_n(b' ', filler));
+            }
+            for _ in 0..random(30) {
+                data.extend_from_slice(tokens[random(tokens.len())].as_bytes());
+            }
+            let (range, read) = object_body_scan(&data, 0, 1, 0).unwrap();
+            let expected = end_by_three_searches(&data, range.start);
+            assert_eq!(range.end, expected, "{}", String::from_utf8_lossy(&data));
+            let read = usize::try_from(read).unwrap();
+            assert!(read <= MAX_OBJECT_SCAN && read + b"stream".len() >= range.len());
+            ends[usize::from(range.end < data.len())] += 1;
+        }
+        assert!(ends.iter().all(|n| *n > 4_000), "{ends:?}");
     }
 }

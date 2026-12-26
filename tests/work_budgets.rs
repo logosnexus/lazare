@@ -6,7 +6,7 @@ mod common;
 use common::{scan_options, MemSource, JPEG_1X1};
 use lazare::io::ImageSource;
 use lazare::scan::{run_scan, ScanContext, ScanInput, ScanMode, ScanReport};
-use lazare::signatures::FileType;
+use lazare::signatures::{FileType, ValidationMode, Validity};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -450,6 +450,69 @@ fn d792_a_missing_zip_descriptor_is_still_charged() {
     }
     let mut opts = scan_options(vec![FileType::Zip], ScanMode::Raw);
     opts.max_work_per_candidate = 2_500_000;
+
+    let report = run_raw(image, &opts).unwrap();
+    assert_code(&report, "WORK_LIMIT");
+    assert!(report.files.is_empty());
+}
+
+/// A PDF of `count` objects: a catalog, an empty page tree and objects with
+/// this body, all listed in one classic cross-reference table.
+fn pdf_of_objects(count: usize, body: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut table = String::from("0000000000 65535 f \n");
+    for number in 1..=count {
+        table.push_str(&format!("{:010} 00000 n \n", out.len()));
+        let object = match number {
+            1 => "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
+            2 => "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".into(),
+            _ => format!("{number} 0 obj\n{body}"),
+        };
+        out.extend_from_slice(object.as_bytes());
+    }
+    let xref = out.len();
+    let size = count + 1;
+    out.extend_from_slice(
+        format!(
+            "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// D-815: an object without a stream costs its own length to check, not three
+/// searches through the 64 KiB behind it. An intact PDF of a few thousand
+/// such objects used to pass 512 MiB of work and was not written.
+#[test]
+fn d815_a_pdf_of_many_plain_objects_fits_the_default_work_limit() {
+    let pdf = pdf_of_objects(5_000, "<< /Type /Annot /Subtype /Link >>\nendobj\n");
+    let mut image = vec![0u8; 4096];
+    image.extend_from_slice(&pdf);
+    image.extend_from_slice(&[0u8; 4096]);
+    let mut opts = scan_options(vec![FileType::Pdf], ScanMode::Raw);
+    opts.validate = ValidationMode::Decode;
+    opts.max_work_per_candidate = lazare::scan::default_max_work_per_candidate(opts.max_size);
+
+    let report = run_raw(image, &opts).unwrap();
+    assert!(
+        report.warnings.iter().all(|w| w.code != "WORK_LIMIT"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].sha256, lazare::util::sha256_hex(&pdf));
+    assert_eq!(report.files[0].validity, Validity::Verified);
+}
+
+/// D-815: a search that runs through all of its window is still charged for
+/// it. The string that each of these objects opens never ends.
+#[test]
+fn d815_objects_that_never_end_are_still_charged() {
+    let image = pdf_of_objects(2_000, "( ");
+    let mut opts = scan_options(vec![FileType::Pdf], ScanMode::Raw);
+    opts.validate = ValidationMode::Decode;
+    opts.max_work_per_candidate = 32 * 1024 * 1024;
 
     let report = run_raw(image, &opts).unwrap();
     assert_code(&report, "WORK_LIMIT");

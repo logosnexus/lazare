@@ -10492,3 +10492,22 @@ does not compile until somebody decides whether it is one of the long lists.
 The scan above peaks at 644 MiB, and one of 24,225 small files in 512 MiB at 86
 instead of 222 MiB. The rows themselves, `ScanReport::files`, stay in memory
 until the reports are written, outside the limit: a little over 1 KiB per file.
+
+## D-815. The end of a PDF object is found in one walk (2026-12-26)
+
+`--validate decode` dropped an intact PDF of 1.5 MB on a benchmark image: the
+check used up `--max-work-per-candidate` (512 MiB by default), and the run
+ended with `WORK_LIMIT` and exit code 3. With a higher limit the same file is
+`verified`.
+
+To find where an object ends, three searches ran one after the other: for
+`stream`, for `endobj` in front of it, and for the header of a next object. An
+object without a stream has no `stream` to find, so the first search went on
+through the 64 KiB behind it, and the charge was three times the window. About
+2,700 such objects were enough to reach the limit.
+
+One walk now stops at the first of the three. It ends an object at the same
+place: the former search is kept in a test and compared on 40,000 random rows
+of tokens. An object is charged what the walk read, so an intact PDF costs
+about its own length, whatever its number of objects. An object that never ends
+is still charged for the whole window.
