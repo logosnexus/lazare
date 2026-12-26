@@ -11,10 +11,8 @@ use super::*;
 pub(super) struct FileFilter<'a> {
     opts: &'a ScanOptions,
     /// All files carved so far. One that is dropped still holds what is inside
-    /// it. Boxed as they come, so a growing list does not copy or reserve
-    /// whole records.
-    #[allow(clippy::vec_box)]
-    files: Vec<Box<CarvedData>>,
+    /// it.
+    files: Vec<CarvedData>,
     /// Whether each decided file stays; the files after these are not decided.
     keep: Vec<bool>,
     around: Surrounding<'a>,
@@ -51,7 +49,7 @@ impl<'a> FileFilter<'a> {
         let opts = self.opts;
         for outcome in outcomes {
             match outcome {
-                CarveOutcome::Carved(data) => self.files.push(data),
+                CarveOutcome::Carved(data) => self.files.push(*data),
                 CarveOutcome::InternalError {
                     offset,
                     kind,
@@ -206,7 +204,7 @@ impl<'a> FileFilter<'a> {
             }
         }
         let decided = self.files.iter().zip(&self.keep).skip(first);
-        decided.filter(|(_, keep)| **keep).map(|(file, _)| &**file)
+        decided.filter(|(_, keep)| **keep).map(|(file, _)| file)
     }
 
     fn drop_file(&mut self, index: usize) {
@@ -252,9 +250,12 @@ impl<'a> FileFilter<'a> {
                 .sort_by_key(|(offset, kind, _)| (*offset, *kind as u8));
             warnings.push(low_score_warning(&self.low_scored, self.opts.min_score));
         }
-        let mut kept = Vec::with_capacity(self.keep.iter().filter(|&&keep| keep).count());
-        let files = self.files.into_iter().zip(self.keep);
-        kept.extend(files.filter_map(|(file, keep)| keep.then_some(*file)));
+        // D-817: in place. A second list would hold every record twice for a
+        // moment, at the peak of a scan of many files.
+        let mut kept = self.files;
+        let mut keep = self.keep.into_iter();
+        kept.retain(|_| keep.next().unwrap_or(false));
+        kept.shrink_to_fit();
         kept
     }
 }
@@ -282,7 +283,7 @@ impl<'a> Surrounding<'a> {
     /// offset, the longest first.
     fn stores(
         &mut self,
-        files: &[Box<CarvedData>],
+        files: &[CarvedData],
         index: usize,
         opts: &ScanOptions,
         stats: &mut ScanStats,
@@ -293,7 +294,7 @@ impl<'a> Surrounding<'a> {
         let child_start = child.candidate.offset;
         let child_end = child.covered_end();
         while let Some(&top) = self.open.last() {
-            let parent_end = files.get(top).map_or(0, |file| file.covered_end());
+            let parent_end = files.get(top).map_or(0, CarvedData::covered_end);
             if parent_end <= child_start {
                 self.open.pop();
             } else {

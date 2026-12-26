@@ -316,3 +316,21 @@ fn d805_files_decided_in_batches_are_those_of_one_pass() {
     }
     assert!(nested > 100, "only {nested} files were inside another");
 }
+
+/// D-817: the kept files stay in the list they were gathered in. A copy into
+/// a list of their own held every record twice for a moment.
+#[test]
+fn d817_the_kept_files_are_not_copied() {
+    let source = MemSource::new(vec![0u8; 2048]);
+    let opts = ScanOptions::default();
+    let (mut stats, mut warnings, mut errors) = Default::default();
+    let mut filter = FileFilter::new(&source, &opts);
+    let file = |number: u64| budget_tests::custom_record(number * 512, 100);
+    let outcomes = (0..4).map(|number| CarveOutcome::Carved(Box::new(file(number))));
+    filter.add(outcomes.collect(), &mut stats, &mut errors);
+    let place = |file: &CarvedData| std::ptr::from_ref(file);
+    let decided: Vec<_> = filter.decide(None, &mut stats).map(place).collect();
+    let kept = filter.finish(&mut stats, &mut warnings);
+    assert_eq!(kept.iter().map(place).collect::<Vec<_>>(), decided);
+    assert_eq!(kept.capacity(), kept.len());
+}

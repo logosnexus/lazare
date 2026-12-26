@@ -10528,3 +10528,17 @@ The charge counts from the offset now, so `--max-work-per-candidate` ends the
 check. That file takes 0.5 s and is reported as `WORK_LIMIT`. In an intact file
 every run of white space is read once, so it adds no more than the length of
 the file.
+
+## D-817. The kept records are held once (2026-12-26)
+
+After D-814, a scan that fills the share of `--max-memory` for carve results
+(492,576 tiny files under the default 1 GiB) still peaked at 1,495 MiB. The
+filter kept each record in an allocation of its own and moved those that stay
+into a new list at the end. The allocator could not give the memory of the
+single records back, so for the rest of the scan each record counted twice, 560
+bytes each time.
+
+The records go into one list as they come, and the dropped ones leave it in
+place. The same scan peaks at 1,217 MiB. They were boxed so that a growing list
+does not copy them (D-805); on Linux a large block is moved by its pages, not
+copied, and elsewhere the copy is made long before the peak.

@@ -5525,7 +5525,7 @@ d811_* (footer window; work limit and split end marker in fragment_recovery);
 pdf_validate and pdf_structure_validation d813_*.
 ```
 
-### Production fixes after the second benchmark — D-814 to D-816 (2026-12-26, branch `fix/production-phase-1`)
+### Production fixes after the second benchmark — D-814 to D-817 (2026-12-26, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix the memory defect and the `--validate decode` defect that the
@@ -5534,7 +5534,8 @@ Done: D-814 the JSON report is written row by row instead of through one tree
 of the whole report; D-815 the decode check finds the end of a PDF object in
 one walk, so an intact PDF of many objects no longer reaches the work limit;
 D-816 (found on the way) white space in front of a PDF object counts as work,
-so a made-up file cannot stall the check.
+so a made-up file cannot stall the check; D-817 the records of the carved files
+are held once, so a scan that fills the limit stays near `--max-memory`.
 Tests: report_rows d814_*; pdf_validate and work_budgets d815_*; pdf_validate
-d816_*.
+d816_*; publish_tests d817_*.
 ```
