@@ -110,7 +110,9 @@ fn d814_a_long_report_needs_no_memory_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let before = peak_kib();
     write_json(&report, &dir.path().join("report.json"), 2).unwrap();
-    let grown = peak_kib() - before;
+    // Linux adds up its page counts per processor only roughly, so the second
+    // reading can be a little lower than the first.
+    let grown = peak_kib().saturating_sub(before);
     assert!(
         grown <= 8 * 1024,
         "writing the report took {grown} KiB more"
