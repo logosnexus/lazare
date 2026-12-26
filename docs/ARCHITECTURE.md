@@ -75,7 +75,7 @@ according to the degree of completeness of the evidence.
 | `src/device_guard.rs` | Refuses carved files, reports and logs on the disk being recovered (D-161). |
 | `src/ewf_write.rs` | EWF-E01 writer (D-138): one segment, `header2`/`header`, `volume`, `sectors`/`table`/`table2` groups of up to 16 375 chunks compressed in parallel, `data`, `error2`, MD5 `hash`, `done`. |
 | `src/ui/*` | Terminal presentation: banner, log lines, progress, findings, tables and footer on stderr through one renderer thread; the engine never prints (see [`UI.md`](UI.md)). |
-| `src/report.rs` | JSON, NDJSON and CSV writers for the `ScanReport` model of `src/scan/model.rs`; atomic write (temp + rename, following `--sync`); schema 1 = schema 2 without the v2 fields (`strip_v2_fields`). |
+| `src/report.rs` | JSON, NDJSON and CSV writers for the `ScanReport` model of `src/scan/model.rs`; atomic write (temp + rename, following `--sync`); the long lists of the JSON report are written row by row (`ReportJson`, D-814); schema 1 = schema 2 without the v2 fields (`strip_v2_fields`). |
 
 ## 3. Invariants
 
@@ -176,8 +176,8 @@ R30, R32 to R34); none is a correctness bug today.
 - **Scale.** `SplitRaw::open` (`src/image/split.rs`) opens every segment up
   front; carved-file writes are serial through one 64 KiB buffer
   (`src/scan/output.rs`); `volume_at` (`src/scan/candidates.rs`) is a linear
-  scan of the volume list; the JSON report is materialised as a
-  `serde_json::Value` tree (`src/report.rs`) before it is streamed to disk;
+  scan of the volume list; the rows of the report (`ScanReport::files`) stay
+  in memory, outside `--max-memory`, until the reports are written;
   `MAX_LOGGED_REGIONS` (`src/image.rs`) is a fixed cap outside
   `--max-memory`. `docs/LIMITATIONS.md` (Resources, Scale) states the
   user-visible effect.

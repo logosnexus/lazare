@@ -268,8 +268,9 @@ behind it where one exists.
   candidate list and the carve results. A value too small for what the image
   needs stops the scan with a message that names each part. Outside it are
   the pixels and tables of one decode check per thread (bounded by
-  `--max-validator-memory`), the report itself, thread stacks and allocator
-  overhead. Detection reads at most a quarter of `--max-memory` at a time
+  `--max-validator-memory`), the list of written files for the reports (a
+  little over 1 KiB per file), thread stacks and allocator overhead.
+  Detection reads at most a quarter of `--max-memory` at a time
   (an exFAT allocation bitmap or directory counts as one read, however many
   runs of clusters it spans) and keeps at most a quarter for free-run maps and FAT tables, so a very
   large or very fragmented volume can need a larger value; it is then
@@ -280,10 +281,9 @@ behind it where one exists.
 - **Scale.** A split image keeps every segment file open for the whole run,
   so a set with more segments than the process may hold open fails to open.
   Carved files are written one at a time through one 64 KiB write buffer.
-  The JSON report is built whole in memory before it is written (it is
-  outside `--max-memory`, as above). The list of unreadable ranges keeps at
-  most 1,048,577 entries whatever `--max-memory` is; further ranges are folded
-  into the last one.
+  The JSON report is written row by row from the list of files that the scan
+  holds. The list of unreadable ranges keeps at most 1,048,577 entries
+  whatever `--max-memory` is; further ranges are folded into the last one.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so

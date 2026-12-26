@@ -56,6 +56,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   table needs …" unless `--max-memory` was raised. The default now allows
   about 8 TB with 32 KiB chunks. When the limit is too low, the message names
   the memory that the whole image needs.
+- **The JSON report needs no memory of its own.** It was built whole before it
+  was written, which took more than 5 KiB per file on top of `--max-memory`. A
+  raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
+  instead of 1.3 GiB. The text of the report is the same.
 - **Images with many small files are scanned much faster on Linux.** With the
   default `--sync batch` the output was flushed to disk after every 64 files.
   Small files are now flushed once per 1,024: 24,225 files of a 512 MiB image

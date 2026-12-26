@@ -10471,3 +10471,24 @@ the same number. The check `xref_entries` stays open, so the file is
 the checks here do not follow every reference, so they cannot say whether the
 file needs one of these objects, and qpdf itself gives a warning. A catalog at
 offset 0 is absent, and the file stays `suspect`.
+
+## D-814. The JSON report is written row by row (2026-12-26)
+
+The whole report was turned into one `serde_json::Value` tree before it was
+written. The tree took more than 5 KiB per file and was outside
+`--max-memory`: a raw scan of a 512 GB disk image that wrote 122,292 files
+peaked at 1,287 MiB under the default limit of 1 GiB.
+
+Only the short part of the report goes through one tree now. `files`,
+`regions`, `unreadable_regions` and `filesystem.free_extents` are written row
+by row, each row through a `Value` of its own. So the keys stay sorted, and
+schema 1 leaves out the same keys as before. The text is the same: 248 pairs of
+reports of the 36 benchmark images (four sets of options, both schemas) differ
+only in times and in the identity of the build.
+
+`without_rows` names every field of `ScanReport` and `FsInfo`, so a new field
+does not compile until somebody decides whether it is one of the long lists.
+
+The scan above peaks at 644 MiB, and one of 24,225 small files in 512 MiB at 86
+instead of 222 MiB. The rows themselves, `ScanReport::files`, stay in memory
+until the reports are written, outside the limit: a little over 1 KiB per file.

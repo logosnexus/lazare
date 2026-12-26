@@ -1,6 +1,10 @@
+use crate::fs::FsInfo;
 use crate::scan::{CarvedFile, ScanReport, SyncMode};
 use crate::util::{create_private_temp, publish_file, sync_parent};
 use anyhow::{Context, Result};
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
+use serde_json::{Map, Value};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -22,18 +26,162 @@ pub fn write_json_with_sync(
     sync: SyncMode,
 ) -> Result<()> {
     ensure_parent(path)?;
-    let mut value = serde_json::to_value(report)
+    let value = ReportJson::new(report, schema)
         .with_context(|| format!("cannot serialize JSON report '{}'", path.display()))?;
-    if schema == 1 {
-        strip_v2_fields(&mut value);
-    }
     write_json_atomic(path, &value, sync)
 }
 
-fn strip_v2_fields(value: &mut serde_json::Value) {
-    let Some(obj) = value.as_object_mut() else {
-        return;
+/// The report as one JSON object, its keys sorted as in a [`Value`].
+///
+/// D-814: the lists that can be long are written row by row. The [`Value`] of
+/// a whole report took more than 5 KiB per file, outside `--max-memory`.
+struct ReportJson<'a> {
+    report: &'a ScanReport,
+    /// The report with these lists empty.
+    head: Map<String, Value>,
+    schema: u8,
+}
+
+impl<'a> ReportJson<'a> {
+    fn new(report: &'a ScanReport, schema: u8) -> serde_json::Result<Self> {
+        let mut head = object(&without_rows(report))?;
+        if schema == 1 {
+            strip_v2_fields(&mut head);
+        }
+        Ok(Self {
+            report,
+            head,
+            schema,
+        })
+    }
+}
+
+impl Serialize for ReportJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let report = self.report;
+        let as_is: fn(&mut Map<String, Value>) = |_| {};
+        let strip: fn(&mut Map<String, Value>) = match self.schema {
+            1 => strip_v2_file_fields,
+            _ => as_is,
+        };
+        let mut map = serializer.serialize_map(Some(self.head.len()))?;
+        for (key, value) in &self.head {
+            match (key.as_str(), value, &report.filesystem) {
+                ("files", ..) => map.serialize_entry(key, &Rows(&report.files, strip))?,
+                ("regions", ..) => map.serialize_entry(key, &Rows(&report.regions, as_is))?,
+                ("unreadable_regions", ..) => {
+                    map.serialize_entry(key, &Rows(&report.unreadable_regions, as_is))?;
+                }
+                ("filesystem", Value::Object(head), Some(volume)) => {
+                    map.serialize_entry(key, &VolumeJson { volume, head })?;
+                }
+                _ => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
+    }
+}
+
+/// The report's volume, its free extents written row by row (D-814).
+struct VolumeJson<'a> {
+    volume: &'a FsInfo,
+    head: &'a Map<String, Value>,
+}
+
+impl Serialize for VolumeJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.head.len()))?;
+        for (key, value) in self.head {
+            if key == "free_extents" {
+                map.serialize_entry(key, &Rows(&self.volume.free_extents, |_| {}))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// A list written one row at a time, each changed by the function first.
+struct Rows<'a, T>(&'a [T], fn(&mut Map<String, Value>));
+
+impl<T: Serialize> Serialize for Rows<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let Self(rows, change) = self;
+        let mut list = serializer.serialize_seq(Some(rows.len()))?;
+        for row in *rows {
+            let mut row = object(row).map_err(S::Error::custom)?;
+            change(&mut row);
+            list.serialize_element(&row)?;
+        }
+        list.end()
+    }
+}
+
+/// `item`, a struct, with its keys sorted.
+fn object(item: &impl Serialize) -> serde_json::Result<Map<String, Value>> {
+    match serde_json::to_value(item)? {
+        Value::Object(map) => Ok(map),
+        other => Err(serde_json::Error::custom(format!(
+            "expected an object, got {other}"
+        ))),
+    }
+}
+
+/// A copy of `report` with the lists empty that [`ReportJson`] writes row by
+/// row. Every field is named, so that a new one cannot be forgotten.
+fn without_rows(report: &ScanReport) -> ScanReport {
+    let volume = |fs: &FsInfo| FsInfo {
+        free_extents: Vec::new(),
+        fat_cache: None,
+        kind: fs.kind,
+        offset: fs.offset,
+        length: fs.length,
+        bytes_per_sector: fs.bytes_per_sector,
+        sectors_per_cluster: fs.sectors_per_cluster,
+        cluster_size: fs.cluster_size,
+        data_start: fs.data_start,
+        total_clusters: fs.total_clusters,
+        free_clusters: fs.free_clusters,
+        partition_index: fs.partition_index,
+        partition_type: fs.partition_type.clone(),
+        label: fs.label.clone(),
+        details: fs.details.clone(),
+        boot_at: fs.boot_at,
     };
+    ScanReport {
+        files: Vec::new(),
+        regions: Vec::new(),
+        unreadable_regions: Vec::new(),
+        filesystem: report.filesystem.as_ref().map(volume),
+        schema_version: report.schema_version,
+        tool: report.tool.clone(),
+        tool_info: report.tool_info.clone(),
+        image: report.image.clone(),
+        input: report.input.clone(),
+        image_size: report.image_size,
+        mode: report.mode.clone(),
+        output_dir: report.output_dir.clone(),
+        argv: report.argv.clone(),
+        options: report.options.clone(),
+        case_id: report.case_id.clone(),
+        examiner: report.examiner.clone(),
+        started_at: report.started_at.clone(),
+        started_at_unix: report.started_at_unix,
+        duration_ms: report.duration_ms,
+        bytes_scanned: report.bytes_scanned,
+        throughput_mib_s: report.throughput_mib_s,
+        stats: report.stats.clone(),
+        volumes: report.volumes.clone(),
+        warnings: report.warnings.clone(),
+        internal_errors: report.internal_errors.clone(),
+        nondeterministic_stop: report.nondeterministic_stop,
+        interrupted: report.interrupted,
+    }
+}
+
+/// Take what schema 2 added to the report out of it, the file rows aside.
+fn strip_v2_fields(report: &mut Map<String, Value>) {
     for key in [
         "schema_version",
         "tool_info",
@@ -51,59 +199,56 @@ fn strip_v2_fields(value: &mut serde_json::Value) {
         "interrupted",
         "internal_errors",
     ] {
-        obj.remove(key);
+        report.remove(key);
     }
-    if let Some(stats) = obj.get_mut("stats").and_then(|v| v.as_object_mut()) {
+    if let Some(stats) = report.get_mut("stats").and_then(|v| v.as_object_mut()) {
         stats.remove("internal_errors");
         stats.remove("skipped_verified_only");
         stats.remove("too_large_truncated");
         stats.remove("cleanup_failed");
         stats.remove("suppressed_zip_parts");
     }
-    if let Some(files) = obj.get_mut("files").and_then(|v| v.as_array_mut()) {
-        for file in files {
-            let Some(file) = file.as_object_mut() else {
-                continue;
-            };
-            for key in [
-                "validation",
-                "validity",
-                "validity_reason",
-                "tail_trimmed_bytes",
-                "aligned",
-                "nested_in",
-                "sha256_output",
-                "repair_validated",
-                "recovered_rows",
-                "total_rows",
-                "recovered_fraction",
-                "validated_bytes",
-                "checks",
-                "fragment_checks",
-                "lba",
-                "cluster",
-                "partition_index",
-                "extent_id",
-                "allocated",
-                "source",
-                "fragments",
-                "sha256_original",
-                "alternatives",
-                // D-206: a fragment, image or index score is schema 2 only.
-                "confidence",
-                "join",
-                "join_alternatives",
-                "original_name",
-                "mtime",
-                "contiguous_assumed",
-                "overwritten_clusters",
-                "metadata_notes",
-                "sparse_bytes",
-                "signature",
-            ] {
-                file.remove(key);
-            }
-        }
+}
+
+/// Take what schema 2 added to a file row out of it.
+fn strip_v2_file_fields(file: &mut Map<String, Value>) {
+    for key in [
+        "validation",
+        "validity",
+        "validity_reason",
+        "tail_trimmed_bytes",
+        "aligned",
+        "nested_in",
+        "sha256_output",
+        "repair_validated",
+        "recovered_rows",
+        "total_rows",
+        "recovered_fraction",
+        "validated_bytes",
+        "checks",
+        "fragment_checks",
+        "lba",
+        "cluster",
+        "partition_index",
+        "extent_id",
+        "allocated",
+        "source",
+        "fragments",
+        "sha256_original",
+        "alternatives",
+        // D-206: a fragment, image or index score is schema 2 only.
+        "confidence",
+        "join",
+        "join_alternatives",
+        "original_name",
+        "mtime",
+        "contiguous_assumed",
+        "overwritten_clusters",
+        "metadata_notes",
+        "sparse_bytes",
+        "signature",
+    ] {
+        file.remove(key);
     }
 }
 
@@ -250,7 +395,7 @@ fn write_csv_rows(report: &ScanReport, w: &mut impl Write) -> Result<()> {
 /// `serde_json::to_writer_pretty` writes through a small `BufWriter`; the
 /// previous `to_vec_pretty` kept a second full copy of a potentially very
 /// large report in memory until the write finished (H-42/P16).
-fn write_json_atomic(path: &Path, value: &serde_json::Value, sync: SyncMode) -> Result<()> {
+fn write_json_atomic(path: &Path, value: &impl Serialize, sync: SyncMode) -> Result<()> {
     // H-58: the report shares the private temporary-file rule; a planted
     // symlink at a guessed report temp name is never followed.
     let (tmp, file) = create_private_temp(path)?;
@@ -326,21 +471,16 @@ fn csv_escape(s: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::csv_escape;
 
     #[test]
     fn d206_schema_1_drops_the_confidence_score() {
-        let mut value = serde_json::json!({
-            "stats": {"candidates": 1},
-            "files": [{"offset": 0, "confidence": 80, "alternatives": 2}],
-        });
-        super::strip_v2_fields(&mut value);
-        let file = &value["files"][0];
-        assert!(file.get("confidence").is_none(), "{value}");
-        assert!(file.get("alternatives").is_none(), "{value}");
-        assert_eq!(file["offset"], 0);
+        let mut row = serde_json::json!({"offset": 0, "confidence": 80, "alternatives": 2});
+        if let Some(row) = row.as_object_mut() {
+            super::strip_v2_file_fields(row);
+        }
+        assert_eq!(row, serde_json::json!({"offset": 0}));
     }
 
     #[test]
