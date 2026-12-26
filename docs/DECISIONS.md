@@ -10539,6 +10539,10 @@ single records back, so for the rest of the scan each record counted twice, 560
 bytes each time.
 
 The records go into one list as they come, and the dropped ones leave it in
-place. The same scan peaks at 1,217 MiB. They were boxed so that a growing list
-does not copy them (D-805); on Linux a large block is moved by its pages, not
-copied, and elsewhere the copy is made long before the peak.
+place. The same scan peaks at 1,217 MiB.
+
+They were boxed so that a growing list does not copy them (D-805). glibc moves
+a large block by its pages and copies nothing. mimalloc, the allocator of the
+static Linux build, does copy the list when it grows: for a moment that takes
+at most what the second list took for the rest of the scan. A trial build with
+mimalloc peaks at 1,162 MiB on the same scan.
