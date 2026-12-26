@@ -10410,3 +10410,35 @@ reached: the 26 GB image 3.8 s, a 476 GB image with 153 heads 5.6 s, an 80 GB
 VMDK with one head 14 s. Before, the stage alone had not ended after ten
 minutes on the first and after two on the second, and the third took 99 s with
 the time limit raised.
+
+## D-811. Fragment recovery goes from head to head (2026-12-25)
+
+The stage had two passes. The first probed every head, one work unit each. The
+second tried the joins with the units that were left. Between them, one search
+collected the footers for all heads: in image order, and at most
+`4 * --fragment-max-candidates` (4,096) per type.
+
+Both bounds cut off the wrong heads, the second one without a word. On the
+476 GB image the list of JPEG footers was full at 1.37 GB; the JPEG heads
+behind it had none and were passed over. In a raw scan of the 26 GB image,
+which is one extent with 615 heads, 596 of the 1,024 units went into probes.
+
+Now there is one pass in image order: probe, footers and joins of one head,
+then the next head. The footers move along with the heads, like the gap flags
+of D-810: one list per family, continued where it stopped. So the bound of
+4,096 holds for what lies behind one head, and since 32 joins are tried at
+most, the nearest footers are the ones that count. Families share their reads.
+
+- A chunk that cannot be read is left out, and `FRAGMENT_FOOTER_SCAN_FAILED`
+  names the first one. It used to end the search, and with it every join that
+  needs a footer. No room for a list in `--max-memory` gives the same warning.
+- `FRAGMENT_CANDIDATE_LIMIT` is given when a head is left that needs a probe or
+  a join. Candidates that need neither no longer set it.
+- A footer may begin a few bytes in front of its tail, in a gap that ends in
+  the same bytes. A PNG `IEND` chunk starts with four zeros, so one that is
+  split there behind a gap of zeros is still found.
+
+Without a limit in the way the footers and joins are the same as before: the
+former and the new search agreed on 28,000 random cases, and the 36 benchmark
+images and the three large ones give the same files. In the raw scan the limit
+is reached after the first 32 heads, each of them tried with 32 joins.

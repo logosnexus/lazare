@@ -216,9 +216,10 @@ start on:
   `suspect` with its alternatives; stitches that give the same bytes are one
   join, not an ambiguity.
 
-`--fragment-max-candidates` is a deterministic work budget and
-`--fragment-time-limit` a wall-clock safety net; either writes a partial report
-and exits 3. Measured results are in the [benchmark page](BENCHMARK.md#fragment-recovery).
+`--fragment-max-candidates` is a deterministic work budget, spent on one file
+after the other in image order, and `--fragment-time-limit` a wall-clock safety
+net; either writes a partial report and exits 3. Measured results are in the
+[benchmark page](BENCHMARK.md#fragment-recovery).
 
 `--recover free-stream` is a complementary pass that reads one volume's free extents
 as a single stream, to recover files fragmented in ascending order across

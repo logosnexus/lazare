@@ -3,9 +3,9 @@
 mod common;
 
 use common::{
-    assert_one_file_per_header, fat32_first_free_offset_spc, fat32_interleaved,
+    assert_one_file_per_header, chunk, fat32_first_free_offset_spc, fat32_interleaved,
     fat32_volume_sectors_spc, fat32_with_pieces, jpeg_with_cluster_split, pdf_with_cluster_split,
-    png_with_cluster_split, scan_options, MemSource,
+    png_1x1, png_with_cluster_split, scan_options, MemSource,
 };
 use lazare::fs;
 use lazare::io::ImageSource;
@@ -457,6 +457,52 @@ fn hostile_fragment_image(heads: usize) -> Vec<u8> {
     }
     assert!(offset <= image.len());
     image
+}
+
+/// D-811: the end marker of a file may begin in the gap in front of its tail,
+/// when the gap ends in the same bytes. The four zero bytes at the start of a
+/// PNG `IEND` chunk are split here, and the gap is filled with zeros.
+#[test]
+fn d811_an_end_marker_split_by_a_zero_gap_is_found() {
+    let base = png_1x1();
+    let mut text = b"Comment\0".to_vec();
+    text.resize(CLUSTER - 1 - base.len(), b'P');
+    let mut file = base[..33].to_vec();
+    file.extend(chunk(b"tEXt", &text));
+    file.extend(&base[33..]);
+    let (head, tail) = file.split_at(CLUSTER);
+    assert_eq!(tail, b"\0\0\0IEND\xAE\x42\x60\x82");
+    let mut opts = scan_options(vec![FileType::Png], ScanMode::Auto);
+    opts.min_size = 1;
+    opts.fragment_recovery = true;
+    let image = fat32_with_pieces(2048, 8, &[(0, head), (2, tail)]);
+    let (_dir, report) = run_bgc(image, &opts);
+    let hashes: Vec<_> = report.files.iter().map(|f| f.sha256.as_str()).collect();
+    assert_eq!(hashes, [lazare::util::sha256_hex(&file)]);
+}
+
+/// D-811: the units are spent on one head after the other, in image order. All
+/// heads used to be probed first, and a limit below their number joined none.
+#[test]
+fn d811_a_work_limit_joins_the_first_head() {
+    let file = jpeg_with_cluster_split(CLUSTER);
+    let (head, tail) = file.split_at(CLUSTER);
+    // The first cluster of a JPEG that is cut there.
+    let mut cut: Vec<u8> = (0..CLUSTER).map(|i| (i * 37 % 251) as u8).collect();
+    cut[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+    let mut pieces = vec![(0, head), (1, cut.as_slice()), (2, tail)];
+    pieces.extend((3..60).map(|index| (index, cut.as_slice())));
+    let mut opts = scan_options(vec![FileType::Jpeg], ScanMode::Auto);
+    opts.min_size = 1;
+    opts.fragment_recovery = true;
+    opts.max_frag_candidates = 40;
+    opts.frag_time_limit = Duration::from_secs(60);
+    let (_dir, report) = run_bgc(fat32_with_pieces(2048, 8, &pieces), &opts);
+    assert_incomplete(&report, "FRAGMENT_CANDIDATE_LIMIT");
+    assert!(!report.nondeterministic_stop);
+    let joined = report.files.iter().filter(|f| f.fragments.len() == 2);
+    let hashes: Vec<_> = joined.map(|f| f.sha256.as_str()).collect();
+    assert_eq!(hashes, [lazare::util::sha256_hex(&file)]);
 }
 
 #[test]

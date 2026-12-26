@@ -3,218 +3,228 @@
 
 use super::*;
 
-/// How far past the scanned range of a chunk a footer marker may reach: the
-/// overlap `TaskPlan` reads behind every chunk.
-const FOOTER_LOOKAHEAD: usize = 16;
+/// No footer marker is longer than this. A chunk is read this much further
+/// than it is searched.
+pub(super) const FOOTER_LOOKAHEAD: u64 = 16;
+/// Bytes read at once while footers are searched.
+const FOOTER_CHUNK: u64 = 1024 * 1024;
 
-/// The limits of one chunk's footer search.
-struct FooterLimits {
-    /// Bytes of the chunk in which a footer may start.
-    allowed: u64,
-    /// Footers ending past this are of no use to any head.
-    scan_end: u64,
+/// The footers of one family behind the current head.
+struct FamilyFooters {
+    family: FileType,
+    /// Where the footers end: sorted, each once.
+    ends: Vec<u64>,
+    /// Every footer that starts in front of this offset is in `ends`.
+    searched_to: u64,
 }
 
-/// Where a usable footer can lie, and when the search must stop (D-291).
-pub(in crate::scan) struct FooterBounds<'a> {
-    /// Sorted, non-overlapping `[start, end)` ranges: the union of the heads'
-    /// usable windows. A footer outside all of them can join no head.
-    pub(in crate::scan) windows: &'a [(u64, u64)],
-    /// The fragment stage's wall-clock limit, when it has one.
-    pub(in crate::scan) deadline: Option<Instant>,
-}
-
-impl<'a> FooterBounds<'a> {
-    /// One window from the start of the image to `end`, with no deadline.
-    #[cfg(test)]
-    pub(in crate::scan) fn up_to(window: &'a [(u64, u64); 1]) -> Self {
-        Self {
-            windows: window,
-            deadline: None,
+impl FamilyFooters {
+    /// Take the footers that start in the first `len` bytes of `chunk`, or the
+    /// first of them until there are `cap`.
+    ///
+    /// A footer belongs to the chunk it starts in, so a marker that straddles
+    /// two chunks is found once. JPEG, PNG and PDF footers end a few bytes
+    /// after they start; the others (D-152) may be longer, an `moov` box being
+    /// as long as the movie index. One that would end behind `limit` is of no
+    /// use to any head in the extent.
+    fn collect(&mut self, chunk: &FooterScan<'_>, len: u64, limit: u64, cap: usize) {
+        // Take the markers of every needle in the order they appear, so that
+        // the footers kept are the first ones in the image, whichever needle
+        // found them (RAR has three).
+        let mut needles: Vec<_> = footer_needles(self.family)
+            .iter()
+            .map(|&needle| {
+                let found = memchr::memmem::find_iter(chunk.buf, needle);
+                (needle, found.peekable())
+            })
+            .collect();
+        self.searched_to = chunk.start.saturating_add(len);
+        loop {
+            let next = needles
+                .iter_mut()
+                .filter_map(|(needle, found)| Some((*found.peek()? as u64, *needle, found)))
+                .min_by_key(|&(rel, needle, _)| (rel, needle.len()));
+            let Some((rel, needle, found)) = next.filter(|&(rel, ..)| rel < len) else {
+                break;
+            };
+            let at = chunk.start.saturating_add(rel);
+            if self.ends.len() >= cap {
+                self.searched_to = at;
+                break;
+            }
+            found.next();
+            let end = footer_end(chunk, self.family, needle, at);
+            self.ends.extend(end.filter(|&end| end <= limit));
         }
-    }
-
-    fn scan_end(&self) -> u64 {
-        self.windows.last().map_or(0, |&(_, end)| end)
-    }
-
-    /// True when `[start, end)` meets one of the windows.
-    fn touches(&self, start: u64, end: u64) -> bool {
-        let first_after = self.windows.partition_point(|&(_, w_end)| w_end <= start);
-        self.windows
-            .get(first_after)
-            .is_some_and(|&(w_start, _)| w_start < end)
+        self.ends.sort_unstable();
+        self.ends.dedup();
     }
 }
 
-/// Merge `[start, end)` windows into sorted, non-overlapping ranges.
-pub(in crate::scan) fn merge_windows(mut windows: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    windows.retain(|&(start, end)| start < end);
-    windows.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
-    for (start, end) in windows {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
+/// Which footers a head can use: those that start at or behind `from` and end
+/// at or in front of `reach`.
+#[derive(Clone, Copy)]
+pub(in crate::scan) struct FooterRequest {
+    pub(in crate::scan) kind: FileType,
+    pub(in crate::scan) from: u64,
+    pub(in crate::scan) reach: u64,
+    /// The end of the head's extent.
+    pub(in crate::scan) extent_end: u64,
+    pub(in crate::scan) deadline: Instant,
 }
 
-/// Collect the ends of the footers of `kind` that start in one chunk.
+/// The footers behind the current head, by type.
 ///
-/// D-291: every footer is searched for in the chunk plus the overlap the plan
-/// reads behind it, and is taken when it *starts* in the chunk, so a marker
-/// that straddles two chunks is found once. JPEG, PNG and PDF footers end a
-/// few bytes after they start; the others (D-152) may be longer, an `moov`
-/// box being as long as the movie index.
-fn collect_footers(
-    chunk: &FooterScan<'_>,
-    kind: FileType,
-    limits: &FooterLimits,
-    hits: &mut Vec<u64>,
+/// D-811: they move along with the heads, which come in image order, as the
+/// gap flags do ([`GapFlagWindow`]). Each head gets the footers behind it, up
+/// to a bound of its own, and only the clusters that a head can reach are
+/// read. The families that have had a head share each read.
+pub(in crate::scan) struct FooterWindow {
+    /// Where the window starts.
+    from: u64,
+    families: Vec<FamilyFooters>,
+    /// Most footers kept of one family.
     cap: usize,
-) {
-    let reach = limits.allowed.saturating_add(FOOTER_LOOKAHEAD as u64);
-    let searchable = usize::try_from(reach)
-        .ok()
-        .and_then(|reach| chunk.buf.get(..reach))
-        .unwrap_or(chunk.buf);
-    // Take the markers of every needle in the order they appear, so that when
-    // the bound is reached the footers kept are the first ones in the image,
-    // whichever needle found them (RAR has three).
-    let mut needles: Vec<_> = footer_needles(kind)
-        .iter()
-        .map(|&needle| {
-            (
-                needle,
-                memchr::memmem::find_iter(searchable, needle).peekable(),
-            )
-        })
-        .collect();
-    while hits.len() < cap {
-        let next = needles
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, (_, found))| found.peek().map(|&rel| (rel, index)))
-            .min();
-        let Some((rel, index)) = next else {
-            break;
-        };
-        let Some((needle, found)) = needles.get_mut(index) else {
-            break;
-        };
-        let needle: &[u8] = needle;
-        found.next();
-        if rel as u64 >= limits.allowed {
-            break;
-        }
-        let Some(end) = footer_end(chunk, kind, needle, chunk.start + rel as u64) else {
-            continue;
-        };
-        if end <= limits.scan_end && hits.last() != Some(&end) {
-            hits.push(end);
-        }
-    }
+    chunk: Vec<u8>,
+    /// Bytes charged for `families`.
+    charged: u64,
+    /// Why the search is not complete.
+    failed: Option<String>,
 }
 
-pub(in crate::scan) fn find_footers(
-    source: &dyn ImageSource,
-    extents: &[Extent],
-    kinds: &[FileType],
-    opts: &ScanOptions,
-    budget: &MemoryBudget,
-    bounds: &FooterBounds<'_>,
-    stop: Option<&Stop>,
-) -> Result<HashMap<FileType, Vec<u64>>> {
-    let scan_end = bounds.scan_end();
-    // D-152: the ZIP family share one end record, found the same way, so it
-    // is searched for once and its footers are given to every member.
-    let mut families: Vec<FileType> = kinds
-        .iter()
-        .filter(|kind| kind.supports_fragment_join())
-        .map(|&kind| footer_family(kind))
-        .collect();
-    families.sort_unstable_by_key(|&kind| kind as u8);
-    families.dedup();
-    let mut found: HashMap<FileType, Vec<u64>> =
-        families.iter().map(|&k| (k, Vec::new())).collect();
-    let cap = opts.max_frag_candidates.saturating_mul(4).min(8192);
-    // H-39: the bounded hit lists are working memory, so charge them to the
-    // shared permit pool. The estimate includes the per-entry map overhead and
-    // the copies handed to the members of a footer family.
-    // D-340: a stop while waiting ends the footer search with nothing found.
-    let never = Stop::never();
-    let Some(_footer_guard) = BudgetGuard::reserve_or_stop(
-        budget,
-        cap.saturating_mul(kinds.len()).saturating_mul(32) as u64,
-        "bounded fragment footer lists",
-        stop.unwrap_or(&never),
-    )?
-    else {
-        return Ok(found);
-    };
-    // H-12b: fragment footer scanning also avoids a per-chunk task vector.
-    // D-204: one chunk buffer for the whole scan, not a fresh 1 MiB per task.
-    let mut buf: Vec<u8> = Vec::new();
-    'chunks: for task in TaskPlan::new(extents, 1024 * 1024).iter() {
-        // D-204: Ctrl-C and --time-budget end the footer scan at a chunk
-        // boundary; the joins that follow see the same stop.
-        if stop.is_some_and(Stop::check)
-            || bounds
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            break 'chunks;
+impl FooterWindow {
+    pub(in crate::scan) fn new(opts: &ScanOptions) -> Self {
+        Self {
+            from: 0,
+            families: Vec::new(),
+            cap: opts.max_frag_candidates.saturating_mul(4).min(8192),
+            chunk: Vec::new(),
+            charged: 0,
+            failed: None,
         }
-        // H-39: a footer can only follow a head inside that head's
-        // max-size/max-gap window; scanning past every such window cannot
-        // produce a usable footer. This keeps sparse multi-GiB volumes flat.
-        if task.start >= scan_end {
-            break 'chunks;
+    }
+
+    /// The ends of the requested footers, in order: the first ones, if there
+    /// are more than the bound allows. Chunks that cannot be read are left out
+    /// (see [`Self::failure`]), and so is what the deadline leaves unread.
+    pub(in crate::scan) fn search(
+        &mut self,
+        source: &dyn ImageSource,
+        budget: &MemoryBudget,
+        stop: &Stop,
+        request: &FooterRequest,
+    ) -> &[u64] {
+        self.move_to(request.from);
+        let Some(index) = self.family(footer_family(request.kind), budget) else {
+            return &[];
+        };
+        while let Some(known) = self.families.get(index) {
+            let start = known.searched_to;
+            if start >= request.reach || known.ends.len() >= self.cap {
+                break;
+            }
+            if stop.check() || Instant::now() >= request.deadline {
+                break;
+            }
+            // End where another family is, so that the next read is shared.
+            let others = self.families.iter().map(|other| other.searched_to);
+            let next = others.filter(|&to| to > start).min();
+            let end = start
+                .saturating_add(FOOTER_CHUNK)
+                .min(next.unwrap_or(u64::MAX))
+                .min(request.reach);
+            self.search_chunk(source, start, end, request.extent_end);
         }
-        // D-291: a footer starts after its head, so a chunk whose own range
-        // meets no head's window holds no usable footer and is not read.
-        if !bounds.touches(task.start, task.start.saturating_add(task.scan_len)) {
-            continue 'chunks;
+        let ends = self.families.get(index).map_or(&[][..], |f| &f.ends);
+        let usable = ends.partition_point(|&end| end <= request.reach);
+        ends.get(..usable).unwrap_or(&[])
+    }
+
+    /// Let the window start at `from`, without the footers in front of it. If
+    /// that is a step back, into a volume with smaller clusters, the search
+    /// starts again.
+    fn move_to(&mut self, from: u64) {
+        let back = from < self.from;
+        for known in &mut self.families {
+            if back {
+                known.ends.clear();
+                known.searched_to = from;
+            }
+            let passed = known.ends.partition_point(|&end| end <= from);
+            known.ends.drain(..passed);
+            known.searched_to = known.searched_to.max(from);
         }
-        buf.clear();
-        buf.resize(task.read_len as usize, 0);
-        read_exact_at(source, &mut buf, task.start)
-            .with_context(|| format!("cannot read fragment scan chunk at {}", task.start))?;
+        self.from = from;
+    }
+
+    /// The place of a family, which its first head adds. `None` when there is
+    /// no memory for its footers.
+    fn family(&mut self, family: FileType, budget: &MemoryBudget) -> Option<usize> {
+        let known = self.families.iter().position(|f| f.family == family);
+        if known.is_some() {
+            return known;
+        }
+        // H-39: the bounded lists are charged before they are allocated.
+        let bytes = self.cap.saturating_mul(size_of::<u64>()) as u64;
+        let charged = budget
+            .try_reserve(bytes, "bounded fragment footer lists")
+            .unwrap_or(false);
+        let mut ends = Vec::new();
+        if !charged || ends.try_reserve_exact(self.cap).is_err() {
+            if charged {
+                budget.release(bytes);
+            }
+            let reason = || "--max-memory has no room for the list of footers".to_string();
+            self.failed.get_or_insert_with(reason);
+            return None;
+        }
+        self.charged = self.charged.saturating_add(bytes);
+        self.families.push(FamilyFooters {
+            family,
+            ends,
+            searched_to: self.from,
+        });
+        Some(self.families.len() - 1)
+    }
+
+    /// Search `[start, end)` for every family that has come this far.
+    fn search_chunk(&mut self, source: &dyn ImageSource, start: u64, end: u64, extent_end: u64) {
+        let read_end = end.saturating_add(FOOTER_LOOKAHEAD).min(extent_end);
+        let len = usize::try_from(read_end.saturating_sub(start)).unwrap_or(0);
+        self.chunk.clear();
+        self.chunk.resize(len, 0);
+        let read = read_exact_at(source, &mut self.chunk, start);
         let chunk = FooterScan {
             source,
-            buf: &buf,
-            start: task.start,
+            buf: &self.chunk,
+            start,
         };
-        let limits = FooterLimits {
-            allowed: (scan_end - task.start).min(task.scan_len),
-            scan_end,
-        };
-        for &kind in &families {
-            let Some(hits) = found.get_mut(&kind) else {
+        for known in &mut self.families {
+            if known.searched_to != start {
                 continue;
-            };
-            if hits.len() < cap {
-                collect_footers(&chunk, kind, &limits, hits, cap);
+            }
+            match &read {
+                Ok(()) => known.collect(&chunk, end - start, extent_end, self.cap),
+                Err(_) => known.searched_to = end,
             }
         }
-        if found.values().all(|hits| hits.len() >= cap) {
-            break 'chunks;
+        if let Err(error) = read {
+            let reason = || format!("cannot read {len} bytes at byte {start}: {error}");
+            self.failed.get_or_insert_with(reason);
         }
     }
-    for hits in found.values_mut() {
-        hits.sort_unstable();
-        hits.dedup();
-        hits.truncate(cap);
+
+    /// Why some footers were not looked for, if that is so: the first reason.
+    pub(in crate::scan) fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
     }
-    Ok(kinds
-        .iter()
-        .map(|&kind| {
-            let hits = found.get(&footer_family(kind)).cloned().unwrap_or_default();
-            (kind, hits)
-        })
-        .collect())
+
+    /// Free the footers, then their charge.
+    pub(in crate::scan) fn clear(&mut self, budget: &MemoryBudget) {
+        self.families = Vec::new();
+        budget.release(self.charged);
+        self.charged = 0;
+    }
 }
 
 /// A complete contiguous carve that contains more than one footer for its own
@@ -317,19 +327,6 @@ pub(in crate::scan) fn is_cluster_boundary(offset: u64, fs: &FsInfo) -> bool {
         && offset
             .checked_sub(cluster_base(fs))
             .is_some_and(|rel| rel % fs.cluster_size == 0)
-}
-
-pub(super) fn next_cluster_boundary(offset: u64, fs: &FsInfo) -> Option<u64> {
-    if fs.cluster_size == 0 {
-        return None;
-    }
-    let base = cluster_base(fs);
-    let floor = offset.checked_sub(offset.checked_sub(base)? % fs.cluster_size)?;
-    if floor == offset {
-        offset.checked_add(fs.cluster_size)
-    } else {
-        floor.checked_add(fs.cluster_size)
-    }
 }
 
 /// Whether one of `extents` holds `[start, end)`. They are sorted and do not

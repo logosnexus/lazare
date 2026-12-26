@@ -5503,7 +5503,7 @@ publish_tests, write_durability, regress_e01_safety, free_stream, metadata,
 fragment_recovery and fragment_kinds d805_*.
 ```
 
-### Production fixes, phase 3 — D-806 to D-810 (2026-12-25, branch `fix/production-phase-1`)
+### Production fixes, phase 3 — D-806 to D-811 (2026-12-25, branch `fix/production-phase-1`)
 
 ```text
 Task: owner: fix phase 3 of the same plan (errors and reports that mislead),
@@ -5514,7 +5514,10 @@ of a scan that found nothing; D-808 a warning when an ext volume is read
 through its backup superblock; D-809 deleted entries whose content is gone are
 counted by reason in the METADATA note and no longer set exit code 3; D-810
 fragment recovery reads only the clusters a head can be joined to, so it ends
-within the default limits on the three large images.
+within the default limits on the three large images; D-811 it goes from head to
+head in image order, each with the footers behind it, instead of one capped
+footer list for the whole image.
 Tests: free_stream d806_*, d188_exit_three_set; verify_and_docs d807_*; ext4
-d808_*; metadata d809_*; fragments d810_* (flags, enumeration, whole stage).
+d808_*; metadata d809_*; fragments d810_* (flags, enumeration, whole stage),
+d811_* (footer window; work limit and split end marker in fragment_recovery).
 ```

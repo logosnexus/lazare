@@ -7,51 +7,44 @@ fn d143_fragment_recovery_is_off_by_default() {
     assert!(!ScanOptions::default().fragment_recovery);
 }
 
-/// H-39 P6: the footer pass must not read past the last head's usable
-/// window. A footer beyond it can never be joined, so scanning there only
-/// costs I/O (the sparse multi-GiB p4 regression).
+/// The footers from `from` to `reach` in one extent from 0 to `extent_end`.
+fn jpeg_footers(from: u64, reach: u64, extent_end: u64) -> FooterRequest {
+    FooterRequest {
+        kind: FileType::Jpeg,
+        from,
+        reach,
+        extent_end,
+        deadline: Instant::now() + Duration::from_secs(60),
+    }
+}
+
+/// H-39 P6: the footer search must not read past a head's usable window. A
+/// footer beyond it can never be joined, so searching there only costs I/O
+/// (the sparse multi-GiB p4 regression).
 #[test]
-fn footer_scan_stops_at_head_window() {
+fn footer_search_stops_at_the_reach_of_the_head() {
     let len = 4 * 1024 * 1024u64;
     let footer = 3 * 1024 * 1024u64;
     let mut data = vec![0u8; len as usize];
     data[footer as usize..footer as usize + 2].copy_from_slice(&[0xFF, 0xD9]);
-    let window = 1024 * 1024u64;
-
-    let source = CountingSource::new(data.clone());
-    let extents = [Extent { offset: 0, len }];
-    let budget = MemoryBudget::new(64 * 1024 * 1024);
-    let found = find_footers(
-        &source,
-        &extents,
-        &[FileType::Jpeg],
-        &ScanOptions::default(),
-        &budget,
-        &FooterBounds::up_to(&[(0, window)]),
-        None,
-    )
-    .unwrap();
-    assert!(found[&FileType::Jpeg].is_empty());
-    // Chunks read one 16-byte overlap past the window; nothing past that.
-    assert!(
-        source.max_read_end.load(Ordering::SeqCst) <= window + 16,
-        "footer scan read to {} for a {} byte window",
-        source.max_read_end.load(Ordering::SeqCst),
-        window
-    );
-
+    let reach = 1024 * 1024u64;
     let source = CountingSource::new(data);
-    let found = find_footers(
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    let found = footers.search(
         &source,
-        &extents,
-        &[FileType::Jpeg],
-        &ScanOptions::default(),
         &budget,
-        &FooterBounds::up_to(&[(0, len)]),
-        None,
-    )
-    .unwrap();
-    assert_eq!(found[&FileType::Jpeg], vec![footer + 2]);
+        &Stop::never(),
+        &jpeg_footers(0, reach, len),
+    );
+    assert!(found.is_empty());
+    // A chunk is read with a 16-byte overlap; nothing past that.
+    let end = source.max_read_end.load(Ordering::SeqCst);
+    assert!(end <= reach + 16, "read to {end} for a reach of {reach}");
+
+    let found = footers.search(&source, &budget, &Stop::never(), &jpeg_footers(0, len, len));
+    assert_eq!(found, [footer + 2]);
+    assert_eq!(source.bytes.load(Ordering::SeqCst), len + 3 * 16);
 }
 
 /// H-39 P4: the cached `tail_plausible` flag must be byte-for-byte the same
@@ -256,61 +249,169 @@ impl ImageSource for CountingSource {
     }
 }
 
-/// D-291: the footer scan reads only the chunks that meet a head's window,
-/// and a JPEG end marker that straddles two 1 MiB chunks is found.
+/// D-291: the footer search reads nothing in front of a head, and a JPEG end
+/// marker that straddles two 1 MiB chunks is found.
 #[test]
-fn d291_footer_scan_uses_the_windows_and_finds_straddling_markers() {
+fn d291_footer_search_starts_at_the_head_and_finds_straddling_markers() {
     let mib = 1024 * 1024u64;
     let len = 8 * mib;
+    let head = 6 * mib + 10;
     let mut data = vec![0u8; len as usize];
-    // FF in the last byte of chunk 6, D9 in the first byte of chunk 7.
-    let marker = 7 * mib - 1;
+    // FF in the last byte of the first chunk behind the head, D9 in the next.
+    let marker = head + mib - 1;
     data[marker as usize..marker as usize + 2].copy_from_slice(&[0xFF, 0xD9]);
-    // A marker before the window must not be read at all.
+    // A marker before the head must not be read at all.
     data[1024..1026].copy_from_slice(&[0xFF, 0xD9]);
     let source = CountingSource::new(data);
-    let extents = [Extent { offset: 0, len }];
     let budget = MemoryBudget::new(64 * 1024 * 1024);
-    let windows = [(6 * mib + 10, len)];
-    let found = find_footers(
-        &source,
-        &extents,
-        &[FileType::Jpeg],
-        &ScanOptions::default(),
-        &budget,
-        &FooterBounds {
-            windows: &windows,
-            deadline: None,
-        },
-        None,
-    )
-    .unwrap();
-    assert_eq!(found[&FileType::Jpeg], vec![marker + 2]);
-    // Chunks 6 and 7 only: two reads, none of the first six chunks.
-    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
-
-    // An expired fragment deadline ends the scan before the first chunk.
-    let source = CountingSource::new(vec![0u8; len as usize]);
-    let found = find_footers(
-        &source,
-        &extents,
-        &[FileType::Jpeg],
-        &ScanOptions::default(),
-        &budget,
-        &FooterBounds {
-            windows: &windows,
-            deadline: Some(Instant::now()),
-        },
-        None,
-    )
-    .unwrap();
-    assert!(found[&FileType::Jpeg].is_empty());
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    // An expired fragment deadline ends the search before the first chunk.
+    let expired = FooterRequest {
+        deadline: Instant::now(),
+        ..jpeg_footers(head, len, len)
+    };
+    let found = footers.search(&source, &budget, &Stop::never(), &expired);
+    assert!(found.is_empty());
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
 
-    assert_eq!(
-        merge_windows(vec![(10, 20), (0, 5), (15, 30), (40, 40), (30, 35)]),
-        vec![(0, 5), (10, 35)]
+    let found = footers.search(
+        &source,
+        &budget,
+        &Stop::never(),
+        &jpeg_footers(head, len, len),
     );
+    assert_eq!(found, [marker + 2]);
+    assert_eq!(source.bytes.load(Ordering::SeqCst), len - head + 16);
+    footers.clear(&budget);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+/// D-811: every head gets the footers behind it, up to a bound of its own. The
+/// bound used to hold for the whole image, so a stretch full of markers left
+/// no footers to the heads behind it.
+#[test]
+fn d811_a_later_head_gets_its_own_footers() {
+    let len = 4 * 1024 * 1024u64;
+    let mut data = vec![0u8; len as usize];
+    data[4096..64 * 1024].copy_from_slice(&[0xFF, 0xD9].repeat(30 * 1024));
+    let last = 3 * 1024 * 1024 + 500;
+    data[last..last + 2].copy_from_slice(&[0xFF, 0xD9]);
+    let source = CountingSource::new(data);
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    let search = |footers: &mut FooterWindow, from: u64| {
+        footers
+            .search(
+                &source,
+                &budget,
+                &Stop::never(),
+                &jpeg_footers(from, len, len),
+            )
+            .to_vec()
+    };
+    // The first 4,096, in order, and no more of the image than they take.
+    let expected: Vec<u64> = (0..4096).map(|i| 4096 + 2 * i + 2).collect();
+    assert_eq!(search(&mut footers, 0), expected);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    // The next head has the markers behind it, the ones left out included.
+    let expected: Vec<u64> = (0..4096).map(|i| 32 * 1024 + 2 * i + 2).collect();
+    assert_eq!(search(&mut footers, 32 * 1024), expected);
+    assert_eq!(search(&mut footers, 64 * 1024), [last as u64 + 2]);
+    // Back in front of it: nothing that was dropped is missed.
+    assert_eq!(search(&mut footers, 32 * 1024), expected);
+}
+
+/// D-811: the window that moves with the heads gives what a search of its own
+/// for every head gives, for types whose footers are mixed and heads of any
+/// type and reach.
+#[test]
+fn d811_moving_footers_are_those_of_a_fresh_search() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut below = |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    let len = 5 * 1024 * 1024u64;
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    for round in 0..12 {
+        let mut data = vec![0u8; len as usize];
+        for _ in 0..[20, 400, 6000][round % 3] {
+            let at = below(len - 16) as usize;
+            let png = footer_needles(FileType::Png)[0];
+            let marker = [&[0xFF, 0xD9][..], b"%%EOF\r\n", png][below(3) as usize];
+            data[at..at + marker.len()].copy_from_slice(marker);
+        }
+        let source = CountingSource::new(data);
+        let opts = ScanOptions {
+            max_frag_candidates: [1024, 25][round % 2],
+            ..ScanOptions::default()
+        };
+        let mut moving = FooterWindow::new(&opts);
+        let mut from = 0;
+        while from < len {
+            let request = FooterRequest {
+                kind: [FileType::Jpeg, FileType::Pdf, FileType::Png][below(3) as usize],
+                ..jpeg_footers(from, len.min(from + below(3 * 1024 * 1024)), len)
+            };
+            let fresh = FooterWindow::new(&opts)
+                .search(
+                    &source,
+                    &MemoryBudget::new(1 << 20),
+                    &Stop::never(),
+                    &request,
+                )
+                .to_vec();
+            let moved = moving.search(&source, &budget, &Stop::never(), &request);
+            // The moving window may know more than the bound asks for.
+            let known = moved.get(..fresh.len()).unwrap_or(moved);
+            assert_eq!(known, fresh, "round {round}, from {from}");
+            from += below(512 * 1024);
+        }
+        assert!(moving.failure().is_none());
+        moving.clear(&budget);
+    }
+}
+
+/// D-811: a chunk that cannot be read, or a list that `--max-memory` has no
+/// room for, is named. The footers in front of and behind the chunk are used.
+#[test]
+fn d811_a_footer_search_with_a_gap_says_so() {
+    struct Failing(CountingSource);
+    impl ImageSource for Failing {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset <= 1_500_000 && 1_500_000 < offset + buf.len() as u64 {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            self.0.read_at(offset, buf)
+        }
+    }
+    let len = 3 * 1024 * 1024u64;
+    let mut data = vec![0u8; len as usize];
+    for at in [1000usize, 1_500_100, 3_000_000] {
+        data[at..at + 2].copy_from_slice(&[0xFF, 0xD9]);
+    }
+    let source = Failing(CountingSource::new(data));
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    let found = footers.search(&source, &budget, &Stop::never(), &jpeg_footers(0, len, len));
+    assert_eq!(found, [1002, 3_000_002]);
+    let reason = footers.failure().unwrap();
+    assert_eq!(
+        reason,
+        "cannot read 1048592 bytes at byte 1048576: bad sector"
+    );
+
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    let small = MemoryBudget::new(1024);
+    let found = footers.search(&source, &small, &Stop::never(), &jpeg_footers(0, len, len));
+    assert!(found.is_empty());
+    assert!(footers.failure().unwrap().contains("--max-memory"));
+    assert_eq!(*small.used.lock().unwrap(), 0);
 }
 
 /// D-503 (review F1): a head that outgrows the first 64 KiB buffer keeps

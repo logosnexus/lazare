@@ -99,6 +99,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a file can be joined to, and tries all 48 in about 3 s. The joined files are
   the same as those of a run that was not stopped.
 
+- **`--recover fragments` no longer passes over files without a warning.** It
+  looked for the ends of files once, up to 4,096 of each type in the whole
+  image. On a 476 GB image the ends of JPEG files filled that list in the first
+  1.4 GB, so no JPEG behind it was joined, and nothing said so. Each file now
+  has a list of its own, of the ends behind it.
+- **`--fragment-max-candidates` goes to one file after the other.** All
+  candidates were checked before the first join, which could use up the limit
+  and join nothing. When it is reached now, the files in front have been tried
+  completely, and the ones behind them have not.
+- **One unreadable place no longer stops fragment recovery.** It ended the
+  search for the ends of files, and nothing that needs one was joined. Only the
+  files that end at that place are lost now, and
+  `FRAGMENT_FOOTER_SCAN_FAILED` names it.
+
 ### Behavior changes
 
 - **Complete files are written before truncated ones.** Near `--max-output`,

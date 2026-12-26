@@ -601,6 +601,14 @@ and has `nondeterministic_stop: false`. The joins and their order are the same:
 the old and the new search gave the same list for 60,000 random layouts, and
 the benchmark's 36 images give the same files.
 
+The stage also goes from head to head now, in image order, instead of probing
+all heads, then indexing the footers of all types, then joining. The bound of
+`min(4 × max-frag-candidates, 8192)` footers per type holds for the footers
+behind one head. It used to hold for the image: on a 476 GB image the JPEG list
+was full at 1.37 GB, and no JPEG head behind that was joined. When
+`--fragment-max-candidates` is reached, the heads in front have been tried
+completely, and the ones behind have not.
+
 **Update, 2026-12-19.** `FRAGMENT_RECOVERY_SKIPPED` and
 `INDEX_REASSEMBLY_SKIPPED` now put a run in the exit-3 incomplete set: the
 method the examiner asked for did not run.

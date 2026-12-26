@@ -101,22 +101,18 @@ pub fn fuzz_fragment_footers(data: &[u8]) {
         ..ScanOptions::default()
     };
     let budget = MemoryBudget::new(16 * 1024 * 1024);
-    let extents = [Extent { offset: 0, len }];
-    let _ = find_footers(
-        &source,
-        &extents,
-        &FileType::all(),
-        &opts,
-        &budget,
-        &FooterBounds {
-            windows: &[(0, len)],
-            deadline: None,
-        },
-        None,
-    );
+    let mut footers = FooterWindow::new(&opts);
     let offsets = [0, pick];
     for (extent_id, kind) in FileType::all().into_iter().enumerate() {
         for offset in offsets {
+            let request = FooterRequest {
+                kind,
+                from: offset,
+                reach: len,
+                extent_end: len,
+                deadline: Instant::now() + Duration::from_secs(60),
+            };
+            footers.search(&source, &budget, &Stop::never(), &request);
             let candidate = Candidate {
                 offset,
                 extent_end: len,
@@ -507,12 +503,12 @@ impl FragmentScanState {
     }
 }
 
-/// Shared inputs for the first B-06 pass. Mutable outputs stay explicit at
-/// the call site so work-budget and warning provenance remain auditable.
+/// Shared inputs for the probe of each candidate. Mutable outputs stay
+/// explicit at the call site so work-budget and warning provenance remain
+/// auditable.
 #[derive(Clone, Copy)]
 struct FragmentProbeCtx<'a> {
     source: &'a dyn ImageSource,
-    candidates: &'a [Candidate],
     volumes: &'a [FsInfo],
     opts: &'a ScanOptions,
     budget: &'a Arc<MemoryBudget>,
@@ -520,222 +516,150 @@ struct FragmentProbeCtx<'a> {
     classification: &'a FragmentHeadClassification,
 }
 
-fn probe_fragment_heads<'a>(
+/// What the probe of one candidate says.
+enum Probed<'a> {
+    /// It may be the first fragment of a file in this volume.
+    Head(&'a FsInfo),
+    NoHead,
+    /// A stop or a limit of the stage was reached before the probe.
+    Ended,
+}
+
+/// Whether a candidate is a head to join. One that decodes as it is, is not.
+fn probe_fragment_head<'a>(
     ctx: &FragmentProbeCtx<'a>,
+    cand: &Candidate,
     state: &mut FragmentScanState,
     warnings: &mut Vec<Warning>,
     internal_errors: &mut Vec<InternalError>,
-) -> Result<Vec<(&'a Candidate, &'a FsInfo)>> {
+) -> Result<Probed<'a>> {
     let FragmentProbeCtx {
         source,
-        candidates,
         volumes,
         opts,
         budget,
         stop,
         classification,
     } = *ctx;
-    let mut heads = Vec::new();
-    let work_budget = state.work_budget(opts);
-    // Pass one: classify heads. Footer scanning is deliberately deferred until
-    // at least one candidate fails deep validation, so an ordinary image never
-    // pays for the fragment footer index.
-    for cand in candidates {
-        if stop.check() {
-            break;
-        }
-        if state.work_exhausted(work_budget) {
-            break;
-        }
-        if state.time_exhausted(opts) {
-            break;
-        }
-        if state.panicked.contains(&(cand.offset, cand.kind)) {
-            continue;
-        }
-        if !cand.kind.supports_fragment_join() {
-            continue;
-        }
-        let Some(fs) = volume_at(volumes, cand.offset) else {
-            continue;
-        };
-        if !is_cluster_boundary(cand.offset, fs) {
-            continue;
-        }
-        let key = (cand.offset, cand.kind);
-        if !classification.required.get(&key).copied().unwrap_or(true)
-            && !classification.png_crc_heads.contains(&key)
-        {
-            continue;
-        }
-        let known_hash = classification.contiguous_hashes.get(&key);
-        let cached_probe = known_hash
-            .and_then(|hash| state.validated_heads.get(&(cand.kind, hash.clone())))
-            .copied()
-            .map(|deep_valid| HeadProbe {
-                deep_valid,
-                skipped_budget: None,
-                work_limit: None,
-            });
-        if cached_probe.is_none() {
-            state.work_units += 1;
-        }
-        let probe = match cached_probe {
-            Some(probe) => probe,
-            None => match catch_unwind(AssertUnwindSafe(|| {
-                deep_validate_head(
-                    source,
-                    cand,
-                    opts,
-                    budget,
-                    stop,
-                    &mut state.validated_heads,
-                    known_hash.map(String::as_str),
-                )
-            })) {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => {
-                    if opts.verbose {
-                        crate::ui::negative(format_args!(
-                            "fragment recovery: head at {} failed: {e}",
-                            cand.offset
-                        ));
-                    }
-                    if super::budget::is_fatal(&e) {
-                        return Err(e);
-                    }
-                    continue;
-                }
-                Err(payload) => {
-                    internal_errors.push(InternalError {
-                        offset: cand.offset,
-                        file_type: cand.kind,
-                        message: panic_message(payload.as_ref()),
-                    });
-                    continue;
-                }
-            },
-        };
-        if let Some((offset, needed)) = probe.skipped_budget {
-            warnings.push(Warning::new(
-                "CANDIDATE_SKIPPED_BUDGET",
-                format!(
-                    "fragment recovery: head at byte {} needs {} which exceeds --max-memory {}",
-                    offset,
-                    human_size(needed),
-                    human_size(budget.limit())
-                ),
-            ));
-        }
-        if let Some(limit) = probe.work_limit {
-            state.work_limits.push(limit);
-        }
-        if probe.skipped_budget.is_some()
-            || probe.work_limit.is_some()
-            || (probe.deep_valid
-                && !classification.force.get(&key).copied().unwrap_or(false)
-                && !classification.png_crc_heads.contains(&key))
-        {
-            // A clean contiguous copy that deep-validates is not a fragmented
-            // head; a budget-limited probe cannot safely be classified either
-            // way. A suspicious splice remains a head even when deep validation
-            // accepts its selected revision.
-            continue;
-        }
-        heads.push((cand, fs));
+    if stop.check() {
+        return Ok(Probed::Ended);
     }
-    Ok(heads)
-}
-
-/// D-152: the length each head of a type that declares one gives for its
-/// file, keyed by the head's offset and type. Read once: the footer search
-/// and the join attempts both need it.
-fn declared_lengths(
-    source: &dyn ImageSource,
-    heads: &[(&Candidate, &FsInfo)],
-    opts: &ScanOptions,
-) -> HashMap<(u64, FileType), u64> {
-    heads
-        .iter()
-        .filter(|(cand, _)| join_profile(cand.kind).declared)
-        .filter_map(|(cand, _)| {
-            declared_length(source, cand, opts).map(|len| ((cand.offset, cand.kind), len))
-        })
-        .collect()
-}
-
-/// D-215: whether a head's end must come from the footer scan.
-fn needs_footer(cand: &Candidate, declared: &HashMap<(u64, FileType), u64>) -> bool {
-    join_profile(cand.kind).footer && !declared.contains_key(&(cand.offset, cand.kind))
-}
-
-/// D-152: the types of the heads whose end is found by a footer, each once. A
-/// head that declares the length of its file needs none.
-fn footer_kinds(
-    heads: &[(&Candidate, &FsInfo)],
-    declared: &HashMap<(u64, FileType), u64>,
-) -> Vec<FileType> {
-    let mut kinds: Vec<FileType> = heads
-        .iter()
-        .filter(|(cand, _)| needs_footer(cand, declared))
-        .map(|(cand, _)| cand.kind)
-        .collect();
-    kinds.sort_unstable_by_key(|&kind| kind as u8);
-    kinds.dedup();
-    kinds
-}
-
-fn scan_fragment_footers(
-    source: &dyn ImageSource,
-    extents: &[Extent],
-    heads: &[(&Candidate, &FsInfo)],
-    kinds: &[FileType],
-    opts: &ScanOptions,
-    (budget, stop, deadline): (&MemoryBudget, &Stop, Instant),
-    warnings: &mut Vec<Warning>,
-) -> (HashMap<FileType, Vec<u64>>, bool) {
-    let mut found: HashMap<FileType, Vec<u64>> =
-        opts.types.iter().map(|&kind| (kind, Vec::new())).collect();
-    let mut footer_failed = false;
-    // H-39: bound the footer scan to the union of the heads' usable windows.
-    // D-291: the union of the windows, not one range up to the farthest end,
-    // so a head high in a large extent does not make the scan read every
-    // byte before it.
-    // D-810: a joined file is at most `--max-size` long without its gap, and
-    // its tail lies in the head's extent, so no footer behind either end can
-    // be used.
-    let windows = merge_windows(
-        heads
-            .iter()
-            .filter(|(_, fs)| fs.cluster_size != 0)
-            .map(|(cand, fs)| {
-                let reach = cand
-                    .offset
-                    .saturating_add(opts.max_size)
-                    .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size));
-                (cand.offset, reach.min(cand.extent_end))
-            })
-            .collect(),
-    );
-    let bounds = FooterBounds {
-        windows: &windows,
-        deadline: Some(deadline),
+    let key = (cand.offset, cand.kind);
+    let png_crc = classification.png_crc_heads.contains(&key);
+    let required = classification.required.get(&key).copied().unwrap_or(true);
+    if state.panicked.contains(&key) || !cand.kind.supports_fragment_join() {
+        return Ok(Probed::NoHead);
+    }
+    if !required && !png_crc {
+        return Ok(Probed::NoHead);
+    }
+    let volume = volume_at(volumes, cand.offset);
+    let Some(fs) = volume.filter(|fs| is_cluster_boundary(cand.offset, fs)) else {
+        return Ok(Probed::NoHead);
     };
-    if !kinds.is_empty() {
-        match find_footers(source, extents, kinds, opts, budget, &bounds, Some(stop)) {
-            Ok(footers) => found = footers,
-            Err(e) => {
-                warnings.push(Warning::new(
-                    "FRAGMENT_FOOTER_SCAN_FAILED",
-                    format!(
-                        "fragment footer scan failed: {e}; heads that need a footer were not joined"
-                    ),
-                ));
-                footer_failed = true;
+    let known_hash = classification.contiguous_hashes.get(&key);
+    let cached = known_hash
+        .and_then(|hash| state.validated_heads.get(&(cand.kind, hash.clone())))
+        .copied();
+    let probe = if let Some(deep_valid) = cached {
+        HeadProbe {
+            deep_valid,
+            skipped_budget: None,
+            work_limit: None,
+        }
+    } else {
+        // D-811: a limit is reached by a probe that is needed, not by the
+        // candidates that need none.
+        if state.work_exhausted(state.work_budget(opts)) || state.time_exhausted(opts) {
+            return Ok(Probed::Ended);
+        }
+        state.work_units += 1;
+        match catch_unwind(AssertUnwindSafe(|| {
+            deep_validate_head(
+                source,
+                cand,
+                opts,
+                budget,
+                stop,
+                &mut state.validated_heads,
+                known_hash.map(String::as_str),
+            )
+        })) {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                if opts.verbose {
+                    crate::ui::negative(format_args!(
+                        "fragment recovery: head at {} failed: {e}",
+                        cand.offset
+                    ));
+                }
+                if super::budget::is_fatal(&e) {
+                    return Err(e);
+                }
+                return Ok(Probed::NoHead);
+            }
+            Err(payload) => {
+                internal_errors.push(InternalError {
+                    offset: cand.offset,
+                    file_type: cand.kind,
+                    message: panic_message(payload.as_ref()),
+                });
+                return Ok(Probed::NoHead);
             }
         }
+    };
+    if let Some((offset, needed)) = probe.skipped_budget {
+        warnings.push(Warning::new(
+            "CANDIDATE_SKIPPED_BUDGET",
+            format!(
+                "fragment recovery: head at byte {} needs {} which exceeds --max-memory {}",
+                offset,
+                human_size(needed),
+                human_size(budget.limit())
+            ),
+        ));
     }
-    (found, footer_failed)
+    let limited = probe.skipped_budget.is_some() || probe.work_limit.is_some();
+    state.work_limits.extend(probe.work_limit);
+    // A clean contiguous copy that deep-validates is not a fragmented head; a
+    // budget-limited probe cannot safely be classified either way. A
+    // suspicious splice remains a head even when deep validation accepts its
+    // selected revision.
+    let forced = classification.force.get(&key).copied().unwrap_or(false);
+    if limited || (probe.deep_valid && !forced && !png_crc) {
+        return Ok(Probed::NoHead);
+    }
+    Ok(Probed::Head(fs))
+}
+
+/// The footers to look for behind a head.
+///
+/// D-810: a joined file is at most `--max-size` long without its gap, and its
+/// tail lies in the head's extent, so no footer behind either end can be used.
+/// Its tail starts two clusters behind the head at the earliest, but the
+/// marker of a footer may begin in the gap, when that ends in the same bytes:
+/// a PNG `IEND` chunk starts with zeros, and most gaps hold nothing else.
+fn footer_request(
+    cand: &Candidate,
+    fs: &FsInfo,
+    opts: &ScanOptions,
+    deadline: Instant,
+) -> FooterRequest {
+    let clusters = |count: u64| fs.cluster_size.saturating_mul(count);
+    let reach = cand
+        .offset
+        .saturating_add(opts.max_size)
+        .saturating_add(clusters(opts.max_gap));
+    FooterRequest {
+        kind: cand.kind,
+        from: cand
+            .offset
+            .saturating_add(clusters(2))
+            .saturating_sub(FOOTER_LOOKAHEAD),
+        reach: reach.min(cand.extent_end),
+        extent_end: cand.extent_end,
+        deadline,
+    }
 }
 
 /// Shared inputs for one head's bounded B-06 join attempts. Mutable outputs
@@ -745,9 +669,12 @@ pub(super) struct FragmentJoinCtx<'a> {
     pub(super) source: &'a dyn ImageSource,
     pub(super) cand: &'a Candidate,
     pub(super) fs: &'a FsInfo,
-    found: &'a HashMap<FileType, Vec<u64>>,
-    /// D-152: the lengths the heads declare, from [`declared_lengths`].
-    declared: &'a HashMap<(u64, FileType), u64>,
+    /// The footers that a tail can end at; see [`footer_request`].
+    footers: &'a [u64],
+    /// D-152: the length of the file, from a head that declares it. Such a
+    /// head needs no footer, and a footer would only repeat the same file with
+    /// a longer tail.
+    declared: Option<u64>,
     pub(super) extents: &'a [Extent],
     pub(super) opts: &'a ScanOptions,
     pub(super) budget: &'a Arc<MemoryBudget>,
@@ -944,7 +871,7 @@ fn attempt_head_joins(
         source,
         cand,
         fs,
-        found,
+        footers,
         declared,
         extents,
         opts,
@@ -953,21 +880,6 @@ fn attempt_head_joins(
         frag_deadline,
         gap_flags,
     } = *ctx;
-    // D-152: a head that declares the length of its file needs no footer, and
-    // a footer would only repeat the same file with a longer tail.
-    let profile = join_profile(cand.kind);
-    let declared = if profile.declared {
-        declared.get(&(cand.offset, cand.kind)).copied()
-    } else {
-        None
-    };
-    let hits = found.get(&cand.kind).map_or(&[][..], Vec::as_slice);
-    let footers =
-        if profile.footer && declared.is_none() && has_plausible_footer(cand, fs, hits, opts) {
-            hits
-        } else {
-            &[]
-        };
     if declared.is_none() && footers.is_empty() {
         return Ok(None);
     }
@@ -1007,7 +919,7 @@ fn attempt_head_joins(
     if oracle_joins > 0 {
         return Ok(finish_oracle_join(attempt));
     }
-    if let Some(rule) = profile.ambiguity {
+    if let Some(rule) = join_profile(cand.kind).ambiguity {
         return Ok(finish_ambiguous_join(rule, attempt));
     }
     match attempt.first_success {
@@ -1229,26 +1141,31 @@ pub(super) struct FragmentRecoveryCtx<'a> {
     pub(super) signs: &'a SignsByHead,
 }
 
-/// D-502: the fragment pass's gap flags together with their budget charge.
-/// Dropping it frees the flags first and only then returns their bytes to the
-/// budget, also when the pass ends early with an error.
-struct HeldGapFlags<'a> {
-    window: RefCell<GapFlagWindow>,
+/// What the fragment pass knows about the image behind the current head,
+/// together with its budget charge.
+///
+/// D-502: dropping it frees the memory first and only then returns the bytes
+/// to the budget, also when the pass ends early with an error.
+struct BehindHead<'a> {
+    gap_flags: RefCell<GapFlagWindow>,
+    footers: FooterWindow,
     budget: &'a MemoryBudget,
 }
 
-impl<'a> HeldGapFlags<'a> {
-    fn new(budget: &'a MemoryBudget) -> Self {
+impl<'a> BehindHead<'a> {
+    fn new(budget: &'a MemoryBudget, opts: &ScanOptions) -> Self {
         Self {
-            window: RefCell::new(GapFlagWindow::default()),
+            gap_flags: RefCell::new(GapFlagWindow::default()),
+            footers: FooterWindow::new(opts),
             budget,
         }
     }
 }
 
-impl Drop for HeldGapFlags<'_> {
+impl Drop for BehindHead<'_> {
     fn drop(&mut self) {
-        self.window.get_mut().clear(self.budget);
+        self.gap_flags.get_mut().clear(self.budget);
+        self.footers.clear(self.budget);
     }
 }
 
@@ -1290,81 +1207,71 @@ pub(super) fn recover_fragments(
     state.candidate_limit |= classification.png_crc_limit;
     let probe_ctx = FragmentProbeCtx {
         source,
-        candidates,
         volumes,
         opts,
         budget,
         stop,
         classification: &classification,
     };
-    let heads = probe_fragment_heads(&probe_ctx, &mut state, warnings, internal_errors)?;
-    let gap_flags = HeldGapFlags::new(budget);
-    let declared = declared_lengths(source, &heads, opts);
-    // D-152: search only for the footers of the types that have a head, and
-    // not at all when every head declares its length or time is up.
-    let kinds = if state.time_limit {
-        Vec::new()
-    } else {
-        footer_kinds(&heads, &declared)
-    };
-    let (found, footer_failed) = scan_fragment_footers(
-        source,
-        extents,
-        &heads,
-        &kinds,
-        opts,
-        (budget, stop, state.deadline(opts)),
-        warnings,
-    );
-
-    // Pass two: bounded join attempts for heads that actually failed deep
-    // validation. The work-unit budget stays authoritative across both passes.
-    if !state.time_limit {
-        for (cand, fs) in heads {
-            if stop.check() {
-                break;
-            }
-            // D-215 (Low 15): a failed footer scan skips only the heads that
-            // need a footer; a head that declares its length is still joined.
-            if footer_failed && needs_footer(cand, &declared) {
-                continue;
-            }
-            if state.work_exhausted(state.work_budget(opts)) {
-                break;
-            }
-            if state.time_exhausted(opts) {
-                break;
-            }
-            let join_ctx = FragmentJoinCtx {
-                source,
-                cand,
-                fs,
-                found: &found,
-                declared: &declared,
-                extents,
-                opts,
-                budget,
-                stop,
-                frag_deadline: state.deadline(opts),
-                gap_flags: &gap_flags.window,
-            };
-            let joined = match attempt_head_joins(&join_ctx, &mut state, warnings, internal_errors)?
-            {
-                Some(data) => Some(data),
-                None => {
-                    png_chain::attempt_png_chain(&join_ctx, &mut state, warnings, internal_errors)?
-                }
-            };
-            if let Some(data) = joined {
-                state.successful_keys.insert((cand.offset, cand.kind));
-                state.successes.push(data);
-            }
+    // D-811: one head after the other in image order. The work units reach as
+    // many whole heads as they can, instead of being spent on the probes of
+    // heads that are then not joined, and an ordinary image without a head
+    // never pays for the footer search.
+    let mut behind = BehindHead::new(budget, opts);
+    for cand in candidates {
+        let fs = match probe_fragment_head(&probe_ctx, cand, &mut state, warnings, internal_errors)?
+        {
+            Probed::Head(fs) => fs,
+            Probed::NoHead => continue,
+            Probed::Ended => break,
+        };
+        let profile = join_profile(cand.kind);
+        let declared = if profile.declared {
+            declared_length(source, cand, opts)
+        } else {
+            None
+        };
+        let frag_deadline = state.deadline(opts);
+        let footers = if profile.footer && declared.is_none() {
+            let request = footer_request(cand, fs, opts, frag_deadline);
+            behind.footers.search(source, budget, stop, &request)
+        } else {
+            &[]
+        };
+        let join_ctx = FragmentJoinCtx {
+            source,
+            cand,
+            fs,
+            footers,
+            declared,
+            extents,
+            opts,
+            budget,
+            stop,
+            frag_deadline,
+            gap_flags: &behind.gap_flags,
+        };
+        let joined = match attempt_head_joins(&join_ctx, &mut state, warnings, internal_errors)? {
+            Some(data) => Some(data),
+            None => png_chain::attempt_png_chain(&join_ctx, &mut state, warnings, internal_errors)?,
+        };
+        if let Some(data) = joined {
+            state.successful_keys.insert((cand.offset, cand.kind));
+            state.successes.push(data);
         }
     }
-
-    // D-502: the flags are freed before their charge goes back to the budget,
-    // so image reassembly cannot reserve memory they still hold.
-    drop(gap_flags);
+    if let Some(reason) = behind.footers.failure() {
+        warnings.push(Warning::new(
+            "FRAGMENT_FOOTER_SCAN_FAILED",
+            format!(
+                "fragment recovery did not look for footers everywhere: {reason}; a file that \
+                 ends there was not joined"
+            ),
+        ));
+    }
+    // D-502: the memory is freed before its charge goes back to the budget, so
+    // image reassembly cannot reserve what is still held.
+    drop(behind);
     // D-155: the JPEG and PNG heads left over, reassembled by boundary score.
     if opts.image_reassembly {
         let reassembly = super::prob_images::ReassemblyCtx {

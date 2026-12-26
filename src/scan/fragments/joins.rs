@@ -743,28 +743,3 @@ pub(super) fn candidate_joins(
     joins.truncate(ctx.opts.max_frag_candidates);
     Ok(joins)
 }
-
-/// Cheap rejection before the expensive head probe: if no footer can possibly
-/// follow a tail within the configured gap and size bounds, the candidate is
-/// not a B-06 head.
-pub(super) fn has_plausible_footer(
-    cand: &Candidate,
-    fs: &FsInfo,
-    footers: &[u64],
-    opts: &ScanOptions,
-) -> bool {
-    if footers.is_empty() || fs.cluster_size == 0 || !is_cluster_boundary(cand.offset, fs) {
-        return false;
-    }
-    let Some(first_cut) = next_cluster_boundary(cand.offset.saturating_add(1), fs) else {
-        return false;
-    };
-    let max_footer = cand
-        .offset
-        .saturating_add(opts.max_size)
-        .saturating_add(opts.max_gap.saturating_mul(fs.cluster_size))
-        .saturating_add(opts.max_size);
-    footers
-        .iter()
-        .any(|&end| end > first_cut.saturating_add(fs.cluster_size) && end <= max_footer)
-}

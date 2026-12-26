@@ -351,7 +351,7 @@ fn d624_png_oracle_stitches_with_the_same_bytes_are_one_solution() {
 fn d632_gap_flag_charge_lives_as_long_as_the_flags() {
     let budget = MemoryBudget::new(64 * 1024 * 1024);
     let source = CountingSource::new(noise(64 * CLUSTER as usize));
-    let held = HeldGapFlags::new(&budget);
+    let mut held = BehindHead::new(&budget, &ScanOptions::default());
     let request = GapFlagRequest {
         cluster_size: CLUSTER,
         head: 0,
@@ -359,12 +359,23 @@ fn d632_gap_flag_charge_lives_as_long_as_the_flags() {
         deadline: later(),
     };
     for _ in 0..2 {
-        held.window
+        held.gap_flags
             .borrow_mut()
             .cover(&source, &budget, &Stop::never(), &request)
             .unwrap();
         assert_eq!(*budget.used.lock().unwrap(), 64);
     }
+    // The footers are held in the same way, 8 bytes for each of 4,096.
+    let request = FooterRequest {
+        kind: FileType::Jpeg,
+        from: 0,
+        reach: source.len(),
+        extent_end: source.len(),
+        deadline: later(),
+    };
+    held.footers
+        .search(&source, &budget, &Stop::never(), &request);
+    assert_eq!(*budget.used.lock().unwrap(), 64 + 8 * 4096);
     drop(held);
     assert_eq!(*budget.used.lock().unwrap(), 0, "the charge is returned");
 }
@@ -451,16 +462,14 @@ fn d723_a_deadline_reached_in_join_enumeration_marks_the_time_limit() {
     let mut fixture = Fixture::new(data, FileType::Jpeg);
     fixture.opts.frag_time_limit = Duration::from_millis(1);
     let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
-    let found: HashMap<FileType, Vec<u64>> = [(FileType::Jpeg, footers)].into_iter().collect();
-    let declared = HashMap::new();
     let mut state = FragmentScanState::new(Instant::now(), &[], &fixture.opts, &[]);
     std::thread::sleep(Duration::from_millis(5));
     let ctx = FragmentJoinCtx {
         source: &fixture.source,
         cand: &fixture.cand,
         fs: &fixture.fs,
-        found: &found,
-        declared: &declared,
+        footers: &footers,
+        declared: None,
         extents: &fixture.extents,
         opts: &fixture.opts,
         budget: &budget,

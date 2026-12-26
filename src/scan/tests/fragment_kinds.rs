@@ -418,37 +418,28 @@ fn d152_a_footer_that_starts_in_a_chunk_is_found_once() {
     }
     let len = data.len() as u64;
     let source = Mem(data);
-    let extents = [Extent { offset: 0, len }];
     let budget = MemoryBudget::new(64 * 1024 * 1024);
-    let opts = ScanOptions::default();
-    let found = find_footers(
-        &source,
-        &extents,
-        &[FileType::Zip],
-        &opts,
-        &budget,
-        &FooterBounds::up_to(&[(0, len)]),
-        None,
-    )
-    .unwrap();
     let ends: Vec<u64> = starts
         .iter()
         .map(|&at| (at + record.len()) as u64)
         .collect();
-    assert_eq!(found[&FileType::Zip], ends);
-    // A footer that would end past the scan window is of no use to any head.
+    let mut footers = FooterWindow::new(&ScanOptions::default());
+    let mut search = |reach: u64| {
+        let request = FooterRequest {
+            kind: FileType::Docx,
+            from: 0,
+            reach,
+            extent_end: len,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        footers
+            .search(&source, &budget, &Stop::never(), &request)
+            .to_vec()
+    };
+    // A footer that would end past the reach of the head is of no use to it.
     let window = (chunk + 4096 + 10) as u64;
-    let found = find_footers(
-        &source,
-        &extents,
-        &[FileType::Zip],
-        &opts,
-        &budget,
-        &FooterBounds::up_to(&[(0, window)]),
-        None,
-    )
-    .unwrap();
-    assert_eq!(found[&FileType::Zip], ends[..1]);
+    assert_eq!(search(window), ends[..1]);
+    assert_eq!(search(len), ends);
 }
 
 /// The D-152 fuzz entry for the footer search and declared lengths runs on
