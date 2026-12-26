@@ -802,9 +802,9 @@ fn parse_classic(
                     ),
                     other => other,
                 })?;
-                // D-219 (Low 18), D-270: every window scan that finds the
-                // object's end is work, not only the body it finds; charge it
-                // so a huge classic table meets the work budget.
+                // D-219 (Low 18), D-270: what is read to find the object is
+                // work, not only the body it finds; charge it so a huge
+                // classic table meets the work budget.
                 charge(work, 16u64.saturating_add(scanned))?;
                 let entry = ObjEntry::Uncompressed { offset, generation };
                 entries.push((object_number, Some(entry)));
@@ -1013,8 +1013,8 @@ fn decode_xref_entries(
                                 other => other,
                             }
                         })?;
-                    // D-270: the window scans that find the object's end are
-                    // work, as they are for a classic table.
+                    // D-270: what is read to find the object is work, as it
+                    // is for a classic table.
                     charge(work, 16u64.saturating_add(scanned))?;
                     entries.push((
                         number,
@@ -1156,7 +1156,9 @@ fn object_body(
     object_body_scan(data, offset, expected_number, expected_generation).map(|(range, _)| range)
 }
 
-/// [`object_body`] and the bytes the search for its end read (D-270).
+/// [`object_body`] and the bytes read to find it, for the work meter (D-270).
+/// D-816: they count from `offset`, because white space without a limit may
+/// stand in front of the header.
 fn object_body_scan(
     data: &[u8],
     offset: usize,
@@ -1193,7 +1195,7 @@ fn object_body_scan(
         };
         true
     });
-    let read = stop.unwrap_or(window).saturating_sub(body) as u64;
+    let read = stop.unwrap_or(window).saturating_sub(offset) as u64;
     Ok((body..end, read))
 }
 
@@ -2492,9 +2494,28 @@ mod tests {
             let expected = end_by_three_searches(&data, range.start);
             assert_eq!(range.end, expected, "{}", String::from_utf8_lossy(&data));
             let read = usize::try_from(read).unwrap();
-            assert!(read <= MAX_OBJECT_SCAN && read + b"stream".len() >= range.len());
+            assert!(read <= range.start + MAX_OBJECT_SCAN);
+            assert!(read + b"stream".len() >= range.end);
             ends[usize::from(range.end < data.len())] += 1;
         }
         assert!(ends.iter().all(|n| *n > 4_000), "{ends:?}");
+    }
+
+    /// D-816: entries of one object behind a long run of white space cost
+    /// the run each time.
+    #[test]
+    fn d816_white_space_before_a_header_is_charged() {
+        let mut data = b"%PDF-1.4\n".to_vec();
+        data.resize(100_000, b' ');
+        data.extend_from_slice(b"1 0 obj << >> endobj\n");
+        let xref = data.len();
+        data.extend_from_slice(b"xref\n");
+        for _ in 0..50 {
+            data.extend_from_slice(b"1 1\n0000000009 00000 n \n");
+        }
+        data.extend_from_slice(b"trailer << /Size 2 >>\nstartxref\n");
+        let charged = |limit| parse_classic(&data, xref, Some(&WorkMeter::new(limit)), 1000);
+        assert!(charged(6_000_000).is_ok());
+        assert!(matches!(charged(4_000_000), Err(ValidatorAbort::Work(_))));
     }
 }

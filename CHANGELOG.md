@@ -24,6 +24,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   thousand objects used up `--max-work-per-candidate` and the file was reported
   as `WORK_LIMIT` instead of being written. The check now reads each object
   once, up to its own end.
+- **A made-up PDF can no longer stall `--validate decode`.** Many
+  cross-reference entries behind one long run of white space could keep the
+  check of one file busy for more than an hour, and neither `--time-budget` nor
+  Ctrl-C could end it. The white space now counts towards `--max-work-per-candidate`.
 - **E01 images in the original EWF and the SMART layout open.** Images
   written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
   were refused with "EWF table entries … Adler-32", although `ewfverify`

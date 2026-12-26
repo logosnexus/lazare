@@ -10511,3 +10511,20 @@ place: the former search is kept in a test and compared on 40,000 random rows
 of tokens. An object is charged what the walk read, so an intact PDF costs
 about its own length, whatever its number of objects. An object that never ends
 is still charged for the whole window.
+
+## D-816. White space in front of a PDF object is charged (2026-12-26)
+
+Found by reading the code of D-815, and then tried: a PDF made for it could
+hold `--validate decode` for a long time. White space may stand between the
+offset that a cross-reference entry gives and the header of the object. It was
+read without a limit and without a charge. Many entries of one object behind a
+long run of it made the check read the run once per entry for a few bytes of
+work each. A file of 37 MB (32 MiB of white space, 200,000 entries) was still
+being checked after 60 s with `--time-budget 5s`, because the clock and Ctrl-C
+are not looked at inside the check of one file. At the rate measured with
+smaller files it would have taken 1.4 hours.
+
+The charge counts from the offset now, so `--max-work-per-candidate` ends the
+check. That file takes 0.5 s and is reported as `WORK_LIMIT`. In an intact file
+every run of white space is read once, so it adds no more than the length of
+the file.
