@@ -115,6 +115,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Behavior changes
 
+- **`--fragment-time-limit` is 5 minutes by default, not 5 seconds.** Fragment
+  recovery now ends at `--fragment-max-candidates`, so it finds the same files
+  on a slow and on a fast machine. On some images `--recover fragments` and
+  `--recover images` therefore take longer than before; give
+  `--fragment-time-limit 5s` for the old limit.
 - **Complete files are written before truncated ones.** Near `--max-output`,
   or when a run is stopped while it writes, truncated files are now the ones
   left out. The `OUTPUT_LIMIT` warning says how many of the missing files are

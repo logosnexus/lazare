@@ -431,6 +431,12 @@ usage error (exit 2), not a silent no-op.
   proved it. `--fragment-max-gap`, `--fragment-max-candidates` and `--fragment-time-limit` bound
   it. With `--validate decode`, PNG pieces are also joined by chunk CRC-32, and
   `--fragment-max-pieces N` (up to 8) chains more than two PNG pieces.
+  The files are tried in image order, each with one check and up to 32 joins,
+  until `--fragment-max-candidates` is used up. The warning
+  `FRAGMENT_CANDIDATE_LIMIT` (exit 3) then says that files were left: raise the
+  limit, above all for an image with large areas of free space, such as a
+  quickly formatted disk. The time limit is only a safety net. What a run finds
+  when it is reached depends on the speed of the machine.
 - **`--recover images`** (experimental; turns on `fragments` too)
   reassembles JPEG and PNG files split into any number of fragments with other
   data between them, by how well the picture continues across each cluster
@@ -841,7 +847,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--history-sources <SOURCES>` | `all` | NTFS history sources read by --recover ntfs-history, comma-separated |
 | `--fragment-max-gap <CLUSTERS>` | `16` | Largest gap between two fragments, in clusters (--recover fragments) |
 | `--fragment-max-candidates <N>` | `1024` | Most candidate joins evaluated (--recover fragments) |
-| `--fragment-time-limit <DURATION>` | `5s` | Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments) |
+| `--fragment-time-limit <DURATION>` | `5m` | Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments) |
 | `--fragment-max-pieces <N>` | `2` | Most fragments joined into one PNG; above 2 needs --validate decode (--recover fragments) |
 | `--output <DIR>` | `required` | Directory for the carved files (must be empty unless --force) |
 | `--force` | `off` | Allow writing into a non-empty output directory |

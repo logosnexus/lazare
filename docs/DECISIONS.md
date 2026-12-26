@@ -10442,3 +10442,17 @@ Without a limit in the way the footers and joins are the same as before: the
 former and the new search agreed on 28,000 random cases, and the 36 benchmark
 images and the three large ones give the same files. In the raw scan the limit
 is reached after the first 32 heads, each of them tried with 32 joins.
+
+## D-812. The time limit of fragment recovery is a safety net (2026-12-25)
+
+`--fragment-max-candidates` (1,024 units) should be what ends the stage,
+because it gives the same result on every machine. The time limit of 5 s came
+first wherever a head has many joins to try: 1,024 units take 30 s on the 26 GB
+image scanned as one extent. `--recover images` shares the limit and needs 8 s
+for 122 MB of free space in one benchmark image, so its result there changed
+from run to run.
+
+The default is 5 minutes now, ten times what the units took in the slowest case
+measured, to leave room for slower disks and processors. It does not make the
+time limit unreachable, since a single unit may read up to `--max-size`; a run
+that must end in time has `--time-budget`. The range stays 1 ms to 10 minutes.

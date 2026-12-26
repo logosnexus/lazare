@@ -532,7 +532,7 @@ pub(super) struct ScanArgs {
         long = "fragment-time-limit",
         value_name = "DURATION",
         value_parser = parse_fragment_time_limit,
-        default_value = "5s"
+        default_value = "5m"
     )]
     pub(super) frag_time_limit: u64,
     /// Most fragments joined into one PNG; above 2 needs --validate decode
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn text_defaults_match_the_engine_constants() {
         assert_eq!(
-            parse_fragment_time_limit("5s"),
+            parse_fragment_time_limit("5m"),
             Ok(DEFAULT_FRAG_TIME_LIMIT_MS)
         );
         assert_eq!(parse_whole_seconds("0"), Ok(scan::DEFAULT_TIME_BUDGET_SECS));

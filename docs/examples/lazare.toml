@@ -67,7 +67,7 @@
 # history-sources = ["all"]           # logfile | usn | vss | all        (with ntfs-history)
 # fragment-max-gap = 16               # largest gap between two pieces, in clusters (with fragments)
 # fragment-max-candidates = 1024      # most joins tried                    (with fragments)
-# fragment-time-limit = "5s"          # time for all joins, 1ms to 10m      (with fragments)
+# fragment-time-limit = "5m"          # time for all joins, 1ms to 10m      (with fragments)
 # fragment-max-pieces = 2             # pieces joined into one PNG, 2 to 8; above 2 needs decode
 
 [scan.output]                         # the carved files

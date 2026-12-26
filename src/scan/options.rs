@@ -11,8 +11,10 @@ pub const DEFAULT_MAX_FRAG_CANDIDATES: usize = 1024;
 pub const DEFAULT_MAX_FRAGMENTS: usize = 2;
 /// Largest accepted `--max-fragments`.
 pub const MAX_FRAGMENTS_LIMIT: usize = 8;
-/// Default wall-clock budget for B-06 (milliseconds).
-pub const DEFAULT_FRAG_TIME_LIMIT_MS: u64 = 5_000;
+/// Default wall-clock budget for B-06 and image reassembly (milliseconds).
+/// D-812: a safety net, far above the time that [`DEFAULT_MAX_FRAG_CANDIDATES`]
+/// take, so that the result does not depend on the speed of the machine.
+pub const DEFAULT_FRAG_TIME_LIMIT_MS: u64 = 5 * 60 * 1000;
 /// Default hard limit on header candidates evaluated in one run.
 pub const DEFAULT_MAX_CANDIDATES: u64 = 1_000_000;
 /// Smallest default work limit for one candidate (analyzer + validator

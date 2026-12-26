@@ -607,7 +607,9 @@ all heads, then indexing the footers of all types, then joining. The bound of
 behind one head. It used to hold for the image: on a 476 GB image the JPEG list
 was full at 1.37 GB, and no JPEG head behind that was joined. When
 `--fragment-max-candidates` is reached, the heads in front have been tried
-completely, and the ones behind have not.
+completely, and the ones behind have not. The time limit is 5 minutes instead
+of 5 s, so that the work units are what ends the stage: 1,024 of them take 30 s
+on the 26 GB image scanned as one extent.
 
 **Update, 2026-12-19.** `FRAGMENT_RECOVERY_SKIPPED` and
 `INDEX_REASSEMBLY_SKIPPED` now put a run in the exit-3 incomplete set: the

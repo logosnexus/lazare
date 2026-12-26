@@ -286,24 +286,27 @@ behind it where one exists.
   into the last one.
 - **Limits and determinism.** `--max-candidates`, `--max-work-per-candidate`,
   `--max-output` and `--fragment-max-candidates` are deterministic work limits.
-  `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so the
-  report marks such a stop as `nondeterministic_stop: true`
+  `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so
+  the report marks such a stop as `nondeterministic_stop: true`
   (`--fragment-time-limit` is one limit for `--recover fragments` and
-  `--recover images` together). A stop keeps the complete files that were
-  carved before it, but one that comes during the header search leaves none.
-  That search is the first part of a scan (131 s of 251 s for a raw scan of a
-  26 GB image); `--save-session` keeps its result. The PNG chunk-CRC probes
-  of PNG heads that look complete read up to 8 MiB each and have their own
-  allowance of
-  `--fragment-max-candidates` probes, apart from the join attempts, so that
-  clean PNGs cannot use up the joins of broken ones; they are not counted
-  against `--max-work-per-candidate`. All of them exit
-  with code 3 and a coded warning. During `--recover metadata` the deadline
-  and Ctrl-C are checked between records, directory clusters, log pages and
-  4 MiB slices of a long metadata read, not inside one step: the runs of one
-  `$MFT` record, and the indexing of a USN journal already read into memory,
-  finish before the stop is seen. `--max-work-per-candidate` counts the bytes
-  each analyzer and validator reads, for a carve and for a deleted file that
+  `--recover images` together). With the defaults the candidates run out first:
+  1,024 took 30 s on a 26 GB image, and the time limit is 5 minutes. They were
+  enough for 48 and for 153 files that looked split, in free space of small
+  pieces, but only for the first 32 of 615 where the whole image was one area,
+  because each file has 32 joins to try there. A stop keeps the complete files
+  that were carved before it, but one that comes during the header search
+  leaves none. That search is the first part of a scan (131 s of 251 s for a
+  raw scan of a 26 GB image); `--save-session` keeps its result. The PNG
+  chunk-CRC probes of PNG heads that look complete read up to 8 MiB each and
+  have their own allowance of `--fragment-max-candidates` probes, apart from
+  the join attempts, so that clean PNGs cannot use up the joins of broken ones;
+  they are not counted against `--max-work-per-candidate`. All of them exit
+  with code 3 and a coded warning. During `--recover metadata` the deadline and
+  Ctrl-C are checked between records, directory clusters, log pages and 4 MiB
+  slices of a long metadata read, not inside one step: the runs of one `$MFT`
+  record, and the indexing of a USN journal already read into memory, finish
+  before the stop is seen. `--max-work-per-candidate` counts the bytes each
+  analyzer and validator reads, for a carve and for a deleted file that
   `--recover metadata` examines alike; the pixels a JPEG or PNG check decodes
   are bounded by `--max-validator-memory` instead.
 - **Panic containment.** A panic in one candidate's analysis is contained and
