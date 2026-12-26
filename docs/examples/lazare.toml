@@ -46,7 +46,7 @@
 
 [scan.keep]                           # what is written
 # validate = "structure"              # structure | decode (also decode the content)
-# min-size = "256"                    # smallest file written
+# min-size = "256"                    # smallest file written; unset = 256 if truncated, any size if complete
 # min-score = 50                      # lowest validation score written, 0 to 100
 # max-truncated-size = "16M"          # largest truncated file written without repair, 0 = any
 # complete-only = false               # only files whose footer was found
