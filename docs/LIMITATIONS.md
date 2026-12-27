@@ -269,7 +269,11 @@ behind it where one exists.
   needs stops the scan with a message that names each part. Outside it are
   the pixels and tables of one decode check per thread (bounded by
   `--max-validator-memory`), the list of written files for the reports (a
-  little over 1 KiB per file), thread stacks and allocator overhead.
+  little over 1 KiB per file), thread stacks and allocator overhead. The
+  static Linux builds reserve address space up to `--max-size` in each thread
+  that reads a file over 16 MiB. Where address space is limited (`ulimit -v`,
+  strict overcommit), such a scan can end with an allocation error; take the
+  glibc build there.
   Detection reads at most a quarter of `--max-memory` at a time
   (an exFAT allocation bitmap or directory counts as one read, however many
   runs of clusters it spans) and keeps at most a quarter for free-run maps and FAT tables, so a very

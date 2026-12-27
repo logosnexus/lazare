@@ -467,9 +467,38 @@ fn initial_carve_len(kind: FileType, hard_limit: u64) -> u64 {
 /// the helper below the A-10 argument limit without an `allow`.
 struct CarveGrowth<'a, 'b> {
     hard_limit: u64,
+    /// D-818: take the room for `hard_limit` once instead of growing by moves.
+    one_room: bool,
     budget: &'a MemoryBudget,
     cand: &'b Candidate,
     stop: &'b Stop,
+}
+
+/// D-818: whether the allocator copies a large block to make it larger. glibc
+/// moves its pages; mimalloc, the allocator of the static Linux builds (see
+/// `main.rs`), copies them.
+const GROWTH_COPIES: bool = cfg!(target_env = "musl");
+
+/// D-818: a carve buffer past this size takes the room for the longest file at
+/// once, where growing would copy it.
+const CARVE_ROOM_FROM: u64 = 16 * 1024 * 1024;
+
+/// D-818: take the room up to `most` bytes before a buffer grows to `next`.
+///
+/// An allocator that copies holds the old and the new block together, and the
+/// budget counts only one. With the room taken beforehand nothing moves. Pages
+/// that nothing was written to take no memory, so the budget still counts what
+/// the buffer holds. They do take address space, so builds that need no room
+/// do without. If the room is refused, the buffer grows step by step.
+fn take_carve_room(scratch: &mut Vec<u8>, next: u64, most: u64) {
+    if next <= CARVE_ROOM_FROM || scratch.capacity() as u64 >= next {
+        return;
+    }
+    let more = most.saturating_sub(scratch.len() as u64);
+    if let Ok(more) = usize::try_from(more) {
+        // A refusal leaves the vector as it was.
+        let _ = scratch.try_reserve_exact(more);
+    }
 }
 
 fn grow_carve_buffer<'a>(
@@ -481,6 +510,7 @@ fn grow_carve_buffer<'a>(
 ) -> Result<Option<CarveOutcome>> {
     let CarveGrowth {
         hard_limit,
+        one_room,
         budget,
         cand,
         stop,
@@ -510,6 +540,9 @@ fn grow_carve_buffer<'a>(
     let delta = next - *buf_len;
     if !scratch.is_empty() && budget.try_reserve(delta, "growing a carve buffer")? {
         guard.absorb(delta);
+        if one_room {
+            take_carve_room(scratch, next, hard_limit.min(budget.limit()));
+        }
         scratch.resize(next as usize, 0);
         *buf_len = next;
         return Ok(None);
@@ -531,6 +564,9 @@ fn grow_carve_buffer<'a>(
         Err(BudgetWaitError::Interrupted) => return Ok(Some(CarveOutcome::TimeLimit)),
         Err(error) => return Err(error.into()),
     };
+    if one_room {
+        take_carve_room(scratch, next, hard_limit.min(budget.limit()));
+    }
     scratch.resize(next as usize, 0);
     *buf_len = next;
     Ok(None)
@@ -805,6 +841,7 @@ fn carve_one_with_scratch(
                     &mut read_from,
                     CarveGrowth {
                         hard_limit,
+                        one_room: GROWTH_COPIES,
                         budget,
                         cand,
                         stop,
@@ -870,3 +907,9 @@ fn trim_incomplete_tail(data: &[u8]) -> (usize, Vec<String>) {
     }
     (end, notes)
 }
+
+/// D-818: how a carve buffer grows.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "tests/carve_room.rs"]
+mod room_tests;

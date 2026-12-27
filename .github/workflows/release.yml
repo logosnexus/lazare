@@ -247,6 +247,10 @@ jobs:
               "$bin" --version
             fi
           fi
+      - name: Check the memory of a scan that finds a long file
+        if: startsWith(matrix.target, 'x86_64-unknown-linux-')
+        shell: bash
+        run: python3 scripts/long_file_memory.py "${{ steps.binary.outputs.path }}"
       - name: Smoke scan (Unix)
         if: runner.os != 'Windows'
         shell: bash

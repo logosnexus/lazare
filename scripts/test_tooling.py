@@ -778,6 +778,16 @@ class MkntfsTestsTest(unittest.TestCase):
         self.assertNotRegex(metadata, r'#\[ignore = "[^"]*mkntfs')
 
 
+class StaticBuildTest(unittest.TestCase):
+    """D-818: the memory of the static Linux builds."""
+
+    def test_d818_ci_and_release_measure_a_long_file(self) -> None:
+        for name in ("ci", "release"):
+            with self.subTest(workflow=name):
+                workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+                self.assertIn("python3 scripts/long_file_memory.py", workflow)
+
+
 class DocsMatchCodeTest(unittest.TestCase):
     """D-682: the user documents name what the schema and the parser allow."""
 

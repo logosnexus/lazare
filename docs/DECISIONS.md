@@ -10546,3 +10546,49 @@ a large block by its pages and copies nothing. mimalloc, the allocator of the
 static Linux build, does copy the list when it grows: for a moment that takes
 at most what the second list took for the rest of the scan. A trial build with
 mimalloc peaks at 1,162 MiB on the same scan.
+
+## D-818. A long carve buffer takes its room once in the static builds (2026-12-27)
+
+The third benchmark measured the published static binary of 0.1.0 (eddbdf5).
+One run of an 86 GB disk image with `--max-size 512M` peaked at 1,373 MiB under
+the default `--max-memory 1G`. Of 14 more runs, three passed 1,280 MiB. The
+glibc binary of the same release needs at most 855 MiB and writes the same
+files.
+
+A carve buffer doubles until the end of the file is in it (D-100). A `Vec`
+grows by moving into a larger block. glibc moves the pages of a large block.
+mimalloc, the allocator of the static builds, allocates the new block, copies,
+and then frees the old one. The budget counts the new length only, so while a
+buffer goes from 512 to 600 MiB, another 512 MiB are held that nothing counts.
+
+In the static builds, the buffer now reserves the room up to its limit once it
+passes 16 MiB (`--max-size`, the end of the extent or `--max-memory`, whichever
+is less) and grows inside it. Pages that nothing was written to take no memory,
+so the peak is what the buffer holds, which is what the budget counts. Shorter
+files, that is nearly all, take the same path as before. A reservation that is
+refused leaves the old path.
+
+The room has a price: address space. Under a limit on that (`ulimit -v`) a
+later allocation can fail, which ends the process without a report. Measured
+with ten archives of 25 to 300 MiB, 4 threads and `--max-size 512M`:
+
+| build | address space without a limit (MiB) | runs that finish, by limit (MiB) |
+|---|---:|---|
+| static 0.1.0 | 2,067 | 3,000: 5 of 5; 2,500: 0 of 1 |
+| static, after (trial build) | 3,512 to 3,563 | 3,500: 1 of 1; 3,000: 1 of 6 |
+| glibc 0.1.0 | 1,301 and 1,685 | 2,000: 2 of 2; 1,500: 2 of 2 |
+| glibc with a room (first version) | 2,453 | 2,000: 0 of 1; 1,500: 0 of 1 |
+| glibc, after | 1,429 | 2,000: 1 of 1; 1,500: 1 of 1 |
+
+A trial build of the old source took 2,455 to 3,479 MiB, so a part of the
+difference may come from the trial build. The kernel also counts the room as
+used under strict overcommit (`vm.overcommit_memory=2`); that was not measured.
+
+So only the static builds take the room; glibc has nothing to gain from it. For
+them, 0.6 GiB less memory on this image is worth more than up to 1.5 GiB of
+address space, which is rarely limited. Where it is, the glibc build is the
+better choice.
+
+Dropping the buffer and reading its start again, the path under contention,
+would also hold one block at a time. It was not used because it reads and, for
+E01, decompresses the same bytes again at every step.
