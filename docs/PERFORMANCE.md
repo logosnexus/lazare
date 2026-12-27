@@ -404,7 +404,7 @@ task, including the 49.6% all-zero pages of `DeletedImage`. `HeaderWalker`
 now finds the maximal runs of non-zero 4 KiB pages once per task and shares
 them across the types; each type still searches in type-major order, so the
 candidate list and quota are unchanged. The page test is a `memcmp` against a
-static zero page.
+static zero page (until D-819, see section 14).
 
 Raw `DeletedImage` twin, `bench/perf/bench_o.py`, interleaved with the H-48
 parent, one thread:
@@ -484,3 +484,44 @@ All three carry `TIME_LIMIT`, `nondeterministic_stop = true` and
 zero-page walk, so that run completes (exit 0, full coverage); the stop
 evidence is taken on ext4. Completed runs keep
 `bytes_scanned == image_size` and the golden digest.
+
+## 14. D-818 to D-820: memory and speed of the static Linux builds (2026-12-27)
+
+The static builds use mimalloc and the C library musl. The published static
+binary of 0.1.0 needed more memory and more CPU time than the glibc one, for
+three reasons: the allocator copies a growing carve buffer (D-818), it keeps
+freed blocks for a while (D-820), and musl compares memory byte by byte (D-819).
+
+The development host cannot build for musl, so "before" and "after" are trial
+builds for glibc with mimalloc as the allocator and a byte-wise `memcmp` loaded
+with `LD_PRELOAD`. "Before" behaves like the published static binary: 1,147
+against 1,146 MiB on the image of one long file. The memory column holds runs of
+both. For the 86 and 512 GB disks, "before" is the published static binary
+itself (14 and 2 runs). Every run wrote the same files as the published
+binaries.
+
+Peak memory in MiB, median (range), 4 threads:
+
+| image | options | runs | before | after | glibc 0.1.0 |
+|---|---|---:|---:|---:|---:|
+| one ZIP of 568 MiB | raw, `--max-size 600M` | 13, 6, 13 | 1,147 (1,145-1,405) | 662 (661-662) | 622 (622-627) |
+| ten ZIPs of 25 to 300 MiB | raw, `--max-size 512M` | 10, 12, 7 | 1,556 (1,449-1,688) | 960 (837-1,012) | 926 (918-946) |
+| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 14, 7, 14 | 1,226 (1,111-1,369) | 863 (832-876) | 854 (848-859) |
+
+CPU time in seconds, median, 4 threads:
+
+| image | options | runs | before | after | glibc 0.1.0 |
+|---|---|---:|---:|---:|---:|
+| 1 GiB, half of it empty | raw | 10 | 0.92 | 0.46 | 0.47 |
+| 4 GB exFAT card (E01) | raw | 4 | 6.88 | 4.88 | 5.03 |
+| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 14, 3, 3 | 69.0 | 27.2 | 25.7 |
+| 512 GB disk (E01) | default, cold cache | 1 | 856 | 558 | 575 |
+
+The host changes its speed between sessions. In the session of the 69.0 s, the
+glibc binary took 29.3 s on the same image.
+
+An image of 24,225 small files gains nothing: 134 MiB against 128 before, and
+the same CPU time. The real static binary is measured by
+`scripts/long_file_memory.py` in CI and in the release workflow. The glibc
+build of the changed source needs as much memory and CPU time as the released
+one.

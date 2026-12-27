@@ -282,6 +282,16 @@ jobs:
             --mode raw --no-fs --types jpeg --max-candidates 500 --quiet \
             --json-report target/musl-scan/report.json
           test -f target/musl-scan/report.json
+      - name: Check the allocator setting
+        # D-820: .cargo/config.toml hands it to the C compiler.
+        run: |
+          set -euo pipefail
+          BIN=target/x86_64-unknown-linux-musl/release/lazare
+          options="$(MIMALLOC_VERBOSE=1 "$BIN" --version 2>&1)"
+          grep -F "option 'arena_max_object_size': 16384 KiB" <<< "$options" || {
+            echo "::error::$BIN was built without the setting in .cargo/config.toml"
+            exit 1
+          }
       - name: Check the memory of a scan that finds a long file
         run: python3 scripts/long_file_memory.py target/x86_64-unknown-linux-musl/release/lazare
 

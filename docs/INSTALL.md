@@ -30,9 +30,9 @@ documents.
 
 The musl archives are the default for x86_64 Linux. They are fully static and
 do not depend on the host glibc. The gnu archive is linked against glibc 2.28
-and uses the system allocator; choose it only when a dynamically linked glibc
-binary is required. All Linux release builds use runtime CPU feature detection
-and are not compiled with `-C target-cpu=native`.
+and uses the system allocator. Both write the same files. All Linux release
+builds use runtime CPU feature detection and are not compiled with
+`-C target-cpu=native`.
 
 Both Linux packages carry the static x86_64 musl binary. The repository does
 not commit prebuilt binaries; the release assets are the only
@@ -282,7 +282,10 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
 ```
 
 The musl build uses `mimalloc`; the glibc and Windows builds use the platform
-allocator.
+allocator. `.cargo/config.toml` holds a setting that makes `mimalloc` give
+large blocks back to the system at once. Cargo reads it when it builds inside
+the repository, but not for `cargo install --git`: a static binary built that
+way works, but needs more memory for long files.
 
 ### Development and test prerequisites
 

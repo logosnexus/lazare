@@ -69,6 +69,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was written, which took more than 5 KiB per file on top of `--max-memory`. A
   raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
   instead of 1.3 GiB. The text of the report is the same.
+- **The static Linux build needs less memory for long files.** Its allocator
+  copied the buffer of a file whenever it grew, and kept freed blocks for a
+  second or longer. A scan of an 86 GB disk image with `--max-size 512M` peaked
+  at 1.1 to 1.3 GiB. A trial build with the same allocator now needs 0.85 GiB,
+  as much as the glibc build. In return it reserves more address space, which
+  matters where that is limited (`ulimit -v`, see `docs/LIMITATIONS.md`).
 - **The static Linux build passes over empty space much faster.** It compared
   empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 28 s
   of CPU time in a trial build instead of 69 s, a scan of a 512 GB disk image

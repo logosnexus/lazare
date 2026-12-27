@@ -10607,3 +10607,32 @@ the static one, from 42 and 56 %.
 turns into vector instructions, and calls no library. The index-guided ZIP
 search tested for filler by comparing a cluster with itself shifted by one
 byte, for the same supposed speed. It uses the same function now.
+
+## D-820. mimalloc gives large blocks back at once (2026-12-27)
+
+D-818 is half of the memory problem. mimalloc also keeps a freed block for a
+second or longer, in case it is wanted again, up to 2 GiB each. On an image
+with ten archives of 25 to 300 MiB, the peak of a trial build (MiB):
+
+| carve buffer | mimalloc as it comes | blocks over 16 MiB given back at once |
+|---|---:|---:|
+| before D-818 | 1,522 | 908 |
+| after D-818 | 1,450 | 919 |
+
+With one archive of 568 MiB it is the other way round: 1,148 and 1,084 before
+D-818, 678 and 662 after it. Both changes are needed. The glibc build peaks at
+926 and 622 MiB.
+
+`MI_DEFAULT_ARENA_MAX_OBJECT_SIZE` is set in `.cargo/config.toml`, so every
+build of the repository for a static target has it. The other two ways were
+worse: the function that sets the option at run time needs `unsafe`, and an
+environment variable would be up to the user. Waiting less before a block is
+given back (`MIMALLOC_PURGE_DELAY`) did not help at 10 ms (up to 1,390 MiB on
+the image of D-818) and cost 18 to 25 % more time at 0. With a limit of 1 or 4
+MiB instead of 16, the scan took 14 % more CPU time.
+
+A setting that reaches the binary through an environment variable of the build
+can get lost without a trace. CI and the release workflow therefore ask the
+finished binary for it, and measure the memory of a scan that finds a long file
+(`scripts/long_file_memory.py`): 241 MiB with both changes, 476 MiB with the
+published binary, limit 288 MiB.

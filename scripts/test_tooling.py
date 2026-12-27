@@ -779,7 +779,22 @@ class MkntfsTestsTest(unittest.TestCase):
 
 
 class StaticBuildTest(unittest.TestCase):
-    """D-818: the memory of the static Linux builds."""
+    """D-818 and D-820: the memory of the static Linux builds."""
+
+    def test_d820_every_static_target_gets_the_checked_setting(self) -> None:
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        config = (ROOT / ".cargo/config.toml").read_text()
+        env = dict(re.findall(r'^(CFLAGS_\w+) = "([^"]+)"$', config, flags=re.M))
+        targets = re.findall(r"- target: (\S+-linux-musl)\n", release)
+        self.assertEqual(len(targets), 2)
+        for target in targets:
+            with self.subTest(target=target):
+                flags = env["CFLAGS_" + target.replace("-", "_")]
+                kib = re.fullmatch(r"-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=(\d+)", flags).group(1)
+                expected = f"option 'arena_max_object_size': {kib} KiB"
+                self.assertIn(expected, release)
+                self.assertIn(expected, ci)
 
     def test_d818_ci_and_release_measure_a_long_file(self) -> None:
         for name in ("ci", "release"):
