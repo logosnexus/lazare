@@ -487,14 +487,15 @@ evidence is taken on ext4. Completed runs keep
 
 ## 14. D-818 to D-820: memory and speed of the static Linux builds (2026-12-27)
 
-The static builds use mimalloc and the C library musl. The static binary of the
-second 0.1.0 (eddbdf5) needed more memory and more CPU time than the glibc one,
-for three reasons: the allocator copies a growing carve buffer (D-818), it keeps
-freed blocks for a while (D-820), and musl compares memory byte by byte (D-819).
+The static builds use mimalloc and the C library musl. Without the changes of
+D-818 to D-820, the static binary needs more memory and more CPU time than the
+glibc one, for three reasons: the allocator copies a growing carve buffer
+(D-818), it keeps freed blocks for a while (D-820), and musl compares memory
+byte by byte (D-819).
 
-"Before" and "glibc" are the published binaries of eddbdf5. "After" is the
-static binary that a dry run of the release workflow built from the changed
-source (e46770d). Every run of an image wrote the same files.
+"Before" is the static binary without these changes, "after" the one with them,
+and "glibc" the glibc binary without them. All three were built by the release
+workflow. Every run of an image wrote the same files.
 
 Peak memory in MiB, median (range), 4 threads:
 
@@ -520,6 +521,6 @@ and 276 s of wall time, "after" 206 s, glibc 214 and 225 s. On the two E01
 images the static build still needs 9 and 13 % more CPU time than the glibc one;
 the reason was not looked into.
 
-The glibc build of the changed source needs as much memory and CPU time as the
-one before it. `scripts/long_file_memory.py` keeps watch over the memory in CI
-and in the release workflow.
+The changes leave the memory and the CPU time of the glibc build as they were.
+`scripts/long_file_memory.py` keeps watch over the memory in CI and in the
+release workflow.

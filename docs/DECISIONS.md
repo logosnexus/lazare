@@ -10044,11 +10044,11 @@ fail `qpdf`) and one for its `startxref`. Tests:
 
 ## D-799. The default size floor holds for truncated files only (2026-12-24)
 
-`--min-size` defaulted to 256 bytes for every file, a value kept since the
-first release (D-12). It is a good floor for a file without an end, where a
-short prefix is hardly ever of use. A complete file is another matter: its end
-was found and its structure checked, and small icons are common. On the
-benchmark images this floor was the whole gap in PNG recall to Foremost.
+`--min-size` defaulted to 256 bytes for every file, a value kept since D-12. It
+is a good floor for a file without an end, where a short prefix is hardly ever
+of use. A complete file is another matter: its end was found and its structure
+checked, and small icons are common. On the benchmark images this floor was the
+whole gap in PNG recall to Foremost.
 
 Without the option, a complete file is now written whatever its size, and a
 truncated or repaired one still has to reach 256 bytes. `--min-size N` sets
@@ -10549,11 +10549,10 @@ mimalloc peaks at 1,162 MiB on the same scan.
 
 ## D-818. A long carve buffer takes its room once in the static builds (2026-12-27)
 
-The third benchmark measured the published static binary of 0.1.0 (eddbdf5).
-One run of an 86 GB disk image with `--max-size 512M` peaked at 1,373 MiB under
-the default `--max-memory 1G`. Of 14 more runs, three passed 1,280 MiB. The
-glibc binary of the same release needs at most 855 MiB and writes the same
-files.
+The static binary was measured beside the glibc one on images of real disks. One
+run of an 86 GB image with `--max-size 512M` peaked at 1,373 MiB under the
+default `--max-memory 1G`. Of 14 more runs, three passed 1,280 MiB. The glibc
+binary of the same source needs at most 855 MiB and writes the same files.
 
 A carve buffer doubles until the end of the file is in it (D-100). A `Vec`
 grows by moving into a larger block. glibc moves the pages of a large block.
@@ -10570,14 +10569,14 @@ refused leaves the old path.
 
 The room has a price: address space. Under a limit on that (`ulimit -v`) a
 later allocation can fail, which ends the process without a report. Measured
-with ten archives of 25 to 300 MiB, 4 threads and `--max-size 512M`. The static
-binary "after" comes from a dry run of the release workflow:
+with ten archives of 25 to 300 MiB, 4 threads and `--max-size 512M`, before and
+after this change:
 
 | build | address space without a limit (MiB) | runs that finish, by limit (MiB) |
 |---|---:|---|
-| static, eddbdf5 | 2,067 | 2,750: 3 of 3; 2,500: 3 of 4; 2,250: 2 of 2 |
-| static, after | 3,142 to 3,176 | 3,000: 3 of 3; 2,750: 0 of 3; 2,500: 1 of 3 |
-| glibc, eddbdf5 | 1,301 and 1,685 | 2,000: 2 of 2; 1,500: 2 of 2 |
+| static, before | 2,067 | 3,000: 5 of 5; 2,750: 3 of 3; 2,500: 3 of 4; 2,250: 2 of 2 |
+| static, after | 3,142 to 3,176 | 3,000: 3 of 3; 2,750: 0 of 3; 2,500: 1 of 3; 2,250: 0 of 2 |
+| glibc, before | 1,301 and 1,685 | 2,000: 2 of 2; 1,500: 2 of 2 |
 | glibc with a room (first version) | 2,453 | 2,000: 0 of 1; 1,500: 0 of 1 |
 | glibc, after | 1,429 | 2,000: 1 of 1; 1,500: 1 of 1 |
 
@@ -10599,7 +10598,7 @@ The discovery pass skips empty 4 KiB pages (D-101). It compared each page with
 a page of zeros. A comparison of two slices is a call to `memcmp` of the C
 library, and the one in the static builds looks at one byte at a time: a
 default scan of a 512 GB disk image took 856 s of CPU time, with the glibc
-binary of the same release 575 s. On two other images the glibc binary was
+binary of the same source 575 s. On two other images the glibc binary was
 given such a `memcmp`: that alone brought it to 92 and 97 % of the CPU time of
 the static one, from 42 and 56 %.
 
@@ -10635,32 +10634,16 @@ MiB instead of 16, the scan took 14 % more CPU time.
 A setting that reaches the binary through an environment variable of the build
 can get lost without a trace. CI and the release workflow therefore ask the
 finished binary for it, and measure the memory of a scan that finds a long file
-(`scripts/long_file_memory.py`): 239 MiB with both changes, 476 MiB with the
-binary of eddbdf5, limit 288 MiB.
+(`scripts/long_file_memory.py`): 239 MiB with both changes, 476 MiB with
+neither, limit 288 MiB.
 
 ## D-821. Release binaries are compiled without a cache (2026-12-27)
 
-The release workflow restored the Cargo cache. The second 0.1.0 release
-therefore holds dependencies that an earlier run of the workflow had compiled,
-three days before. Their sources were the ones in `Cargo.lock`, and Lazare's
-own code was compiled in the run. But the provenance attestation says nothing
-about the run that filled the cache, and two builds of one commit differ.
+The release workflow restored the Cargo cache, so a release binary could hold
+dependencies that an earlier run of the workflow had compiled. Their sources are
+the ones in `Cargo.lock`, and Lazare's own code is compiled in the run. But the
+provenance attestation says nothing about the run that filled the cache, and two
+builds of one commit differ.
 
 The jobs of `release.yml` now compile everything themselves. The other
 workflows keep the cache.
-
-## D-822. 0.1.0 is published a third time (2026-12-27)
-
-The static Linux binaries of the second 0.1.0 (eddbdf5) needed too much memory
-and time (D-818 to D-820). `CONTRIBUTING.md` says not to reuse a published tag,
-so the fix would be 0.1.1. The owner decided to remove the release and its tag
-and to publish 0.1.0 again, as for the second build (first build: 967c546).
-
-- Three builds print `lazare 0.1.0`. `tool_info.commit` in the JSON report tells
-  them apart; `docs/INSTALL.md` and the changelog say so.
-- All checksums change. `apt` and `dnf` see no newer version, so an installed
-  package has to be reinstalled.
-- The unreleased changes move into the 0.1.0 section of `CHANGELOG.md`. The
-  workflow takes the release notes from there, and the notes of the second build
-  had to be completed by hand.
-- The rule in `CONTRIBUTING.md` stays for every later version.

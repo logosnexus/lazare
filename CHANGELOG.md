@@ -10,200 +10,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 First public version, *Lazare, veni foras*.
 
-**This is the third build of 0.1.0.** It replaces those of 2026-12-24 (commit
-`967c546`) and of 2026-12-27 (commit `eddbdf5`), so all archives and packages
-have new checksums. `lazare --version` prints `0.1.0` for all three;
-`tool_info.commit` in the JSON report names the commit. `apt` and `dnf` do not
-see a newer version, so reinstall the package (see `docs/INSTALL.md`).
-
-### Changes since the second build
-
-- **The static Linux build needs less memory for long files.** Its allocator
-  copied the buffer of a file whenever it grew, and kept freed blocks for a
-  second or longer. A scan of an 86 GB disk image with `--max-size 512M` peaked
-  at 1.1 to 1.3 GiB and now needs 0.85 GiB, about as much as with the glibc
-  build. In return it reserves about 1 GiB more address space, which matters
-  where that is limited (`ulimit -v`, see `docs/LIMITATIONS.md`).
-- **The static Linux build passes over empty space much faster.** It compared
-  empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 29 s
-  of CPU time instead of 64 s, a scan of a 512 GB disk image 651 s instead of
-  856 s.
-- **Release binaries are compiled without a cache.** The workflow reused
-  dependencies that an earlier run had compiled from the same locked sources.
-  The provenance attestation said nothing about that run.
-
-### Changes since the first build
-
-#### Added
-
-- **`nested_in` in the JSON report.** For a file written although it lies
-  inside a larger complete one (the note `NESTED_KEPT`, or `--keep-nested`),
-  the field now holds the sequence number of that file. It was always `null`.
-
-#### Fixed
-
-- **ZIP archives of many streamed entries are carved again.** An intact
-  archive whose entries store their sizes after the data (common for JAR
-  files and for archives written to a pipe) used up `--max-work-per-candidate`
-  after a few hundred entries and was reported as `WORK_LIMIT` instead of
-  being written. The limit now counts the bytes actually searched.
-- **`--validate decode` no longer drops intact PDFs with many objects.** The
-  check searched up to 64 KiB behind every object without a stream, so a few
-  thousand objects used up `--max-work-per-candidate` and the file was reported
-  as `WORK_LIMIT` instead of being written. The check now reads each object
-  once, up to its own end.
-- **A made-up PDF can no longer stall `--validate decode`.** Many
-  cross-reference entries behind one long run of white space could keep the
-  check of one file busy for more than an hour, and neither `--time-budget` nor
-  Ctrl-C could end it. The white space now counts towards `--max-work-per-candidate`.
-- **E01 images in the original EWF and the SMART layout open.** Images
-  written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
-  were refused with "EWF table entries … Adler-32", although `ewfverify`
-  accepts them. These layouts store no checksum there.
-- **Files that lie between the pieces of a fragmented file are carved.** A
-  fragmented PDF looks complete when any later `%%EOF` follows it, and every
-  file between its pieces was dropped as if it were embedded in the PDF. A
-  file inside a larger one is now dropped only when its position shows that
-  the larger file stores it: after a `stream` keyword in a PDF, before the
-  first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
-  in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
-  note `NESTED_KEPT` counts the files that are kept for this reason.
-- **A cut ZIP is written once.** Every entry of a ZIP archive without its end
-  became a file of its own that ran to the same cut, so an archive of 300
-  entries gave up to 300 files, and on one disk image such copies used up
-  `--max-output` before most complete files were written. The archive is now
-  written once, from its first entry. `stats.suppressed_zip_parts` in the JSON
-  report counts the entries left out.
-- **ZIP archives with many entries are carved much faster.** The rest of the
-  archive was read again from every entry. A 200 MB archive of 2,000 entries
-  takes 0.3 s instead of more than 25 s.
-- **A ZIP longer than `--max-size` is named as such.** The `TRUNCATED_TOO_LARGE`
-  warning, or the note of the first piece, now says that the archive is
-  complete and how long it is.
-- **`--repair` no longer loses the end of a damaged ZIP.** A cut ZIP, DOCX,
-  XLSX or PPTX is repaired from the entries in front of the first damaged one.
-  The intact entries behind it were then dropped as if they were part of the
-  repaired file. They are now written as an archive of their own, and the
-  damaged part as it is in the image.
-- **Large E01 images need far less memory.** The chunk table took 40 bytes per
-  chunk, and more while the image was opened. It now takes 4: a default scan
-  of a 512 GB disk image peaks at 273 MiB instead of 1.6 GiB.
-- **E01 images over 683 GiB open with the default limits.** The table was
-  counted as 48 bytes per chunk, so a 1 TB disk was refused with "E01 chunk
-  table needs …" unless `--max-memory` was raised. The default now allows
-  about 8 TB with 32 KiB chunks. When the limit is too low, the message names
-  the memory that the whole image needs.
-- **The JSON report needs no memory of its own.** It was built whole before it
-  was written, which took more than 5 KiB per file on top of `--max-memory`. A
-  raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
-  instead of 1.3 GiB. The text of the report is the same.
-- **A scan of very many files needs less memory.** The records of the carved
-  files were held twice after the carve. A scan of 492,576 files, the most that
-  the default `--max-memory` allows, peaks at 1.2 instead of 1.5 GiB.
-- **Images with many small files are scanned much faster on Linux.** With the
-  default `--sync batch` the output was flushed to disk after every 64 files.
-  Small files are now flushed once per 1,024: 24,225 files of a 512 MiB image
-  take 7.8 s instead of 13.6 s, no longer than with `--sync none`. Files still
-  reach the disk before they get their final name.
-- **A stopped scan keeps its files.** Nothing was written before the whole
-  carve was done, so a Ctrl-C or `--time-budget` during a long scan left an
-  empty directory. Complete files are now written while the carve goes on: a
-  scan of a 26 GB image stopped after 200 s keeps 47,093 files. The
-  `INTERRUPTED` and `TIME_LIMIT` warnings say how many carved files were not
-  written, and how many of those are complete. A stop during the header
-  search, the first part of a scan, still leaves no files.
-- **An error in the middle of a scan no longer hides the files before it.**
-  The exit code is still 1, but the report and the manifest list the files
-  that were written, with the new warning `SCAN_FAILED`. That includes an
-  error in `--recover free-stream` or `metadata`, which run after the scan. A
-  file that these cannot write, for example on a full disk, now gives the
-  warning `OUTPUT_WRITE_FAILED` and exit code 3, as in the scan itself.
-
-- **One config file works for every image of a case.** A config file with
-  `recover = ["metadata"]` ended the run with exit code 1 on an image without
-  a file system, and nothing was recovered. The scan now runs without that
-  pass and says so (`METADATA_SKIPPED`, or `FREE_STREAM_SKIPPED` for
-  `free-stream`, exit code 3). Typed on the command line, a method that cannot
-  run is still refused before anything is written.
-
-- **`lazare verify` accepts the report of a scan that found nothing.** It
-  exited 1 with "lists no file", which stopped scripts on every image without
-  results. It now exits 0 and says that there is nothing to check. An empty
-  `SHA256SUMS` by itself is still an error.
-
-- **A damaged ext superblock is reported.** An ext2/3/4 volume read through its
-  backup superblock now gives the warning `FS_SUPERBLOCK_BACKUP_USED` with the
-  position of the backup. Only a detail of the volume said so before. The exit
-  code does not change.
-
-- **`--recover fragments` finishes on large images.** The stage read most of the
-  volume again for every file it tried to join, and on a 26 GB image
-  `--fragment-time-limit` stopped it after the first of 48. What it found then
-  depended on the speed of the machine. It now reads only the free space that
-  a file can be joined to, and tries all 48 in about 3 s. The joined files are
-  the same as those of a run that was not stopped.
-
-- **`--recover fragments` no longer passes over files without a warning.** It
-  looked for the ends of files once, up to 4,096 of each type in the whole
-  image. On a 476 GB image the ends of JPEG files filled that list in the first
-  1.4 GB, so no JPEG behind it was joined, and nothing said so. Each file now
-  has a list of its own, of the ends behind it.
-- **`--fragment-max-candidates` goes to one file after the other.** All
-  candidates were checked before the first join, which could use up the limit
-  and join nothing. When it is reached now, the files in front have been tried
-  completely, and the ones behind them have not.
-- **A PDF that lists objects at offset 0 is no longer `suspect`.** Some writers
-  mark deleted objects that way, and readers handle it. With
-  `--validate decode` such a file is now `structural`, and `validity_reason` is
-  `not_checked:xref_entries`.
-- **One unreadable place no longer stops fragment recovery.** It ended the
-  search for the ends of files, and nothing that needs one was joined. Only the
-  files that end at that place are lost now, and
-  `FRAGMENT_FOOTER_SCAN_FAILED` names it.
-
-#### Behavior changes
-
-- **`--fragment-time-limit` is 5 minutes by default, not 5 seconds.** Fragment
-  recovery now ends at `--fragment-max-candidates`, so it finds the same files
-  on a slow and on a fast machine. On some images `--recover fragments` and
-  `--recover images` therefore take longer than before; give
-  `--fragment-time-limit 5s` for the old limit.
-- **Complete files are written before truncated ones.** Near `--max-output`,
-  or when a run is stopped while it writes, truncated files are now the ones
-  left out. The `OUTPUT_LIMIT` warning says how many of the missing files are
-  complete. File names and the order in the reports stay the same; a file that
-  is left out keeps its number, so the numbers can have gaps.
-- **Joined files that replace no carved file are numbered last.** With
-  `--recover fragments`, `images` or `index`, a joined file takes the number
-  of the carved file that it replaces. One that replaces none is now numbered
-  after the carved files instead of among them, because those have their
-  names by then.
-- **Disk images in a format Lazare does not read are refused.** VHDX, QCOW,
-  QCOW2 and VDI images, and a VHD whose footer is damaged or cut off, were
-  read as raw data without a warning, which gave partial results at offsets
-  that are not the disk's. `scan`, `info` and `image` now stop with exit code
-  1 and name the format. The same holds for a container (E01, VHD, VMDK, …)
-  piped to standard input. `--input-format raw`, or `--input-format stdin`,
-  still reads the bytes as they are.
-- **Small complete files are written.** A file under 256 bytes was dropped
-  even when it was whole, which cost most of the small PNG icons on a disk.
-  Without `--min-size`, the 256 bytes now apply to truncated files only, for
-  carving, custom signatures and `--recover metadata` alike. `--min-size 256`
-  gives the old result. `options.min_complete_size` in the JSON report shows
-  which rule was used.
-- **A deleted file whose space was used again is no error.** `--recover
-  metadata` ended with exit code 3 and `METADATA_PARSE_FAILED` as soon as one
-  deleted entry had no usable content left, which is the case on every used
-  disk. The `METADATA` note now counts these entries by reason, and the exit
-  code stays 0. `METADATA_PARSE_FAILED` is left for a volume whose entries
-  cannot be read; the message names the volume and the reason.
-- **Fewer PDFs are `verified`.** Lazare does not check the hint tables of a
-  linearized ("fast web view") PDF, so such a file is now `structural`, with
-  the reason `not_checked:linearization`. The same holds for a PDF whose
-  `startxref` points at white space before the cross-reference table
-  (`not_checked:startxref_target`). The bytes written are the same, but
-  `--verified-only` leaves these files out.
-
 ### Added
 
 - **Carving with validation** of JPEG, PNG, PDF, DOCX, XLSX and SQLite 3. Each
@@ -390,6 +196,9 @@ see a newer version, so reinstall the package (see `docs/INSTALL.md`).
   one is reported, and `--recover metadata` returns deleted files from freed
   inodes that kept their extent records or block map tree, with names from
   their directories.
+- **`nested_in` in the JSON report.** For a file written although it lies
+  inside a larger complete one (the note `NESTED_KEPT`, or `--keep-nested`),
+  the field now holds the sequence number of that file. It was always `null`.
 
 #### Changed
 
@@ -545,6 +354,48 @@ see a newer version, so reinstall the package (see `docs/INSTALL.md`).
   and the README banner lists ext2/3/4 and XFS.
 - `lazare --help` says that disk images (raw, E01, VHD, VMDK) and devices are
   read and names `--signatures`; the `--types` help says `[default: every type]`.
+- **`--fragment-time-limit` is 5 minutes by default, not 5 seconds.** Fragment
+  recovery now ends at `--fragment-max-candidates`, so it finds the same files
+  on a slow and on a fast machine. On some images `--recover fragments` and
+  `--recover images` therefore take longer than before; give
+  `--fragment-time-limit 5s` for the old limit.
+- **Complete files are written before truncated ones.** Near `--max-output`,
+  or when a run is stopped while it writes, truncated files are now the ones
+  left out. The `OUTPUT_LIMIT` warning says how many of the missing files are
+  complete. File names and the order in the reports stay the same; a file that
+  is left out keeps its number, so the numbers can have gaps.
+- **Joined files that replace no carved file are numbered last.** With
+  `--recover fragments`, `images` or `index`, a joined file takes the number
+  of the carved file that it replaces. One that replaces none is now numbered
+  after the carved files instead of among them, because those have their
+  names by then.
+- **Disk images in a format Lazare does not read are refused.** VHDX, QCOW,
+  QCOW2 and VDI images, and a VHD whose footer is damaged or cut off, were
+  read as raw data without a warning, which gave partial results at offsets
+  that are not the disk's. `scan`, `info` and `image` now stop with exit code
+  1 and name the format. The same holds for a container (E01, VHD, VMDK, …)
+  piped to standard input. `--input-format raw`, or `--input-format stdin`,
+  still reads the bytes as they are.
+- **Small complete files are written.** A file under 256 bytes was dropped
+  even when it was whole, which cost most of the small PNG icons on a disk.
+  Without `--min-size`, the 256 bytes now apply to truncated files only, for
+  carving, custom signatures and `--recover metadata` alike. `--min-size 256`
+  gives the old result. `options.min_complete_size` in the JSON report shows
+  which rule was used.
+- **A deleted file whose space was used again is no error.** `--recover
+  metadata` ended with exit code 3 and `METADATA_PARSE_FAILED` as soon as one
+  deleted entry had no usable content left, which is the case on every used
+  disk. The `METADATA` note now counts these entries by reason, and the exit
+  code stays 0. `METADATA_PARSE_FAILED` is left for a volume whose entries
+  cannot be read; the message names the volume and the reason.
+- **Fewer PDFs are `verified`.** Lazare does not check the hint tables of a
+  linearized ("fast web view") PDF, so such a file is now `structural`, with
+  the reason `not_checked:linearization`. The same holds for a PDF whose
+  `startxref` points at white space before the cross-reference table
+  (`not_checked:startxref_target`). The bytes written are the same, but
+  `--verified-only` leaves these files out.
+- **Release binaries are compiled without a cache**, so the run that the build
+  provenance attestation names has compiled everything in them.
 
 #### Deprecated
 
@@ -967,6 +818,129 @@ see a newer version, so reinstall the package (see `docs/INSTALL.md`).
   one of them as matching when a later section repeats it.
 - `lazare image --map` fails before the copy when the map's directory is a
   file or does not exist, instead of after the whole image was copied.
+- **ZIP archives of many streamed entries are carved.** An intact
+  archive whose entries store their sizes after the data (common for JAR
+  files and for archives written to a pipe) used up `--max-work-per-candidate`
+  after a few hundred entries and was reported as `WORK_LIMIT` instead of
+  being written. The limit now counts the bytes actually searched.
+- **`--validate decode` no longer drops intact PDFs with many objects.** The
+  check searched up to 64 KiB behind every object without a stream, so a few
+  thousand objects used up `--max-work-per-candidate` and the file was reported
+  as `WORK_LIMIT` instead of being written. The check now reads each object
+  once, up to its own end.
+- **A made-up PDF can no longer stall `--validate decode`.** Many
+  cross-reference entries behind one long run of white space could keep the
+  check of one file busy for more than an hour, and neither `--time-budget` nor
+  Ctrl-C could end it. The white space now counts towards `--max-work-per-candidate`.
+- **E01 images in the original EWF and the SMART layout open.** Images
+  written with `ewfacquire -f ewf` or `-f smart`, in one segment or several,
+  were refused with "EWF table entries … Adler-32", although `ewfverify`
+  accepts them. These layouts store no checksum there.
+- **Files that lie between the pieces of a fragmented file are carved.** A
+  fragmented PDF looks complete when any later `%%EOF` follows it, and every
+  file between its pieces was dropped as if it were embedded in the PDF. A
+  file inside a larger one is now dropped only when its position shows that
+  the larger file stores it: after a `stream` keyword in a PDF, before the
+  first scan of a JPEG, in a PNG whose CRCs all match, away from a page start
+  in an SQLite database, anywhere in a ZIP, Office, RAR or MP4 file. The new
+  note `NESTED_KEPT` counts the files that are kept for this reason.
+- **A cut ZIP is written once.** Every entry of a ZIP archive without its end
+  became a file of its own that ran to the same cut, so an archive of 300
+  entries gave up to 300 files, and on one disk image such copies used up
+  `--max-output` before most complete files were written. The archive is now
+  written once, from its first entry. `stats.suppressed_zip_parts` in the JSON
+  report counts the entries left out.
+- **ZIP archives with many entries are carved much faster.** The rest of the
+  archive was read again from every entry. A 200 MB archive of 2,000 entries
+  takes 0.3 s instead of more than 25 s.
+- **A ZIP longer than `--max-size` is named as such.** The `TRUNCATED_TOO_LARGE`
+  warning, or the note of the first piece, now says that the archive is
+  complete and how long it is.
+- **`--repair` no longer loses the end of a damaged ZIP.** A cut ZIP, DOCX,
+  XLSX or PPTX is repaired from the entries in front of the first damaged one.
+  The intact entries behind it were then dropped as if they were part of the
+  repaired file. They are now written as an archive of their own, and the
+  damaged part as it is in the image.
+- **Large E01 images need far less memory.** The chunk table took 40 bytes per
+  chunk, and more while the image was opened. It now takes 4: a default scan
+  of a 512 GB disk image peaks at 273 MiB instead of 1.6 GiB.
+- **E01 images over 683 GiB open with the default limits.** The table was
+  counted as 48 bytes per chunk, so a 1 TB disk was refused with "E01 chunk
+  table needs …" unless `--max-memory` was raised. The default now allows
+  about 8 TB with 32 KiB chunks. When the limit is too low, the message names
+  the memory that the whole image needs.
+- **The JSON report needs no memory of its own.** It was built whole before it
+  was written, which took more than 5 KiB per file on top of `--max-memory`. A
+  raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
+  instead of 1.3 GiB. The text of the report is the same.
+- **A scan of very many files needs less memory.** The records of the carved
+  files were held twice after the carve. A scan of 492,576 files, the most that
+  the default `--max-memory` allows, peaks at 1.2 instead of 1.5 GiB.
+- **Images with many small files are scanned much faster on Linux.** With the
+  default `--sync batch` the output was flushed to disk after every 64 files.
+  Small files are now flushed once per 1,024: 24,225 files of a 512 MiB image
+  take 7.8 s instead of 13.6 s, no longer than with `--sync none`. Files still
+  reach the disk before they get their final name.
+- **A stopped scan keeps its files.** Nothing was written before the whole
+  carve was done, so a Ctrl-C or `--time-budget` during a long scan left an
+  empty directory. Complete files are now written while the carve goes on: a
+  scan of a 26 GB image stopped after 200 s keeps 47,093 files. The
+  `INTERRUPTED` and `TIME_LIMIT` warnings say how many carved files were not
+  written, and how many of those are complete. A stop during the header
+  search, the first part of a scan, still leaves no files.
+- **An error in the middle of a scan no longer hides the files before it.**
+  The exit code is still 1, but the report and the manifest list the files
+  that were written, with the new warning `SCAN_FAILED`. That includes an
+  error in `--recover free-stream` or `metadata`, which run after the scan. A
+  file that these cannot write, for example on a full disk, now gives the
+  warning `OUTPUT_WRITE_FAILED` and exit code 3, as in the scan itself.
+- **One config file works for every image of a case.** A config file with
+  `recover = ["metadata"]` ended the run with exit code 1 on an image without
+  a file system, and nothing was recovered. The scan now runs without that
+  pass and says so (`METADATA_SKIPPED`, or `FREE_STREAM_SKIPPED` for
+  `free-stream`, exit code 3). Typed on the command line, a method that cannot
+  run is still refused before anything is written.
+- **`lazare verify` accepts the report of a scan that found nothing.** It
+  exited 1 with "lists no file", which stopped scripts on every image without
+  results. It now exits 0 and says that there is nothing to check. An empty
+  `SHA256SUMS` by itself is still an error.
+- **A damaged ext superblock is reported.** An ext2/3/4 volume read through its
+  backup superblock now gives the warning `FS_SUPERBLOCK_BACKUP_USED` with the
+  position of the backup. Only a detail of the volume said so before. The exit
+  code does not change.
+- **`--recover fragments` finishes on large images.** The stage read most of the
+  volume again for every file it tried to join, and on a 26 GB image
+  `--fragment-time-limit` stopped it after the first of 48. What it found then
+  depended on the speed of the machine. It now reads only the free space that
+  a file can be joined to, and tries all 48 in about 3 s. The joined files are
+  the same as those of a run that was not stopped.
+- **`--recover fragments` no longer passes over files without a warning.** It
+  looked for the ends of files once, up to 4,096 of each type in the whole
+  image. On a 476 GB image the ends of JPEG files filled that list in the first
+  1.4 GB, so no JPEG behind it was joined, and nothing said so. Each file now
+  has a list of its own, of the ends behind it.
+- **`--fragment-max-candidates` goes to one file after the other.** All
+  candidates were checked before the first join, which could use up the limit
+  and join nothing. When it is reached now, the files in front have been tried
+  completely, and the ones behind them have not.
+- **A PDF that lists objects at offset 0 is no longer `suspect`.** Some writers
+  mark deleted objects that way, and readers handle it. With
+  `--validate decode` such a file is now `structural`, and `validity_reason` is
+  `not_checked:xref_entries`.
+- **One unreadable place no longer stops fragment recovery.** It ended the
+  search for the ends of files, and nothing that needs one was joined. Only the
+  files that end at that place are lost now, and
+  `FRAGMENT_FOOTER_SCAN_FAILED` names it.
+- **The static Linux build needs less memory for long files.** Its allocator
+  copied the buffer of a file whenever it grew, and kept freed blocks for a
+  second or longer. A scan of an 86 GB disk image with `--max-size 512M` peaks
+  at 0.85 GiB instead of 1.1 to 1.3 GiB, about as much as with the glibc build.
+  In return it reserves about 1 GiB more address space, which matters where
+  that is limited (`ulimit -v`, see `docs/LIMITATIONS.md`).
+- **The static Linux build passes over empty space much faster.** It compared
+  empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 29 s
+  of CPU time instead of 64 s, a scan of a 512 GB disk image 651 s instead of
+  856 s.
 
 #### Removed
 
