@@ -5547,6 +5547,9 @@ Task: owner: merge the branch into `main` and push it, with CI green.
 Done: the first push failed in two tests; no program code changed for them.
 The baseline of the 10,000 mutated PDFs (an ignored test, outside the gate)
 had not followed D-798: 47 of them have white space where `startxref` points,
-and nothing else differs.
-Tests: regress_pdf_linear pdf_corpus_and_10000_mutations_*.
+and nothing else differs. The timing test of H-55 took the faster of two opens
+and failed once on macOS: the open takes half as long since D-803, so the tests
+beside it weigh twice as much. It takes the fastest of five or more now.
+Tests: regress_pdf_linear pdf_corpus_and_10000_mutations_*; e01_hostile
+h55_hostile_open_is_not_quadratic.
 ```

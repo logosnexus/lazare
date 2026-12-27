@@ -76,29 +76,37 @@ fn tmp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn best_open(path: &Path) -> Duration {
-    let mut best = Duration::MAX;
-    for _ in 0..2 {
-        let started = Instant::now();
-        let image = E01Image::open(path).expect("open hostile E01");
-        assert!(image.len() > 0, "the fixture declares media sectors");
-        best = best.min(started.elapsed());
-    }
-    best
+fn time_open(path: &Path) -> Duration {
+    let started = Instant::now();
+    let image = E01Image::open(path).expect("open hostile E01");
+    assert!(image.len() > 0, "the fixture declares media sectors");
+    started.elapsed()
 }
 
 /// H-55 red test: with 4x the chunks and 4x the sections the linear scan costs
 /// 16x; after `partition_point` it stays near 4x. Pre-H-55 this reports a
 /// ratio around 16 and fails the 6x limit.
+///
+/// The other tests of this file run at the same time, and they can only slow an
+/// open down. So the fastest open of each file counts, and a ratio over the
+/// limit is measured again until the others are done.
 #[test]
 fn h55_hostile_open_is_not_quadratic() {
     let dir = tmp_dir("ratio");
     let small = hostile_e01(&dir, "small.E01", 20_000, 2_000);
     let large = hostile_e01(&dir, "large.E01", 80_000, 8_000);
-    let t_small = best_open(&small);
-    let t_large = best_open(&large);
-    let ratio = t_large.as_secs_f64() / t_small.as_secs_f64().max(0.001);
-    eprintln!("H-55 hostile open: small {t_small:?}, large {t_large:?}, ratio {ratio:.2}");
+    let (mut t_small, mut t_large) = (Duration::MAX, Duration::MAX);
+    let (mut ratio, mut rounds) = (f64::INFINITY, 0);
+    let started = Instant::now();
+    while rounds < 5 || (ratio > 6.0 && started.elapsed() < Duration::from_secs(10)) {
+        t_small = t_small.min(time_open(&small));
+        t_large = t_large.min(time_open(&large));
+        ratio = t_large.as_secs_f64() / t_small.as_secs_f64().max(0.001);
+        rounds += 1;
+    }
+    eprintln!(
+        "H-55 hostile open: small {t_small:?}, large {t_large:?}, ratio {ratio:.2} after {rounds} rounds"
+    );
     assert!(
         ratio <= 6.0,
         "hostile E01 open is not linear: {t_small:?} -> {t_large:?} (ratio {ratio:.2})"
