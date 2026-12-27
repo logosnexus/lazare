@@ -23,6 +23,19 @@ pub fn sha256_hex_with_suffix(data: &[u8], suffix: &[u8]) -> String {
     hex(&h.finalize())
 }
 
+/// D-819: true when every byte of `data` is `byte`.
+///
+/// Meant for whole pages and clusters. A comparison of two slices is a call to
+/// `memcmp` of the C library, and the one in the static Linux builds looks at
+/// one byte at a time; this loop is compiled to vector instructions.
+pub fn is_filled_with(data: &[u8], byte: u8) -> bool {
+    let (blocks, rest) = data.as_chunks::<64>();
+    blocks
+        .iter()
+        .all(|block| block.iter().fold(0, |diff, &b| diff | (b ^ byte)) == 0)
+        && rest.iter().all(|&b| b == byte)
+}
+
 /// H-58: create a new private temporary file next to `path`.
 ///
 /// `create_new` is `O_CREAT | O_EXCL`, so an existing entry — including a
@@ -674,6 +687,24 @@ mod tests {
         create_dir_beneath(base.path(), &plain).unwrap();
         assert!(plain.is_dir());
         create_dir_beneath(base.path(), &plain).unwrap();
+    }
+
+    /// D-819: one other byte anywhere is seen, in whole blocks and behind them.
+    #[test]
+    fn d819_is_filled_with_sees_every_byte() {
+        for byte in [0u8, 0x5A, 0xFF] {
+            for len in [0usize, 1, 63, 64, 65, 200] {
+                let mut data = vec![byte; len];
+                assert!(is_filled_with(&data, byte), "{len} x {byte:#x}");
+                for at in 0..len {
+                    for other in [byte ^ 1, byte ^ 0x80, !byte] {
+                        data[at] = other;
+                        assert!(!is_filled_with(&data, byte), "{at} of {len}: {other:#x}");
+                    }
+                    data[at] = byte;
+                }
+            }
+        }
     }
 
     fn ext(offset: u64, len: u64) -> Extent {

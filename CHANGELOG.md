@@ -69,6 +69,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was written, which took more than 5 KiB per file on top of `--max-memory`. A
   raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
   instead of 1.3 GiB. The text of the report is the same.
+- **The static Linux build passes over empty space much faster.** It compared
+  empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 28 s
+  of CPU time in a trial build instead of 69 s, a scan of a 512 GB disk image
+  558 s instead of 856 s.
 - **A scan of very many files needs less memory.** The records of the carved
   files were held twice after the carve. A scan of 492,576 files, the most that
   the default `--max-memory` allows, peaks at 1.2 instead of 1.5 GiB.

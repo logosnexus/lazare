@@ -10592,3 +10592,18 @@ better choice.
 Dropping the buffer and reading its start again, the path under contention,
 would also hold one block at a time. It was not used because it reads and, for
 E01, decompresses the same bytes again at every step.
+
+## D-819. The test for an empty page does not call `memcmp` (2026-12-27)
+
+The discovery pass skips empty 4 KiB pages (D-101). It compared each page with
+a page of zeros. A comparison of two slices is a call to `memcmp` of the C
+library, and the one in the static builds looks at one byte at a time: a
+default scan of a 512 GB disk image took 856 s of CPU time, with the glibc
+binary of the same release 575 s. On two other images the glibc binary was
+given such a `memcmp`: that alone brought it to 92 and 97 % of the CPU time of
+the static one, from 42 and 56 %.
+
+`util::is_filled_with` ORs blocks of 64 bytes together, which the compiler
+turns into vector instructions, and calls no library. The index-guided ZIP
+search tested for filler by comparing a cluster with itself shifted by one
+byte, for the same supposed speed. It uses the same function now.

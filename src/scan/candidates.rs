@@ -525,10 +525,9 @@ pub(super) struct HeaderWalker {
 impl HeaderWalker {
     pub(super) fn new(buf: &[u8]) -> Self {
         const PAGE: usize = 4096;
-        const ZERO_PAGE: [u8; PAGE] = [0; PAGE];
         let is_zero = |start: usize, end: usize| {
             buf.get(start..end)
-                .is_some_and(|p| ZERO_PAGE.get(..p.len()) == Some(p))
+                .is_some_and(|page| crate::util::is_filled_with(page, 0))
         };
         let mut runs = Vec::new();
         let mut page = 0usize;

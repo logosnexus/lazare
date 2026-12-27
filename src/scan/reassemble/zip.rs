@@ -237,10 +237,10 @@ impl Splice<'_, '_, '_> {
         // Deflate output of any real encoder never holds this many equal
         // bytes in a row; filler (a zeroed gap) would inflate as one literal
         // repeated and hide where the data ends.
-        // Compared as two overlapping slices, which is a fast memcmp: free
-        // space is mostly zeroed clusters.
-        self.hit_filler =
-            input.len() >= FILLER_RUN && input.get(1..) == input.get(..input.len() - 1);
+        self.hit_filler = input.len() >= FILLER_RUN
+            && input
+                .first()
+                .is_some_and(|&byte| crate::util::is_filled_with(input, byte));
         if self.hit_filler {
             return Some(false);
         }
