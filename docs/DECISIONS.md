@@ -10570,24 +10570,24 @@ refused leaves the old path.
 
 The room has a price: address space. Under a limit on that (`ulimit -v`) a
 later allocation can fail, which ends the process without a report. Measured
-with ten archives of 25 to 300 MiB, 4 threads and `--max-size 512M`:
+with ten archives of 25 to 300 MiB, 4 threads and `--max-size 512M`. The static
+binary "after" comes from a dry run of the release workflow:
 
 | build | address space without a limit (MiB) | runs that finish, by limit (MiB) |
 |---|---:|---|
-| static 0.1.0 | 2,067 | 3,000: 5 of 5; 2,500: 0 of 1 |
-| static, after (trial build) | 3,512 to 3,563 | 3,500: 1 of 1; 3,000: 1 of 6 |
-| glibc 0.1.0 | 1,301 and 1,685 | 2,000: 2 of 2; 1,500: 2 of 2 |
+| static, eddbdf5 | 2,067 | 2,750: 3 of 3; 2,500: 3 of 4; 2,250: 2 of 2 |
+| static, after | 3,142 to 3,176 | 3,000: 3 of 3; 2,750: 0 of 3; 2,500: 1 of 3 |
+| glibc, eddbdf5 | 1,301 and 1,685 | 2,000: 2 of 2; 1,500: 2 of 2 |
 | glibc with a room (first version) | 2,453 | 2,000: 0 of 1; 1,500: 0 of 1 |
 | glibc, after | 1,429 | 2,000: 1 of 1; 1,500: 1 of 1 |
 
-A trial build of the old source took 2,455 to 3,479 MiB, so a part of the
-difference may come from the trial build. The kernel also counts the room as
-used under strict overcommit (`vm.overcommit_memory=2`); that was not measured.
+The kernel also counts the room as used under strict overcommit
+(`vm.overcommit_memory=2`); that was not measured.
 
 So only the static builds take the room; glibc has nothing to gain from it. For
-them, 0.6 GiB less memory on this image is worth more than up to 1.5 GiB of
-address space, which is rarely limited. Where it is, the glibc build is the
-better choice.
+them, 0.7 GiB less memory on this image is worth more than 1.1 GiB of address
+space, which is rarely limited. Where it is, the glibc build is the better
+choice.
 
 Dropping the buffer and reading its start again, the path under contention,
 would also hold one block at a time. It was not used because it reads and, for
@@ -10606,7 +10606,8 @@ the static one, from 42 and 56 %.
 `util::is_filled_with` ORs blocks of 64 bytes together, which the compiler
 turns into vector instructions, and calls no library. The index-guided ZIP
 search tested for filler by comparing a cluster with itself shifted by one
-byte, for the same supposed speed. It uses the same function now.
+byte, for the same supposed speed. It uses the same function now. Section 14 of
+`docs/PERFORMANCE.md` has the figures of the finished binaries.
 
 ## D-820. mimalloc gives large blocks back at once (2026-12-27)
 
@@ -10634,8 +10635,8 @@ MiB instead of 16, the scan took 14 % more CPU time.
 A setting that reaches the binary through an environment variable of the build
 can get lost without a trace. CI and the release workflow therefore ask the
 finished binary for it, and measure the memory of a scan that finds a long file
-(`scripts/long_file_memory.py`): 241 MiB with both changes, 476 MiB with the
-published binary, limit 288 MiB.
+(`scripts/long_file_memory.py`): 239 MiB with both changes, 476 MiB with the
+binary of eddbdf5, limit 288 MiB.
 
 ## D-821. Release binaries are compiled without a cache (2026-12-27)
 
@@ -10647,3 +10648,19 @@ about the run that filled the cache, and two builds of one commit differ.
 
 The jobs of `release.yml` now compile everything themselves. The other
 workflows keep the cache.
+
+## D-822. 0.1.0 is published a third time (2026-12-27)
+
+The static Linux binaries of the second 0.1.0 (eddbdf5) needed too much memory
+and time (D-818 to D-820). `CONTRIBUTING.md` says not to reuse a published tag,
+so the fix would be 0.1.1. The owner decided to remove the release and its tag
+and to publish 0.1.0 again, as for the second build (first build: 967c546).
+
+- Three builds print `lazare 0.1.0`. `tool_info.commit` in the JSON report tells
+  them apart; `docs/INSTALL.md` and the changelog say so.
+- All checksums change. `apt` and `dnf` see no newer version, so an installed
+  package has to be reinstalled.
+- The unreleased changes move into the 0.1.0 section of `CHANGELOG.md`. The
+  workflow takes the release notes from there, and the notes of the second build
+  had to be completed by hand.
+- The rule in `CONTRIBUTING.md` stays for every later version.

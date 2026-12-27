@@ -34,6 +34,17 @@ and uses the system allocator. Both write the same files. All Linux release
 builds use runtime CPU feature detection and are not compiled with
 `-C target-cpu=native`.
 
+Take the gnu archive (with the installer: `LAZARE_LIBC=gnu`) where address space
+is limited (`ulimit -v`): for long files the static binary reserves more of it
+than it uses ([limits](LIMITATIONS.md#resources)).
+
+**0.1.0 was published three times.** All three builds print `lazare 0.1.0`; the
+JSON report of a scan names the commit in `tool_info.commit`. Replace a build of
+commit `967c546` or `eddbdf5`: its static binary needs more memory for long
+files and more time for empty space. A scan of an 86 GB disk image with
+`--max-size 512M` took up to 1.3 GiB and 64 s of CPU time with that of
+`eddbdf5`, and takes 0.85 GiB and 29 s with the current one.
+
 Both Linux packages carry the static x86_64 musl binary. The repository does
 not commit prebuilt binaries; the release assets are the only
 binaries the project publishes.
@@ -163,6 +174,9 @@ lazare --version
 # lazare 0.1.0
 ```
 
+If an older build of 0.1.0 is installed, `apt` sees no newer version; use
+`sudo apt install --reinstall "./$deb"`.
+
 The package installs `/usr/bin/lazare` plus the README and copyright under
 `/usr/share/doc/lazare/`. Its binary is static and declares no runtime
 dependencies.
@@ -182,6 +196,9 @@ sudo dnf install "./$rpm"
 lazare --version
 # lazare 0.1.0
 ```
+
+If an older build of 0.1.0 is installed, `dnf` sees no newer version; use
+`sudo dnf reinstall "./$rpm"`.
 
 The package installs `/usr/bin/lazare`, the README under
 `/usr/share/doc/lazare/` and the licence under `/usr/share/licenses/lazare/`.

@@ -6,13 +6,41 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
+## [0.1.0] — 2026-12-27
+
+First public version, *Lazare, veni foras*.
+
+**This is the third build of 0.1.0.** It replaces those of 2026-12-24 (commit
+`967c546`) and of 2026-12-27 (commit `eddbdf5`), so all archives and packages
+have new checksums. `lazare --version` prints `0.1.0` for all three;
+`tool_info.commit` in the JSON report names the commit. `apt` and `dnf` do not
+see a newer version, so reinstall the package (see `docs/INSTALL.md`).
+
+### Changes since the second build
+
+- **The static Linux build needs less memory for long files.** Its allocator
+  copied the buffer of a file whenever it grew, and kept freed blocks for a
+  second or longer. A scan of an 86 GB disk image with `--max-size 512M` peaked
+  at 1.1 to 1.3 GiB and now needs 0.85 GiB, about as much as with the glibc
+  build. In return it reserves about 1 GiB more address space, which matters
+  where that is limited (`ulimit -v`, see `docs/LIMITATIONS.md`).
+- **The static Linux build passes over empty space much faster.** It compared
+  empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 29 s
+  of CPU time instead of 64 s, a scan of a 512 GB disk image 651 s instead of
+  856 s.
+- **Release binaries are compiled without a cache.** The workflow reused
+  dependencies that an earlier run had compiled from the same locked sources.
+  The provenance attestation said nothing about that run.
+
+### Changes since the first build
+
+#### Added
 
 - **`nested_in` in the JSON report.** For a file written although it lies
   inside a larger complete one (the note `NESTED_KEPT`, or `--keep-nested`),
   the field now holds the sequence number of that file. It was always `null`.
 
-### Fixed
+#### Fixed
 
 - **ZIP archives of many streamed entries are carved again.** An intact
   archive whose entries store their sizes after the data (common for JAR
@@ -69,19 +97,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was written, which took more than 5 KiB per file on top of `--max-memory`. A
   raw scan of a 512 GB disk image that writes 122,292 files peaks at 644 MiB
   instead of 1.3 GiB. The text of the report is the same.
-- **The static Linux build needs less memory for long files.** Its allocator
-  copied the buffer of a file whenever it grew, and kept freed blocks for a
-  second or longer. A scan of an 86 GB disk image with `--max-size 512M` peaked
-  at 1.1 to 1.3 GiB. A trial build with the same allocator now needs 0.85 GiB,
-  as much as the glibc build. In return it reserves more address space, which
-  matters where that is limited (`ulimit -v`, see `docs/LIMITATIONS.md`).
-- **The static Linux build passes over empty space much faster.** It compared
-  empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 28 s
-  of CPU time in a trial build instead of 69 s, a scan of a 512 GB disk image
-  558 s instead of 856 s.
-- **Release binaries are compiled without a cache.** The workflow reused
-  dependencies that an earlier run had compiled from the same locked sources.
-  The provenance attestation said nothing about that run.
 - **A scan of very many files needs less memory.** The records of the carved
   files were held twice after the carve. A scan of 492,576 files, the most that
   the default `--max-memory` allows, peaks at 1.2 instead of 1.5 GiB.
@@ -146,7 +161,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files that end at that place are lost now, and
   `FRAGMENT_FOOTER_SCAN_FAILED` names it.
 
-### Behavior changes
+#### Behavior changes
 
 - **`--fragment-time-limit` is 5 minutes by default, not 5 seconds.** Fragment
   recovery now ends at `--fragment-max-candidates`, so it finds the same files
@@ -188,10 +203,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `startxref` points at white space before the cross-reference table
   (`not_checked:startxref_target`). The bytes written are the same, but
   `--verified-only` leaves these files out.
-
-## [0.1.0] — 2026-12-23
-
-First public version, *Lazare, veni foras*.
 
 ### Added
 

@@ -271,12 +271,12 @@ behind it where one exists.
   `--max-validator-memory`), the list of written files for the reports (a
   little over 1 KiB per file), thread stacks and allocator overhead. The
   static Linux builds keep freed blocks of up to 16 MiB for a second or longer.
-  The static binary of 0.1.0 keeps larger ones too, and needed up to 1 GiB more
-  than the glibc one with a raised `--max-size`
-  ([installation](INSTALL.md#1-choose-a-package)). Later static builds reserve
-  address space up to `--max-size` in each thread that reads a file over 16
-  MiB. Where address space is limited (`ulimit -v`, strict overcommit), such a
-  scan can end with an allocation error; take the glibc build there.
+  They also reserve address space up to `--max-size` in each thread that reads a
+  file over 16 MiB. Where address space is limited (`ulimit -v`, strict
+  overcommit), such a scan can end with an allocation error; take the glibc
+  build there. The static binaries of the first two builds of 0.1.0 needed up to
+  1 GiB more memory than the glibc one with a raised `--max-size`
+  ([installation](INSTALL.md#1-choose-a-package)).
   Detection reads at most a quarter of `--max-memory` at a time
   (an exFAT allocation bitmap or directory counts as one read, however many
   runs of clusters it spans) and keeps at most a quarter for free-run maps and FAT tables, so a very

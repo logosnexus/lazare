@@ -487,41 +487,39 @@ evidence is taken on ext4. Completed runs keep
 
 ## 14. D-818 to D-820: memory and speed of the static Linux builds (2026-12-27)
 
-The static builds use mimalloc and the C library musl. The published static
-binary of 0.1.0 needed more memory and more CPU time than the glibc one, for
-three reasons: the allocator copies a growing carve buffer (D-818), it keeps
+The static builds use mimalloc and the C library musl. The static binary of the
+second 0.1.0 (eddbdf5) needed more memory and more CPU time than the glibc one,
+for three reasons: the allocator copies a growing carve buffer (D-818), it keeps
 freed blocks for a while (D-820), and musl compares memory byte by byte (D-819).
 
-The development host cannot build for musl, so "before" and "after" are trial
-builds for glibc with mimalloc as the allocator and a byte-wise `memcmp` loaded
-with `LD_PRELOAD`. "Before" behaves like the published static binary: 1,147
-against 1,146 MiB on the image of one long file. The memory column holds runs of
-both. For the 86 and 512 GB disks, "before" is the published static binary
-itself (14 and 2 runs). Every run wrote the same files as the published
-binaries.
+"Before" and "glibc" are the published binaries of eddbdf5. "After" is the
+static binary that a dry run of the release workflow built from the changed
+source (e46770d). Every run of an image wrote the same files.
 
 Peak memory in MiB, median (range), 4 threads:
 
-| image | options | runs | before | after | glibc 0.1.0 |
+| image | options | runs | before | after | glibc |
 |---|---|---:|---:|---:|---:|
-| one ZIP of 568 MiB | raw, `--max-size 600M` | 13, 6, 13 | 1,147 (1,145-1,405) | 662 (661-662) | 622 (622-627) |
-| ten ZIPs of 25 to 300 MiB | raw, `--max-size 512M` | 10, 12, 7 | 1,556 (1,449-1,688) | 960 (837-1,012) | 926 (918-946) |
-| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 14, 7, 14 | 1,226 (1,111-1,369) | 863 (832-876) | 854 (848-859) |
+| one ZIP of 568 MiB | raw, `--max-size 600M` | 7, 3, 13 | 1,146 (1,144-1,404) | 662 (662-662) | 622 (622-627) |
+| ten ZIPs of 25 to 300 MiB | raw, `--max-size 512M` | 5, 4, 7 | 1,653 (1,545-1,664) | 919 (874-996) | 926 (918-946) |
+| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 18, 4, 18 | 1,213 (1,111-1,369) | 872 (864-876) | 853 (843-859) |
+| 24,225 small files | raw | 3 | 132 (127-134) | 124 (120-127) | 75 (75-78) |
 
 CPU time in seconds, median, 4 threads:
 
-| image | options | runs | before | after | glibc 0.1.0 |
+| image | options | runs | before | after | glibc |
 |---|---|---:|---:|---:|---:|
-| 1 GiB, half of it empty | raw | 10 | 0.92 | 0.46 | 0.47 |
-| 4 GB exFAT card (E01) | raw | 4 | 6.88 | 4.88 | 5.03 |
-| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 14, 3, 3 | 69.0 | 27.2 | 25.7 |
-| 512 GB disk (E01) | default, cold cache | 1 | 856 | 558 | 575 |
+| 1 GiB, half of it empty | raw | 5 | 0.93 | 0.57 | 0.55 |
+| 4 GB exFAT card (E01) | raw | 4 | 7.34 | 5.55 | 5.07 |
+| 86 GB disk (VMDK) | `--max-size 512M`, metadata, fragments | 4 | 63.8 | 28.9 | 28.2 |
+| 512 GB disk (E01) | default, cold cache | 2, 1, 2 | 856 | 651 | 575 |
 
-The host changes its speed between sessions. In the session of the 69.0 s, the
-glibc binary took 29.3 s on the same image.
+The first three rows are interleaved runs of one session. The runs of the 512
+GB disk were hours apart, and the speed of the host changes: "before" took 267
+and 276 s of wall time, "after" 206 s, glibc 214 and 225 s. On the two E01
+images the static build still needs 9 and 13 % more CPU time than the glibc one;
+the reason was not looked into.
 
-An image of 24,225 small files gains nothing: 134 MiB against 128 before, and
-the same CPU time. The real static binary is measured by
-`scripts/long_file_memory.py` in CI and in the release workflow. The glibc
-build of the changed source needs as much memory and CPU time as the released
-one.
+The glibc build of the changed source needs as much memory and CPU time as the
+one before it. `scripts/long_file_memory.py` keeps watch over the memory in CI
+and in the release workflow.

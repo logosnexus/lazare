@@ -5553,3 +5553,23 @@ beside it weigh twice as much. It takes the fastest of five or more now.
 Tests: regress_pdf_linear pdf_corpus_and_10000_mutations_*; e01_hostile
 h55_hostile_open_is_not_quadratic.
 ```
+
+### Findings of the third benchmark — D-818 to D-822 (2026-12-27, branch `fix/musl-memory-speed`)
+
+```text
+Task: owner: fix the findings of the benchmark of the published 0.1.0
+(eddbdf5), one commit per fix; then push, merge and publish 0.1.0 again.
+Done: D-818 in the static builds a carve buffer past 16 MiB takes its room
+once, so the allocator, which copies, does not hold it twice; D-819 the test
+for an empty page calls no library, so the static builds are as fast as the
+glibc one; D-820 mimalloc gives blocks over 16 MiB back at once, set in
+.cargo/config.toml and checked in the finished binary; D-821 the release jobs
+restore no Cargo cache; D-822 0.1.0 is published a third time, and the changelog
+folds the unreleased changes into it.
+Measured first with a glibc build that uses mimalloc and a byte-wise memcmp,
+because the musl target is not installed on the development host, then with the
+static binary of a dry run of the release workflow (docs/PERFORMANCE.md,
+section 14). CI, fuzz and the ignored tests were green on the four code commits.
+Tests: carve::room_tests d818_*; util d819_*; test_tooling d818_*, d820_*,
+d821_*; scripts/long_file_memory.py in CI and in the release workflow.
+```
