@@ -325,10 +325,12 @@ fn pdf_corpus_and_10000_mutations_match_the_pre_fix_baseline() {
     // that shape (stray page text, then a copied footer). Refreshed again
     // (D-268) after D-229 stopped reading keys inside strings: mutations 6262
     // and 9042 put the trailer's `/Root` inside an unterminated hex or literal
-    // string. Every other line is unchanged from the H-44 baseline.
+    // string. Refreshed a third time after D-798: 47 mutations put white space
+    // where `startxref` points, so their check `startxref_target` is open and a
+    // note says why. Every other line is unchanged from the H-44 baseline.
     assert_eq!(
         sha256_hex(analysis_text(true).as_bytes()),
-        "6d3976c629dc373b0f8c0f168f7b34044a5d6b8c8d9ffea749c6107585006577"
+        "62167f5446d13141cf24259233815fd4f2a52fa9f201454838deb07a9dbd5ea5"
     );
 }
 

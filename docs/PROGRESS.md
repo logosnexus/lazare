@@ -5539,3 +5539,14 @@ are held once, so a scan that fills the limit stays near `--max-memory`.
 Tests: report_rows d814_*; pdf_validate and work_budgets d815_*; pdf_validate
 d816_*; publish_tests d817_*.
 ```
+
+### CI of the branch — D-798, H-55 (2026-12-26, branch `fix/production-phase-1`)
+
+```text
+Task: owner: merge the branch into `main` and push it, with CI green.
+Done: the first push failed in two tests; no program code changed for them.
+The baseline of the 10,000 mutated PDFs (an ignored test, outside the gate)
+had not followed D-798: 47 of them have white space where `startxref` points,
+and nothing else differs.
+Tests: regress_pdf_linear pdf_corpus_and_10000_mutations_*.
+```
