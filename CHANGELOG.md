@@ -79,6 +79,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 28 s
   of CPU time in a trial build instead of 69 s, a scan of a 512 GB disk image
   558 s instead of 856 s.
+- **Release binaries are compiled without a cache.** The workflow reused
+  dependencies that an earlier run had compiled from the same locked sources.
+  The provenance attestation said nothing about that run.
 - **A scan of very many files needs less memory.** The records of the carved
   files were held twice after the carve. A scan of 492,576 files, the most that
   the default `--max-memory` allows, peaks at 1.2 instead of 1.5 GiB.

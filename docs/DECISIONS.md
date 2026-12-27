@@ -10636,3 +10636,14 @@ can get lost without a trace. CI and the release workflow therefore ask the
 finished binary for it, and measure the memory of a scan that finds a long file
 (`scripts/long_file_memory.py`): 241 MiB with both changes, 476 MiB with the
 published binary, limit 288 MiB.
+
+## D-821. Release binaries are compiled without a cache (2026-12-27)
+
+The release workflow restored the Cargo cache. The second 0.1.0 release
+therefore holds dependencies that an earlier run of the workflow had compiled,
+three days before. Their sources were the ones in `Cargo.lock`, and Lazare's
+own code was compiled in the run. But the provenance attestation says nothing
+about the run that filled the cache, and two builds of one commit differ.
+
+The jobs of `release.yml` now compile everything themselves. The other
+workflows keep the cache.

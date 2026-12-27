@@ -778,6 +778,21 @@ class MkntfsTestsTest(unittest.TestCase):
         self.assertNotRegex(metadata, r'#\[ignore = "[^"]*mkntfs')
 
 
+class ReleaseBuildTest(unittest.TestCase):
+    """D-821: a published binary is compiled whole in the run that attests it."""
+
+    def test_d821_release_jobs_restore_no_cache(self) -> None:
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        steps = re.split(r"^      - ", workflow, flags=re.M)
+        setups = [step for step in steps if "./.github/actions/setup-rust" in step]
+        self.assertGreaterEqual(len(setups), 2)
+        for step in setups:
+            self.assertRegex(step, r'\n          cache: "false"\n')
+        self.assertNotRegex(workflow, r"uses:\s*(actions/cache|Swatinem/rust-cache)\b")
+        action = (ROOT / ".github/actions/setup-rust/action.yml").read_text()
+        self.assertRegex(action, r"- if: inputs\.cache != 'false'\n      uses: Swatinem/rust-cache@")
+
+
 class StaticBuildTest(unittest.TestCase):
     """D-818 and D-820: the memory of the static Linux builds."""
 

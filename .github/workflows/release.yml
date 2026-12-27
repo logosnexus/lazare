@@ -148,7 +148,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
-          cache-key: release-${{ matrix.target }}
+          cache: "false"
       - name: Install Zig and cargo-zigbuild
         if: matrix.build == 'zigbuild'
         shell: bash
@@ -413,7 +413,7 @@ jobs:
           merge-multiple: true
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: sbom
+          cache: "false"
       - name: Write SBOM
         # D-147: ship the SPDX SBOM with the release so users can audit the
         # dependency tree of the binaries they download.
