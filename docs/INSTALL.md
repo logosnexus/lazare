@@ -286,10 +286,11 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
 ```
 
 The musl build uses `mimalloc`; the glibc and Windows builds use the platform
-allocator. `.cargo/config.toml` holds a setting that makes `mimalloc` give
-large blocks back to the system at once. Cargo reads it when it builds inside
-the repository, but not for `cargo install --git`: a static binary built that
-way works, but needs more memory for long files.
+allocator. `.cargo/config.toml` holds two settings: `mimalloc` gives large
+blocks back to the system at once, and reserves no extra address space for a
+block that grows. Cargo reads them when it builds inside the repository, but not
+for `cargo install --git`: a static binary built that way works, but needs more
+memory and address space for long files.
 
 ### Development and test prerequisites
 

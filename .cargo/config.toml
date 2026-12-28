@@ -1,13 +1,18 @@
-# D-820: a setting for mimalloc, the allocator of the static Linux builds.
+# D-820, D-823: settings for mimalloc, the allocator of the static Linux builds.
 #
-# mimalloc keeps a freed block for a second or longer, in case it is wanted
-# again. The buffers of long files made a scan hold more than twice the memory
-# that it had in use. Blocks over 16 MiB (the value is in KiB) now go back to
-# the system at once, as with glibc.
+# ARENA_MAX_OBJECT_SIZE: mimalloc keeps a freed block for a second or longer, in
+# case it is wanted again. The buffers of long files made a scan hold more than
+# twice the memory that it had in use. Blocks over 16 MiB (the value is in KiB)
+# now go back to the system at once, as with glibc.
 #
-# The setting is compiled in: the function that changes it at run time needs
-# `unsafe`, which this crate forbids. CI and the release workflow check that it
-# has reached the binary.
+# REMAP_THRESHOLD: from 32 MiB on, mimalloc would reserve address space for twice
+# the size of a block that grows. The buffer of a long file already takes the
+# room for the longest one, so a scan would reserve that room twice. 0 turns it
+# off.
+#
+# The settings are compiled in: the function that changes them at run time needs
+# `unsafe`, which this crate forbids. CI and the release workflow check that they
+# have reached the binary.
 [env]
-CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=16384"
-CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=16384"
+CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=16384 -DMI_DEFAULT_REMAP_THRESHOLD=0"
+CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=16384 -DMI_DEFAULT_REMAP_THRESHOLD=0"
