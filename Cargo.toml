@@ -193,7 +193,7 @@ rustix = { version = "1", features = ["fs"] }
 # and purged from history by D-148). Use mimalloc only for musl release
 # binaries; the glibc and Windows builds keep the platform allocator.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 [dev-dependencies]
 proptest = "1.11.0"
