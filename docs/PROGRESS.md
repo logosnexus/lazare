@@ -5587,3 +5587,19 @@ Measured with static binaries of dry runs of the release workflow.
 Tests: test_tooling d820_d823_*; scripts/long_file_memory.py in CI and in the
 release workflow.
 ```
+
+### Two CI checks that failed at random — D-824 (2026-12-27, branch `fix/flaky-ci-checks`)
+
+```text
+Task: owner: fix the two CI checks that fail now and then.
+Done: tests/work_budgets.rs gives the slow scan one second instead of 50 ms, and
+its source 25 ms for each read instead of 2 ms. scripts/perf_gate_o.py prints
+the wall ratio of the self-check in CI instead of failing on it, as D-147 says.
+Evidence: both failures were made to happen again on a developer machine (busy
+processor core; busy disk). Old budget test 17 of 30 runs failed, new one 0 of
+30. The gate with a slowed second half: exit 1 before; now exit 0 with
+LAZARE_TIMING_ADVISORY=1 and exit 1 without it; exit 1 with it if the output
+differs.
+Tests: work_budgets time_budget_reports_only_finished_scan_bytes; test_tooling
+d824_*.
+```

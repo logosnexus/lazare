@@ -46,6 +46,10 @@ is advisory in CI and hard only with
 by ≈ 20 % between sessions on one machine, so seconds are never compared across
 sessions and never committed as thresholds.
 
+The self-check times the same binary twice. A ratio outside 0.5 to 2.0 fails a
+local run; CI only prints it (`LAZARE_TIMING_ADVISORY=1`, D-147, D-824), because
+it shows how busy the disk is.
+
 ## 3. Scenarios
 
 Run by `scripts/perf_gate_o.py`:

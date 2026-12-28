@@ -349,6 +349,20 @@ class PerfGateOTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(notes, [])
 
+    def test_d824_shared_runners_report_the_self_check_wall_ratio(self) -> None:
+        fast, slow = {"wall_median_s": 0.02}, {"wall_median_s": 0.09}
+        for setting, gates in (("", True), ("1", False)):
+            for first, second, ratio in ((fast, slow, "4.50"), (slow, fast, "0.22")):
+                failures: list[str] = []
+                output = io.StringIO()
+                with mock.patch.dict(os.environ, {"LAZARE_TIMING_ADVISORY": setting}):
+                    with contextlib.redirect_stdout(output):
+                        perf_gate_o.self_check_wall(first, second, failures)
+                        perf_gate_o.self_check_wall(fast, fast, failures)
+                message = f"self-check: wall ratio {ratio} outside 0.5..2.0"
+                self.assertEqual(failures, [message] if gates else [])
+                self.assertEqual(output.getvalue(), "" if gates else f"ADVISORY timing: {message}\n")
+
     def test_d671_self_check_fails_when_a_count_is_missing(self) -> None:
         cases = [
             # (first, second, require_counter, failures expected)

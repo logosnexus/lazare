@@ -198,6 +198,27 @@ def self_check_reads(first, second, require, failures):
     return same
 
 
+def self_check_wall(first, second, failures):
+    """Compare the self-check's two wall times; return their ratio.
+
+    D-824: both sides are the same binary, and a scan ends by waiting for the
+    disk, so the ratio shows how busy the machine is. As with the other wall
+    ratios (D-147), it is printed and passes with LAZARE_TIMING_ADVISORY=1,
+    which CI sets. Digest and read bytes always gate.
+    """
+    before, after = first.get("wall_median_s"), second.get("wall_median_s")
+    if not before or not after:
+        return None
+    ratio = after / before
+    if not 0.5 <= ratio <= 2.0:
+        message = f"self-check: wall ratio {ratio:.2f} outside 0.5..2.0"
+        if os.environ.get("LAZARE_TIMING_ADVISORY") == "1":
+            print(f"ADVISORY timing: {message}", flush=True)
+        else:
+            failures.append(message)
+    return ratio
+
+
 def counter_unavailable(name, result, require, failures, notes):
     """A read counter that did not run: a failure under --require-counter."""
     message = f"{name}: read counter SKIP ({result.get('reason')})"
@@ -482,11 +503,7 @@ def main() -> int:
     check_vmhwm("O-SYNTH", synth, st["max_vmhwm_mib"], failures, notes)
     if a.self_check:
         self_test_digest()
-        wall_ratio = None
-        if synth2.get("wall_median_s") and synth.get("wall_median_s"):
-            wall_ratio = synth2["wall_median_s"] / synth["wall_median_s"]
-            if not 0.5 <= wall_ratio <= 2.0:
-                failures.append(f"self-check: wall ratio {wall_ratio:.2f} outside 0.5..2.0")
+        wall_ratio = self_check_wall(synth, synth2, failures)
         cnt2 = count(a.lazare, fixture, st["size_mib"] * 1024 * 1024, args, fixture_sha)
         # D-562: two missing counts are not "identical"; only measured,
         # equal byte counts are.

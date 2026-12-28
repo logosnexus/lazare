@@ -10678,3 +10678,26 @@ and 866 MiB) and writes the same files.
 Dropping the room of D-818 and leaving the growth to mimalloc was not tried. It
 would still reserve up to twice the size of a long file, and it would tie the
 code to one version of the allocator.
+
+## D-824. Two CI checks no longer depend on the speed of the machine (2026-12-27)
+
+Two checks failed now and then in CI although the program had no fault. Both had
+been adjusted once before, which made the failures rarer and left the cause.
+
+- `time_budget_reports_only_finished_scan_bytes` gave a scan 50 ms and wanted at
+  least one finished chunk. The clock starts before the scan is set up; on a busy
+  machine the setup took longer than that, and nothing was read. The budget is
+  now one second. Each read of the slow source takes at least 25 instead of 2 ms,
+  so the whole image still needs more than three times the budget. With 48 busy
+  loops on the same processor core the old test failed in 17 of 30 runs, the new
+  one in none. It still fails if finished chunks are not counted, or if a stopped
+  scan claims the whole image.
+- `scripts/perf_gate_o.py --self-check` scans with the same binary twice and
+  failed if the median wall times differed by more than a factor of two. A scan
+  ends by waiting for the disk, so the ratio shows what other programs write:
+  beside a program that wrote to the same disk, a scan took 0.5 to 2.3 s instead
+  of 0.07 to 0.09 s, and with `--sync none` it stayed at 0.07 to 0.09 s. D-147
+  says that CI prints wall-clock ratios and does not fail on them; this check did
+  not follow. With `LAZARE_TIMING_ADVISORY=1`, which CI sets, it now prints the
+  ratio and passes. Without the setting it fails as before. The output and the
+  number of bytes read must be equal in both cases.
