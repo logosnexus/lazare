@@ -526,5 +526,5 @@ The changes leave the memory and the CPU time of the glibc build as they were.
 release workflow.
 
 These are figures of mimalloc 0.1.52. With 3.7.3 and the settings of D-820 and
-D-823, the scan of the 86 GB disk peaked at 862 to 873 MiB in five runs, 0.1.52
-in the same session at 854 to 880 MiB.
+D-823, the scan of the 86 GB disk peaked at 858 to 869 MiB in 14 runs; 0.1.52,
+measured again on the same day, at 854 to 888 MiB in 15.

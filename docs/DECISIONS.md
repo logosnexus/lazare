@@ -10658,20 +10658,22 @@ The new version grows a block in another way: from 32 MiB on, it reserves
 address space for twice the new size, so that the block can grow again where it
 is. A long carve buffer already takes the room for the longest file (D-818), so
 a scan reserves that room twice. Ten archives of 25 to 300 MiB, 4 threads,
-`--max-size 512M`, static binaries of the release workflow:
+`--max-size 512M`, static binaries of the release workflow. The last three
+columns count the runs that finish under a limit on the address space
+(`ulimit -v`):
 
-| mimalloc | peak memory, median (range) (MiB) | address space without a limit (MiB) | runs that finish, by limit (MiB) |
-|---|---:|---:|---|
-| 0.1.52 | 936 (854-1,026) | 3,176 | 3,000: 5 of 5; 2,750: 1 of 3 |
-| 3.7.3 as it comes | 921 (760-976) | 5,173 to 5,224 | 3,000: 1 of 5; 2,750: 0 of 3 |
-| 3.7.3 without that room | 899 (832-968) | 3,159 to 3,176 | 3,000: 5 of 5; 2,750: 1 of 3 |
+| mimalloc | peak memory, median (range) (MiB) | address space without a limit (MiB) | 3,000 MiB | 2,750 MiB | 2,500 MiB |
+|---|---:|---:|---:|---:|---:|
+| 0.1.52 | 930 (853-1,057) | 3,176 | 35 of 35 | 2 of 18 | 0 of 18 |
+| 3.7.3 as it comes | 921 (760-976) | 5,173 to 5,224 | 1 of 5 | 0 of 3 | 0 of 3 |
+| 3.7.3 with the setting | 928 (846-980) | 3,159 to 3,176 | 34 of 35 | 9 of 18 | 8 of 18 |
 
 `MI_DEFAULT_REMAP_THRESHOLD=0` turns it off. It stands beside the setting of
 D-820 in `.cargo/config.toml`, and CI and the release workflow ask the finished
-binary for both. For the last row the option came from the environment
-(`MIMALLOC_REMAP_THRESHOLD=0`), which sets the same value. With and without it,
-the scan of an 86 GB disk needed the same memory (867 and 866 MiB) and wrote the
-same files.
+binary for both. At 3,000 MiB one run in 35 still ended early, which 0.1.52 did
+not do; under the lower limits more runs finish than with 0.1.52. The scan of an
+86 GB disk needs the same memory with and without the setting (medians of 865
+and 866 MiB) and writes the same files.
 
 Dropping the room of D-818 and leaving the growth to mimalloc was not tried. It
 would still reserve up to twice the size of a long file, and it would tie the
