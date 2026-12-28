@@ -196,7 +196,7 @@ impl ImageSource for SlowSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(25));
         if offset >= self.len {
             return Ok(0);
         }
@@ -229,11 +229,11 @@ fn time_budget_reports_only_finished_scan_bytes() {
     };
     let mut opts = scan_options(vec![FileType::Jpeg], ScanMode::Raw);
     opts.chunk_size = 64 * 1024;
-    // 50 ms leaves ample room for test startup after the stop clock starts,
-    // so at least one 2 ms read finishes; 128 chunks need 256 ms, so the
-    // scan still stops well short of full coverage. A 1 ms budget could
-    // expire during setup under full-suite load and credit nothing.
-    opts.time_budget = Duration::from_millis(50);
+    // D-824: the clock starts before the scan is set up. On a busy machine the
+    // setup alone can take longer than 50 ms, and then nothing is read. One
+    // second leaves room for it. 128 chunks of at least 25 ms each need 3.2 s,
+    // so the scan still stops well short of full coverage.
+    opts.time_budget = Duration::from_secs(1);
     opts.threads = 1;
     let report = run_scan(&input, &opts, &ScanContext::default()).unwrap();
     assert_code(&report, "TIME_LIMIT");
