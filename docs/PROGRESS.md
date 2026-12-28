@@ -5572,3 +5572,18 @@ section 14). CI, fuzz and the ignored tests were green on the four code commits.
 Tests: carve::room_tests d818_*; util d819_*; test_tooling d818_*, d820_*,
 d821_*; scripts/long_file_memory.py in CI and in the release workflow.
 ```
+
+### mimalloc 3.7.3 in the static builds — D-823 (2026-12-27, branch `dependabot/cargo/mimalloc-3.7.3`)
+
+```text
+Task: owner: measure the memory of the static builds again, then merge the
+dependency updates.
+Done: libc, rustix, toml_edit and taiki-e/install-action moved without a change
+in memory. mimalloc 3.7.3 needs no more memory than 0.1.52 either, but reserved
+5.2 instead of 3.2 GiB of address space on the image of D-818. D-823 turns off
+the cause in .cargo/config.toml, beside the setting of D-820; CI and the release
+workflow check both in the finished binary.
+Measured with static binaries of dry runs of the release workflow.
+Tests: test_tooling d820_d823_*; scripts/long_file_memory.py in CI and in the
+release workflow.
+```

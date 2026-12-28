@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `mimalloc`, the allocator of the static Linux builds, moves from 0.1.52 to
+  3.7.3. Peak memory and the files written stay as they were. The new version
+  would reserve twice the address space for a long file; a build setting turns
+  that off.
+- `libc`, `rustix`, `toml_edit` and the action that installs tools in CI are
+  updated.
+
 ## [0.1.0] — 2026-12-27
 
 First public version, *Lazare, veni foras*.

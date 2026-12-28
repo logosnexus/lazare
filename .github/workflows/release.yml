@@ -247,18 +247,20 @@ jobs:
               "$bin" --version
             fi
           fi
-      - name: Check the allocator setting of the static builds
+      - name: Check the allocator settings of the static builds
         if: endsWith(matrix.target, '-linux-musl')
-        # D-820: .cargo/config.toml hands it to the C compiler.
+        # D-820, D-823: .cargo/config.toml hands them to the C compiler.
         shell: bash
         run: |
           set -euo pipefail
           bin="${{ steps.binary.outputs.path }}"
           options="$(MIMALLOC_VERBOSE=1 ${QEMU_AARCH64:+"$QEMU_AARCH64"} "$bin" --version 2>&1)"
-          grep -F "option 'arena_max_object_size': 16384 KiB" <<< "$options" || {
-            echo "::error::$bin was built without the setting in .cargo/config.toml"
-            exit 1
-          }
+          for want in "option 'arena_max_object_size': 16384 KiB" "option 'remap_threshold': 0 KiB"; do
+            grep -F "$want" <<< "$options" || {
+              echo "::error::$bin was built without a setting of .cargo/config.toml: $want"
+              exit 1
+            }
+          done
       - name: Check the memory of a scan that finds a long file
         if: startsWith(matrix.target, 'x86_64-unknown-linux-')
         shell: bash

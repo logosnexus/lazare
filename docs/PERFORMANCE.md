@@ -524,3 +524,7 @@ the reason was not looked into.
 The changes leave the memory and the CPU time of the glibc build as they were.
 `scripts/long_file_memory.py` keeps watch over the memory in CI and in the
 release workflow.
+
+These are figures of mimalloc 0.1.52. With 3.7.3 and the settings of D-820 and
+D-823, the scan of the 86 GB disk peaked at 858 to 869 MiB in 14 runs; 0.1.52,
+measured again on the same day, at 854 to 888 MiB in 15.

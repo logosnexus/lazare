@@ -794,9 +794,9 @@ class ReleaseBuildTest(unittest.TestCase):
 
 
 class StaticBuildTest(unittest.TestCase):
-    """D-818 and D-820: the memory of the static Linux builds."""
+    """D-818, D-820 and D-823: the memory of the static Linux builds."""
 
-    def test_d820_every_static_target_gets_the_checked_setting(self) -> None:
+    def test_d820_d823_every_static_target_gets_the_checked_settings(self) -> None:
         release = (ROOT / ".github/workflows/release.yml").read_text()
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         config = (ROOT / ".cargo/config.toml").read_text()
@@ -806,10 +806,12 @@ class StaticBuildTest(unittest.TestCase):
         for target in targets:
             with self.subTest(target=target):
                 flags = env["CFLAGS_" + target.replace("-", "_")]
-                kib = re.fullmatch(r"-DMI_DEFAULT_ARENA_MAX_OBJECT_SIZE=(\d+)", flags).group(1)
-                expected = f"option 'arena_max_object_size': {kib} KiB"
-                self.assertIn(expected, release)
-                self.assertIn(expected, ci)
+                settings = dict(re.findall(r"-DMI_DEFAULT_(\w+)=(\d+)", flags))
+                self.assertEqual(set(settings), {"ARENA_MAX_OBJECT_SIZE", "REMAP_THRESHOLD"})
+                for name, kib in settings.items():
+                    expected = f"option '{name.lower()}': {kib} KiB"
+                    self.assertIn(expected, release)
+                    self.assertIn(expected, ci)
 
     def test_d818_ci_and_release_measure_a_long_file(self) -> None:
         for name in ("ci", "release"):
