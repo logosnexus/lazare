@@ -3,9 +3,10 @@
 //! A live inode's data fork is read by its format and extent count. A freed
 //! inode has its mode, size and extent count cleared, but the kernel leaves
 //! the rest of the literal area alone: the extent records of a small file,
-//! or the root of a larger file's block-map tree, are still there. Those are
-//! read only when every record checks out, and a tree root only when the
-//! block it points to proves to be that inode's block-map block.
+//! or the root of a larger file's block-map tree, are still there. Records
+//! are read as long as they make one list, since nothing else says where it
+//! ends (D-835), and a tree root only when the block it points to proves to
+//! be that inode's block-map block.
 
 use super::btree::{Shape, Walk, MAX_LEVELS};
 use super::superblock::{Superblock, INCOMPAT_NREXT64};
@@ -155,18 +156,20 @@ pub struct FileMap {
 }
 
 impl FileMap {
-    /// Append `mapping` if it follows the previous one; false otherwise.
+    /// True when `mapping` names blocks of the volume and lies behind the
+    /// mappings so far.
+    fn goes_on(&self, mapping: Mapping, sb: &Superblock) -> bool {
+        mapping.fits(sb) && mapping.logical >= self.end_block()
+    }
+
+    /// Append `mapping` if the map goes on with it and has room for it;
+    /// false otherwise.
     fn push(&mut self, mapping: Mapping, sb: &Superblock, cap: usize) -> bool {
-        if !mapping.fits(sb) || self.mappings.len() >= cap {
-            return false;
+        let fits = self.goes_on(mapping, sb) && self.mappings.len() < cap;
+        if fits {
+            self.mappings.push(mapping);
         }
-        if let Some(last) = self.mappings.last() {
-            if mapping.logical < last.logical.saturating_add(last.len) {
-                return false;
-            }
-        }
-        self.mappings.push(mapping);
-        true
+        fits
     }
 
     /// File blocks the map covers, up to its last mapping.
@@ -272,14 +275,26 @@ pub fn live_map(volume: &Volume<'_, '_>, inode: &Inode, cap: usize) -> FileMap {
 
 /// The extent records a freed inode left in its literal area: records up to
 /// the first empty one, each in range and after the one before.
+///
+/// D-835: the number of records and the size of the data fork were cleared,
+/// so what is no such record ends the list as well: the attribute fork behind
+/// a full data fork, or what an earlier file, link or directory left in the
+/// inode. The kernel writes a list in one go, and the checksum of a version 5
+/// inode says that these bytes are the ones it wrote. Without a checksum they
+/// can also be a damaged record.
 fn freed_extents(sb: &Superblock, literal: &[u8], cap: usize) -> FileMap {
     let mut map = FileMap::default();
     for record in literal.as_chunks::<RECORD>().0 {
         if record.iter().all(|&b| b == 0) {
             break;
         }
-        if !map.push(Mapping::decode(record), sb, cap) {
-            map.incomplete = !map.mappings.is_empty();
+        let mapping = Mapping::decode(record);
+        if !map.goes_on(mapping, sb) {
+            map.incomplete = !sb.v5 && !map.mappings.is_empty();
+            break;
+        }
+        if !map.push(mapping, sb, cap) {
+            map.incomplete = true;
             break;
         }
     }

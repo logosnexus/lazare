@@ -191,18 +191,12 @@ fn sha(bytes: &[u8]) -> String {
 
 /// The deleted entries, each as its block-rounded bytes plus its name.
 fn recovered(name: &str) -> Vec<(Vec<u8>, fs::DeletedEntry)> {
-    let src = MemSource::new(image(name));
-    let info = fs::detect(&src, src.len(), None, None).unwrap();
-    let ctx = fs::VolumeCtx {
-        source: &src,
-        offset: info.offset,
-        max_len: info.length,
-        partition_index: None,
-        partition_type: None,
-        reads: Default::default(),
-        fat: None,
-    };
-    let found = fs::deleted_entries_for(&ctx, &info, &fs::DEFAULT_METADATA_LIMITS).unwrap();
+    recovered_from(image(name))
+}
+
+fn recovered_from(bytes: Vec<u8>) -> Vec<(Vec<u8>, fs::DeletedEntry)> {
+    let found = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
+    let src = MemSource::new(bytes);
     found
         .entries
         .into_iter()
@@ -967,14 +961,12 @@ fn d687_a_group_with_an_unreadable_inode_tree_counts_its_free_inodes_as_unscanne
     assert_eq!(found.scan.mft_unscanned, group0_free, "{:?}", found.scan);
 }
 
-/// D-688: the kernel no longer mounts V4 volumes, so `xfs_v4` holds no file
-/// deleted through it. A freed V4 inode is staged by hand instead, the way
-/// the kernel leaves one: its core says free (mode 0, no extent count) and
-/// its literal area still holds the extent record of the file's one block.
-/// The scan finds it through the inode tree's free mask and reads it with
-/// the V4 inode core (100 bytes, no checksum).
-#[test]
-fn d688_a_freed_v4_inode_that_kept_its_extent_is_recovered() {
+/// The kernel no longer mounts V4 volumes, so `xfs_v4` holds no file deleted
+/// through it. A freed V4 inode is staged by hand instead, the way the kernel
+/// leaves one: its core says free (mode 0, no extent count) and its literal
+/// area still holds the extent record of the file's one block, and `behind`
+/// after it. Returns the volume, the inode number and the file's block.
+fn v4_with_freed_inode(behind: &[u8]) -> (Vec<u8>, u64, u64) {
     let mut bytes = image("xfs_v4");
     let clean = scan_with(bytes.clone(), &fs::DEFAULT_METADATA_LIMITS);
     assert!(clean.entries.is_empty());
@@ -997,6 +989,15 @@ fn d688_a_freed_v4_inode_that_kept_its_extent_is_recovered() {
     let lo = (data << 21) | 1;
     bytes[at + 100..at + 108].copy_from_slice(&hi.to_be_bytes());
     bytes[at + 108..at + 116].copy_from_slice(&lo.to_be_bytes());
+    bytes[at + 116..at + 116 + behind.len()].copy_from_slice(behind);
+    (bytes, number, data)
+}
+
+/// D-688: the scan finds a freed V4 inode through the inode tree's free mask
+/// and reads it with the V4 inode core (100 bytes, no checksum).
+#[test]
+fn d688_a_freed_v4_inode_that_kept_its_extent_is_recovered() {
+    let (bytes, number, data) = v4_with_freed_inode(&[]);
     let found = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
     assert_eq!(found.entries.len(), 1, "{:?}", found.scan);
     let entry = &found.entries[0];
@@ -1150,4 +1151,130 @@ fn d828_a_freed_inode_in_free_space_is_read_like_one_the_volume_has() {
     }
     // Version 4 inodes do not say which file system they belong to.
     assert!(orphans(image("xfs_v4"), true).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// D-835: where the extent list of a freed inode ends.
+// ---------------------------------------------------------------------------
+
+fn extent_record(logical: u64, start: u64, len: u64) -> [u8; 16] {
+    let hi = (logical << 9) | (start >> 43);
+    let lo = (start << 21) | len;
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&hi.to_be_bytes());
+    out[8..].copy_from_slice(&lo.to_be_bytes());
+    out
+}
+
+/// `xfs_nrext64` with the extent list of the deleted `frag.png` changed. The
+/// kernel left one record of 15 blocks and, at byte 192 of the literal area,
+/// the attribute fork. The same blocks are now named by `records` records, and
+/// `behind` follows them.
+fn frag_with_list(records: u64, behind: &[u8]) -> Vec<u8> {
+    let mut bytes = image("xfs_nrext64");
+    let (_, entry) = recovered("xfs_nrext64")
+        .into_iter()
+        .find(|(_, e)| e.name.as_deref() == Some("frag.png"))
+        .unwrap();
+    let at = usize::try_from(entry.record_offset.unwrap()).unwrap();
+    let inode = &mut bytes[at..at + 512];
+    assert_eq!(&inode[2..4], &[0, 0], "a freed inode");
+    let literal = 176;
+    assert_eq!(
+        &inode[literal + 192..literal + 208],
+        b"\x00\x10\x01\x00\x03\x06\x00taglazare",
+        "one attribute of 3 + 6 bytes"
+    );
+    let first = u64::from_be_bytes(inode[literal + 8..literal + 16].try_into().unwrap());
+    let (start, blocks) = (first >> 21, first & 0x1F_FFFF);
+    assert_eq!(blocks, 15);
+    let mut list = Vec::new();
+    for i in 0..records {
+        let len = if i + 1 == records { blocks - i } else { 1 };
+        list.extend(extent_record(i, start + i, len));
+    }
+    list.extend_from_slice(behind);
+    inode[literal..literal + list.len()].copy_from_slice(&list);
+    inode[100..104].fill(0);
+    let sum = crc32c(inode);
+    inode[100..104].copy_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+fn incomplete(entry: &fs::DeletedEntry) -> bool {
+    entry
+        .notes
+        .iter()
+        .any(|n| n == fs::xfs::NOTE_MAP_INCOMPLETE)
+}
+
+/// Both passes over freed inodes give `frag.png` back, and call its map whole.
+fn frag_comes_back(bytes: Vec<u8>, case: &str) {
+    let (want, size, _) = deleted_oracle("xfs_nrext64")
+        .into_iter()
+        .find(|(_, _, name)| name == "frag.png")
+        .unwrap();
+    let size = usize::try_from(size).unwrap();
+    for (pass, found) in [
+        ("metadata", recovered_from(bytes.clone())),
+        ("orphans", orphans(bytes, true)),
+    ] {
+        let (content, entry) = found
+            .iter()
+            .find(|(_, e)| e.name.as_deref() == Some("frag.png"))
+            .unwrap_or_else(|| panic!("{case}, {pass}: not found"));
+        assert_eq!(content.len(), 15 * 4096, "{case}, {pass}");
+        assert_eq!(sha(&content[..size]), want, "{case}, {pass}");
+        assert!(!incomplete(entry), "{case}, {pass}: {:?}", entry.notes);
+    }
+}
+
+#[test]
+fn d835_a_list_that_fills_the_data_fork_is_whole() {
+    frag_comes_back(frag_with_list(1, &[]), "as the kernel left it");
+    // Twelve records reach the attribute fork, with no empty one between.
+    frag_comes_back(frag_with_list(12, &[]), "a full data fork");
+}
+
+/// An inode is used again and again, and a new list covers only the start of
+/// what was there before.
+#[test]
+fn d835_a_list_in_front_of_what_an_earlier_file_left_is_whole() {
+    let link = b"folder/another folder/a file.txt";
+    frag_comes_back(frag_with_list(1, link), "the target of a link");
+    // Blocks 2 to 4 of a file cannot follow its blocks 0 to 14.
+    let older = [extent_record(2, 40, 3), extent_record(9, 50, 1)].concat();
+    frag_comes_back(frag_with_list(1, &older), "the records of a file");
+}
+
+#[test]
+fn d835_a_list_over_the_limit_is_not_whole() {
+    let limits = fs::MetadataLimits {
+        max_runlist_entries: 4,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let found = scan_with(frag_with_list(12, &[]), &limits);
+    let entry = found
+        .entries
+        .iter()
+        .find(|e| e.name.as_deref() == Some("frag.png"))
+        .unwrap();
+    assert!(incomplete(entry), "{:?}", entry.notes);
+    // The limit is the length of the list itself.
+    let limits = fs::MetadataLimits {
+        max_runlist_entries: 12,
+        ..limits
+    };
+    let found = scan_with(frag_with_list(12, &[]), &limits);
+    assert!(!found.entries.iter().any(incomplete));
+}
+
+/// A version 4 inode has no checksum, so what follows its list can be a
+/// damaged record as well.
+#[test]
+fn d835_bytes_behind_the_list_of_a_v4_inode_leave_it_in_doubt() {
+    let (bytes, ..) = v4_with_freed_inode(b"folder/another folder/a file.txt");
+    let found = scan_with(bytes, &fs::DEFAULT_METADATA_LIMITS);
+    assert_eq!(found.entries.len(), 1);
+    assert!(incomplete(&found.entries[0]));
 }
