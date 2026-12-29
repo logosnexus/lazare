@@ -182,7 +182,9 @@ misses.
 By default Lazare reads MBR and GPT partition tables (or a superfloppy volume
 with no table), scans the free space of **every** supported volume, and
 raw-scans every gap and unsupported partition, so no region of the image is
-skipped.
+skipped. A gap is any part of the image outside every volume: space between
+partitions, and the space behind the end of a file system that is smaller than
+its partition.
 
 | Option | Effect |
 |---|---|
@@ -190,6 +192,9 @@ skipped.
 | `--partition largest` | The largest supported volume only. |
 | `--partition N` | Partition `N` (1-based) only. On an image with no partition table (one volume), the selection is ignored and that volume is scanned. |
 | `--no-gaps` | Do not scan gaps and unsupported partitions. |
+
+When more than one volume is scanned, the files of partition `N` are written to
+`OUT/partN/`, and files from gaps to `OUT` itself.
 
 Anything you choose not to scan is still reported: `volumes[]` and `regions[]`
 in the JSON report list every volume and region with a `scanned` flag, a
@@ -371,32 +376,38 @@ lazare scan disk.img -o out --recover ntfs-history --history-sources logfile,usn
 |---|---|---|
 | `metadata` | Deleted FAT and exFAT directory entries, NTFS MFT records, ext2/3/4 inodes (journal copies included) and XFS inodes: names, sizes, times and exact fragments. | A detected filesystem |
 | `ntfs-history` | `metadata`, plus old MFT records from `$LogFile` and shadow copies and deletions from `$UsnJrnl`. | A detected NTFS volume |
+| `orphans` | `metadata`, plus old records in free space: the directories, MFT records and inodes that a quick format leaves behind. Reads the free space once more. | A detected filesystem |
 | `fragments` | Joins a file split around a small gap. | A detected filesystem (its cluster boundaries) |
 | `images` | Experimental. `fragments`, plus JPEG and PNG in any number of pieces. | A detected filesystem (its cluster boundaries) |
 | `index` | Experimental. MP4, ZIP-based and SQLite files followed through their own index. | A detected filesystem |
-| `free-stream` | A second pass over one volume's free space read as one stream. | Exactly one selected volume |
+| `free-stream` | A second pass over the free space of each volume, read as one stream. | A detected filesystem |
 
-`metadata`, `ntfs-history` and `free-stream` read free space, so they cannot
-be used with `--mode allocated`. `metadata`, `ntfs-history`, `index` and
-`free-stream` cannot be used with `--no-fs` (exit 2); `fragments` and `images`
-are accepted but join nothing without a volume, so the run prints
-`FRAGMENT_RECOVERY_SKIPPED` and exits 3. An option that tunes one method carries that method's
-name (`--history-sources`, `--fragment-*`); giving it without the method is a
-usage error (exit 2), not a silent no-op.
+`metadata`, `ntfs-history`, `orphans` and `free-stream` read free space, so
+they cannot be used with `--mode allocated`. `metadata`, `ntfs-history`,
+`orphans`, `index` and `free-stream` cannot be used with `--no-fs` (exit 2);
+`fragments` and `images` are accepted but join nothing without a volume, so the
+run prints `FRAGMENT_RECOVERY_SKIPPED` and exits 3. An option that tunes one
+method carries that method's name (`--history-sources`, `--fragment-*`); giving
+it without the method is a usage error (exit 2), not a silent no-op.
 
-- **`--recover metadata`** recovers deleted directory entries: names, sizes and times
-  from FAT12/16/32, exFAT and NTFS (`$MFT`, including `$ATTRIBUTE_LIST`), and
-  deleted ext2/3/4 inodes, read from the inode table or, when the kernel has
+- **`--recover metadata`** recovers deleted directory entries: names, sizes and
+  times from FAT12/16/32, exFAT and NTFS (`$MFT`, including `$ATTRIBUTE_LIST`),
+  and deleted ext2/3/4 inodes, read from the inode table or, when the kernel has
   cleared the block map, from older copies of the inode in the journal, and
   freed XFS inodes, whose extent records or block map tree stay in place. It
   annotates carved files and can add files the carver missed. Recovered names
   are reported, never used as output paths. NTFS run lists give the exact
-  fragments, so this is the way to recover a large file that is split into
-  several pieces: a carve ends at the end of its free extent and the report
-  says `PARTIAL_AT_EXTENT_END`. A file above `--max-size` keeps its first
-  bytes as a `partial` row and a warning names it (exit 3). A row that extends
-  a carved prefix is cross-referenced with `extends_seq_N` and
-  `extended_by_seq_M` in `metadata_notes`.
+  fragments, and so does the cluster chain that exFAT leaves in its table, so
+  this is the way to recover a large file that is split into several pieces: a
+  carve ends at the end of its free extent and the report says
+  `PARTIAL_AT_EXTENT_END`. FAT clears the chain; there the rest of the file is
+  looked for around the clusters that other files hold or held, and a layout
+  with gaps is used only when the file format confirms the whole file. A file
+  above `--max-size` keeps its first bytes as a `partial` row and a warning
+  names it (exit 3). A row that extends a carved prefix is cross-referenced with
+  `extends_seq_N` and `extended_by_seq_M` in `metadata_notes`; two rows that
+  start at the same byte and hold different content are both kept and refer to
+  each other with `differs_from_seq_N`.
 - **`--recover ntfs-history`** (with `--history-sources logfile,usn,vss`,
   default `all`) looks further on NTFS for deleted files whose `$MFT` record a new file has
   taken. `logfile` rebuilds old record images from `$LogFile`, `vss`
@@ -407,6 +418,17 @@ usage error (exit 2), not a silent no-op.
   `logfile_dealloc_image`, `logfile_replayed_image`, `vss_snapshot_copy` and
   `mft_record_reused`; they are at most `structural`, never `verified`, and a
   `METADATA_HISTORY` note counts what each source read and added.
+- **`--recover orphans`** also searches the free space for records of files
+  that nothing in the file system leads to any more. A quick format writes a
+  new, empty file system and leaves the old directories, `$MFT` records and XFS
+  inodes where they were; XFS also gives groups of inodes back while it is in
+  use. Such a record leads to a file by its name, size and clusters, split
+  files included. It counts only if its clusters are free and hold one whole
+  file that ends where the record says. The rows carry the note
+  `orphan_record` and an `orphan_record` check and are never `verified` by the
+  record alone. The free space is read once more, which adds to the time of the
+  scan. What the old volume must have in common with the new one is listed
+  under [limitations](LIMITATIONS.md#metadata).
 - **`--recover index`** (experimental) follows the index of an MP4
   (its sample table), a ZIP, DOCX, XLSX or PPTX (its central directory) or a
   SQLite database (its b-tree pages) through the free space of a detected
@@ -443,11 +465,12 @@ usage error (exit 2), not a silent no-op.
   boundary. JPEG results are always `suspect`; PNG results are kept only when
   every chunk CRC matches. `--fragment-max-gap` and the other `--fragment-*` limits bound it;
   `--fragment-time-limit` covers `--recover fragments` and `--recover images` together,
-  not each of them.
-- **`--recover free-stream`** adds a pass over one volume's free space read as a single
-  stream of concatenated free extents, to catch files fragmented in ascending
-  order. It needs exactly one selected volume and never reads allocated
-  clusters.
+  not each of them; `--recover index` has the same time once more.
+- **`--recover free-stream`** adds a pass over the free space of each selected volume,
+  read as a single stream of concatenated free extents, to catch files
+  fragmented in ascending order. It never reads allocated clusters. With several
+  volumes there is one stream for each, because no file continues in another
+  volume.
 
 Sessions are in the Find section:
 
@@ -691,8 +714,8 @@ lazare --config case.toml scan disk.img -o recovered --types pdf   # replaces th
   (exit 2) that names the file, the key and its line. The tables of the other
   commands are checked for names and shapes too, so a typo in `[image]` is
   found by a `scan` run.
-- **One file for every image.** `metadata`, `ntfs-history` and `free-stream`
-  need a volume (`free-stream` exactly one). On an image without it, the file's
+- **One file for every image.** `metadata`, `ntfs-history`, `orphans` and `free-stream`
+  need a volume. On an image without one, the file's
   `recover` list does not stop the scan: that pass is left out, and the run
   exits 3 with `METADATA_SKIPPED` or `FREE_STREAM_SKIPPED`. Typed on the
   command line, such a method is refused (exit 1) before anything is written.
@@ -747,7 +770,7 @@ Exit codes are part of the CLI contract and are stable across releases.
 | Code | Meaning | Report |
 |---|---|---|
 | `0` | Success: every planned region was scanned and no limit was hit. An image with no filesystem at all, scanned whole in `auto` or `raw` mode, is a success with the note `NO_FILESYSTEM_FOUND`. | Complete |
-| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for a typed `--recover metadata` or `ntfs-history`, not exactly one for `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, when files were written before the error (`SCAN_FAILED`) or `--on-read-error abort` ended the scan (`READ_ABORTED`) |
+| `1` | Runtime error (I/O, no filesystem in `unallocated` mode, `info` with no filesystem or partition table, no volume for a typed `--recover metadata`, `ntfs-history`, `orphans` or `free-stream`, invalid image, a `--log-file` that could not be written to the end). | Partial, when files were written before the error (`SCAN_FAILED`) or `--on-read-error abort` ended the scan (`READ_ABORTED`) |
 | `2` | Invalid command line. | None |
 | `3` | **Finished but incomplete**: a region was skipped or a limit was reached. `warnings[]` says which. | Complete for what was scanned |
 | `4` | Interrupted by the first Ctrl-C (SIGINT): the run stops cooperatively and keeps the files written until then. Complete files are written while the carve goes on, truncated ones at the end; the `INTERRUPTED` warning says how many carved files were not written. | Partial, `interrupted: true` |
@@ -847,7 +870,7 @@ CLI, run `python3 bench/render_docs.py --write --lazare target/release/lazare`.
 | `--history-sources <SOURCES>` | `all` | NTFS history sources read by --recover ntfs-history, comma-separated |
 | `--fragment-max-gap <CLUSTERS>` | `16` | Largest gap between two fragments, in clusters (--recover fragments) |
 | `--fragment-max-candidates <N>` | `1024` | Most candidate joins evaluated (--recover fragments) |
-| `--fragment-time-limit <DURATION>` | `5m` | Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments) |
+| `--fragment-time-limit <DURATION>` | `5m` | Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments, images, index) |
 | `--fragment-max-pieces <N>` | `2` | Most fragments joined into one PNG; above 2 needs --validate decode (--recover fragments) |
 | `--output <DIR>` | `required` | Directory for the carved files (must be empty unless --force) |
 | `--force` | `off` | Allow writing into a non-empty output directory |

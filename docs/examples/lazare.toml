@@ -57,17 +57,18 @@
 # keep-nested = false                 # keep images and PDFs found inside a carved container
 
 [scan.recovery]                       # extra methods, all off by default
-# recover = ["metadata", "fragments"] # metadata | ntfs-history | fragments | images | index | free-stream
-#   metadata      deleted entries of FAT, exFAT and NTFS, with names and times
+# recover = ["metadata", "fragments"] # metadata | ntfs-history | orphans | fragments | images | index | free-stream
+#   metadata      deleted files of FAT, exFAT, NTFS, ext2/3/4 and XFS, with names and times
 #   ntfs-history  also old MFT records from $LogFile, $UsnJrnl and shadow copies (adds metadata)
+#   orphans       also old records in free space, as after a quick format (adds metadata)
 #   fragments     joins a file split around a small gap
 #   images        JPEG and PNG reassembled across larger gaps (adds fragments; experimental)
 #   index         MP4, ZIP family and SQLite rebuilt from their own index (experimental)
-#   free-stream   one stream over all free clusters of a volume (needs one volume)
+#   free-stream   one stream over all free clusters of each volume
 # history-sources = ["all"]           # logfile | usn | vss | all        (with ntfs-history)
 # fragment-max-gap = 16               # largest gap between two pieces, in clusters (with fragments)
 # fragment-max-candidates = 1024      # most joins tried                    (with fragments)
-# fragment-time-limit = "5m"          # time for all joins, 1ms to 10m      (with fragments)
+# fragment-time-limit = "5m"          # time for all joins, 1ms to 10m      (with fragments, images, index)
 # fragment-max-pieces = 2             # pieces joined into one PNG, 2 to 8; above 2 needs decode
 
 [scan.output]                         # the carved files

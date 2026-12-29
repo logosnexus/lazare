@@ -57,8 +57,9 @@ evidence. See the [benchmark](BENCHMARK.md) for measured results.
 In the default `auto` mode Lazare reads only free clusters. If the files you
 are looking for are still allocated (not deleted), use `--mode allocated` or
 `--mode raw --no-fs`. If the card was reformatted, the old files are usually in
-free space and `auto` finds them. Also check that `--types` and `--min-size`
-are not excluding what you want.
+free space and `auto` finds them; `--recover orphans` adds their names and the
+files that were stored in several pieces. Also check that `--types` and
+`--min-size` are not excluding what you want.
 
 ### What does exit code 3 mean?
 

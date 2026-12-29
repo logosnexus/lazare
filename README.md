@@ -75,7 +75,8 @@ carved, how it was validated and what was not scanned.
   `validity` separates *structurally intact* from *content verified*.
 - **Opt-in depth when you need it:** `--repair` for truncated files,
   `--recover fragments` for two-piece files, `--recover metadata` for deleted directory
-  entries and `--html-report` for a self-contained review page.
+  entries, `--recover orphans` for the records a quick format leaves behind,
+  and `--html-report` for a self-contained review page.
 
 ## Installation
 
@@ -171,6 +172,7 @@ recovery.
 | Keep only content-verified files | `lazare scan disk.img -o out --validate decode --verified-only` |
 | Rebuild truncated PDF, PNG, JPEG, DOCX, XLSX, PPTX or ZIP files | `lazare scan disk.img -o out --repair` |
 | Recover deleted file names, sizes and times | `lazare scan disk.img -o out --recover metadata --json-report report.json` |
+| Recover names and split files after a quick format | `lazare scan disk.img -o out --recover orphans --json-report report.json` |
 | Build a visual review page | `lazare scan disk.img -o out --html-report review.html` |
 | Copy a disk or image to E01 | `lazare image /dev/sdb -o evidence.E01 --map evidence.map.json` |
 | Continue an interrupted copy | `lazare image /dev/sdb -o evidence.E01 --map evidence.map.json --resume` |

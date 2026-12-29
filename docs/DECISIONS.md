@@ -10701,3 +10701,230 @@ been adjusted once before, which made the failures rarer and left the cause.
   not follow. With `LAZARE_TIMING_ADVISORY=1`, which CI sets, it now prints the
   ratio and passes. Without the setting it fails as before. The output and the
   number of bytes read must be equal in both cases.
+
+## D-825. A deleted entry annotates a file only when the bytes are the same (2026-12-28)
+
+`--recover metadata` gave the name and the times of a deleted entry to the
+carved file that starts at the same byte and has the same size, and dropped the
+file it had read itself. For a file in one piece both hold the same bytes. For a
+split SQLite database they do not: the header gives the size, so the carve has
+the right length and, behind the first piece, the content of another file. The
+validator does not see it, because it never reads the leaves of the free list.
+On five volumes of 512 MB with 112 deleted files each, that kept 15 wrong
+databases and dropped the right ones (3 on NTFS, 6 on ext4, 6 on XFS).
+
+The bytes are now compared, by SHA-256. The same bytes: the entry annotates the
+row, as before. Other bytes: both files are kept, and each row names the other
+in `metadata_notes` (`differs_from_seq_N`). A file that starts with all of the
+carved bytes and goes on still extends it (`extends_seq_N`, D-151). The
+`METADATA` note counts the added files that differ from another row.
+
+## D-826. Space behind the end of a file system is a gap (2026-12-28)
+
+A file system may be smaller than its partition: it was made smaller, or the
+partition was made larger without it. The bytes behind its end belonged to the
+partition, so they were no gap, and to no cluster, so they were not free space.
+They were neither scanned nor reported, and the run ended with exit code 0. A
+JPEG put 64 KiB behind the end of an exFAT volume was not found.
+
+A gap is now every part of the image outside all *volumes*. Such space is
+scanned raw by default, has a `gap` row in `regions[]`, and is named in
+`GAP_NOT_SCANNED` under `--no-gaps`. Space inside a volume that belongs to no
+cluster, such as the reserved sectors of FAT32, is still listed as allocated.
+
+## D-827. Other places for the clusters of a deleted FAT or exFAT file (2026-12-28)
+
+A deleted FAT file keeps its first cluster and its size; its chain is cleared.
+Lazare took the clusters behind the first one, which is right for a file in one
+piece only. exFAT was treated in the same way, although deleting a file there
+clears bits in the allocation bitmap and leaves the chain in the table. Of the
+112 deleted files on each test volume, 42 were in pieces; none of the 42 came
+back on either file system.
+
+- **exFAT.** A chain that is still whole is followed: every link names a cluster
+  of the volume, and the last one ends the chain after exactly as many clusters
+  as the size needs. The row then has the note `exfat_fat_chain_intact`.
+  Otherwise the file counts as one run, as before. Directories are read in the
+  same way. All 42 files come back.
+- **FAT, and exFAT without a chain.** A driver hands out the next free cluster,
+  so a split file went around clusters that were taken at the time. Two kinds
+  can still be told: clusters in use now, and clusters that another deleted
+  entry names. Leaving out the first kind, and then both, gives two more
+  layouts. The analyzer of the file type decides: a layout with gaps is used
+  only when the bytes check out as one whole file. Its row has the note
+  `layout_skips_allocated_clusters` or
+  `layout_skips_clusters_of_deleted_files` and a `cluster_layout` check that
+  says so. Of the 42 files on FAT32, 32 come back. The other ten lie
+  around pieces of a longer deleted file, whose own places nothing names.
+
+A layout is a guess that the content confirmed, so such a row is never
+`verified`. At most 262,144 named runs are remembered for each volume.
+
+## D-828. `--recover orphans` reads old records in free space (2026-12-28)
+
+A quick format writes a new, empty file system and touches little else. The
+deleted entries of the new volume are none, so `--recover metadata` found
+nothing on a volume that had just been formatted, and split files and all names
+were lost. What the old file system knew is still there, in free space now:
+`$MFT` records, directory clusters of FAT and exFAT, XFS inodes.
+
+The new method reads the free space of the volume once and remembers where such
+a record begins; then it reads each record as if it belonged to the volume of
+today. That is right only if the old volume began at the same byte. FAT, exFAT
+and XFS records are therefore looked for on a volume of the same type, with its
+layout. An `$MFT` record holds the allocated and the real size of the data, which
+give the cluster size, so these are looked for on a volume of any type.
+
+`mkntfs` begins the `$MFT` 16 KiB into the volume. When such a volume becomes
+exFAT, that place lies in front of the first cluster, in space that aligns the
+tables and that `mkfs.exfat` does not write. It is no free space, but nothing
+else reads it either. The search for `$MFT` records therefore covers what lies in
+front of the first cluster of FAT and exFAT as well.
+
+Because the records describe another time, the rules are stricter than for
+`metadata`. Every cluster has to be free now, and the bytes have to be one whole
+file that ends where the record says: by the analyzer of its type or, for a file
+that the analyzer does not judge, such as a progressive JPEG or an encrypted
+archive, by its end alone. The `METADATA` note counts the records, the files
+taken from them, and those left out. The rows have the note `orphan_record` and a
+check of the same name whose result is open, and are never `verified` through the
+record. A row that an entry of the volume itself describes keeps that
+description. What the search remembers is bounded like the other lists;
+`METADATA_ORPHAN_LIMIT` (exit 3) says when it had to stop.
+
+On the five test volumes after a quick format, of 140 files each (112 deleted
+before, 28 not):
+
+| | without | `orphans` | with their names |
+|---|---:|---:|---:|
+| NTFS | 99 | 140 | 28 |
+| exFAT | 98 | 140 | 140 |
+| FAT32 | 98 | 119 | 106 |
+| XFS | 98 | 124 | 96 |
+| ext4 | 98 | 98 | 0 |
+
+An NTFS volume with the same kind of files that was then formatted as exFAT gave
+back 98 of 140 files without and 140 with `orphans`; 1,151 of its 1,155 old
+records lay in front of the first exFAT cluster.
+
+The names missing on NTFS were removed by the Linux driver `ntfs3`, which takes
+the name out of the record of a file it deletes. On XFS, `mkfs.xfs` wrote its
+own inodes over 46 of the old ones. XFS also gives a group of 64 inodes back
+while the volume is in use, once all 64 are free. On a volume where that had
+happened to 12 deleted files, `metadata` found none of them and `orphans` all.
+
+Left out: NTFS files whose runs fill several records, XFS version 4 inodes (they
+carry no number that says where they belong), and ext2/3/4. There `mke2fs`
+clears the journal, where the kernel leaves the block map of a deleted file. It
+may leave the old inode tables for the kernel to clear after the first mount;
+they are not searched. The readers have a fuzz target, `orphan_records`.
+
+## D-829. An `$MFT` record is protected in steps of 512 bytes (2026-12-28)
+
+NTFS replaces the last two bytes of every 512 bytes of a record by a check
+number and keeps the two bytes elsewhere in the record. Lazare put them back at
+the end of each *sector*. On a disk with sectors of 4096 bytes a record is 4096
+bytes long as well, and seven of the eight places kept the check number; a run
+list or a name across one of them came out wrong. The step is 512 bytes whatever
+the sector size is, in Windows, in ntfs-3g and now here.
+
+## D-830. The checksum of a FAT long name is rotated to the right (2026-12-28)
+
+The entries of a long name carry a checksum of the short name. Each step rotates
+the sum by one bit to the right and adds a character. Lazare rotated to the
+left, and so did the writer of the test images, so the tests agreed with each
+other. The checksum ties a long name to a deleted entry whose short name has lost
+its first letter: Lazare looks for the letter that makes the sum right. With the
+wrong rule it often found another letter that can begin a name, which nobody
+saw, because the long name is what is shown. Otherwise it dropped the long name
+and labelled a whole file `partial`. On the FAT32 test volume 102 of the 112
+deleted files come back; 61 of them had their name before and 88 have it now. The
+other 14 never had a long name, only a short one without its first letter.
+
+The rule was checked against the same volume, which Linux wrote: rotating to the
+right fits all 50 long names of live files, rotating to the left none.
+
+Also: a short name may start with any letter that the specification allows, and
+the two bits that say "all lower case" (written by Windows and Linux for names
+such as `photo.jpg`, which then need no long name) are used for display.
+
+## D-831. Limits that a large volume passes (2026-12-28)
+
+The search for deleted files was tested on volumes of up to a few gigabytes. On
+larger ones fixed limits ended it early, in two cases without a word.
+
+| File system | Limit | Effect |
+|---|---|---|
+| ext3, ext4 | 64 MiB of journal, for reading the log headers and then the transactions | `mke2fs` makes a journal of that size or more from 16 GB on; the headers took all of it, no transaction was read, and the run said that there were no deleted files (exit 0) |
+| ext2/3/4, XFS | 64 MiB for the walk of the directories, which came first, and the inodes | with 4 KiB blocks, some 8,000 directories took all of it and no inode was read (`METADATA_MFT_LIMIT`, exit 3) |
+| FAT, exFAT | 64 MiB of directories, eight levels, and no word about the rest | 512 directories with clusters of 128 KiB |
+| all | 4096 deleted files of one volume | the others were left out; only NTFS said so |
+| NTFS | 256 MiB of `$MFT` | 262,144 records (`METADATA_MFT_LIMIT`) |
+| NTFS | a cluster map of 64 MiB | on a volume over 2 TiB with 4 KiB clusters it was unknown for every file whether its clusters are free |
+
+Now each stage has a budget of its own, 4 GiB of metadata read. That bounds the
+time; each stage holds one block or record at a time. What the search holds
+follows `--max-memory`: the list of deleted files may take one sixteenth of it,
+an NTFS cluster map one quarter. The directories of ext and XFS are read last and
+only for the names of the inodes found; without a deleted inode they are not
+read at all. An unreadable directory cluster of FAT or exFAT costs the files in
+it, not the volume. Whatever a limit leaves out is counted and named in a
+warning, with exit code 3.
+
+Measured with volumes that the Linux drivers wrote, before and after:
+
+| Volume | Deleted files | Found before | Found now |
+|---|---:|---:|---:|
+| ext4, 40 GB, journal of 256 MiB | 12 | 0 | 12 |
+| ext4, 12,000 directories, blocks of 4 KiB | 6 | 0 | 6 |
+| exFAT, 64 GB, 1,500 directories, clusters of 128 KiB | 12 | not measured | 12 |
+| FAT32, 64 GB, 3,000 directories | 12 | not measured | 12 |
+| NTFS, 3 TB | 12, state of the clusters unknown | 12 | 12, state known |
+
+## D-832. `--fragment-time-limit` is the limit of `--recover index` too (2026-12-28)
+
+The index method follows one head after the other through the free space, and a
+head can take a second or more for every few hundred megabytes. It had a limit of
+120 s that no option changed. On a test volume of 512 MB with 80 heads it needed
+119 s, so the number of files depended on what else the machine was doing, and on
+a larger volume the rest of the heads was left out whatever the user asked for.
+
+The method now has the time that `--fragment-time-limit` gives, 5 minutes by
+default and up to 10, counted from its own start; fragments and images keep
+sharing theirs (D-724). One head still has 30 s. The option is accepted with
+`--recover index` alone, and `options.frag_time_limit_ms` is reported then. A stop
+at the limit is marked as before: `stage time limit reached` and
+`nondeterministic_stop`.
+
+## D-833. `--recover free-stream` reads every selected volume (2026-12-28)
+
+The pass asked for exactly one selected volume (H-27, D-255). Most disks have
+more than one: Windows adds an EFI and a recovery partition. On such a disk the
+method could be used only with `--partition N`, once for each volume, and then
+the other volumes were not scanned in that run.
+
+The pass now runs once for each selected volume, in the order of the volumes.
+Each volume keeps a stream of its own, because no file continues in another
+volume, and a common stream would join the last cluster of one with the first of
+the next. All passes share what is left of `--max-output` and `--time-budget`. If
+the output limit is used up, one `OUTPUT_LIMIT` warning says on how many volumes
+the pass was not run. The note `FREE_STREAM` gives the sum of all volumes. If the
+pass fails on one volume, the files of the volumes before it stay in the report
+and in the manifest (D-805).
+
+Three things came to light with several volumes:
+
+* A warning of the nested scan gave offsets of the stream as if they were offsets
+  of the image. `offset` is now that of the image, and the message says that the
+  offsets in its text count the free bytes only.
+* Files of the scan go into `partN/` when more than one volume is scanned
+  (A-07). Those of `--recover metadata` went beside these folders. Every pass now
+  asks the same function for the folder.
+* A file from a gap went into `part1/`, although it lies in no partition. It now
+  lies in the output folder itself. Since D-826 the space behind the end of a
+  file system is a gap too, so this had become more frequent.
+
+An image without a volume is still refused, or the pass is left out when a
+configuration file asked for it (D-806).
+
+Tests: `free_stream::d833_*`, `metadata::d833_*`, `region_coverage::d833_*`.

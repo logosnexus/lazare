@@ -126,7 +126,7 @@ Lazare reads the BPB fields at offsets `0x0B`–`0x2F`: bytes/sector, sectors/cl
 4. Iterate over clusters starting from 2; entry `0` denotes a free cluster.
 5. Merge consecutive free clusters into **physical extents**.
 
-Lazare does not read directory entries, does not restore filenames, and does not rely on the deleted file's FAT chain (which is usually erased when the file is deleted).
+Carving does not read directory entries, does not restore filenames, and does not rely on the deleted file's FAT chain (which is erased when the file is deleted). `--recover metadata` reads the directory entries.
 
 ### 2.3. NTFS
 
@@ -645,8 +645,8 @@ n-piece image stage and the NTFS runlist path were not measured here.
 
 ### 3.6a. Opt-in free-space stream
 
-`--recover free-stream` adds a second scan pass over the free extents of exactly one
-selected volume. The extents are concatenated in ascending physical order into
+`--recover free-stream` adds a second scan pass over the free extents of each
+selected volume. The extents of a volume are concatenated in ascending physical order into
 a read-only logical stream; the scanner sees only that stream, so allocated
 clusters are never read by the pass. The stream stores the prefix-sum start of
 each extent and locates a logical offset with a stateless binary search, so a
@@ -697,10 +697,10 @@ output and time limits; `--verified-only --recover metadata` emits no rows and r
 manifest generated with `--recover metadata` is rewritten after the merge so it covers
 metadata-only files too.
 
-A metadata-only row has `source="metadata"`. When its physical offset and exact
-size match an existing carved row, only the additive fields are attached and
-the existing file, hash, path and output bytes are kept; the pass never changes
-the normal scan order. Physical `fragments[]` remain in image coordinates;
+A metadata-only row has `source="metadata"`. When an existing carved row starts
+at the same offset and holds the same bytes, only the additive fields are
+attached and the existing file, hash, path and output bytes are kept; the pass
+never changes the normal scan order. Physical `fragments[]` remain in image coordinates;
 resident bytes and NTFS sparse runs do not create false physical provenance.
 The additive JSON fields are `original_name`, `mtime`, `contiguous_assumed`,
 `overwritten_clusters`, `metadata_notes` and `sparse_bytes`; `options.metadata`
@@ -708,11 +708,12 @@ is emitted only when the flag is present. Schema 1 strips all six fields and
 the CSV header is unchanged. Stable warnings are `METADATA`,
 `METADATA_PARSE_FAILED`, `METADATA_UNSUPPORTED`, `METADATA_TIME_LIMIT`,
 `METADATA_CANDIDATE_LIMIT`, `METADATA_MEMORY_LIMIT`,
-`METADATA_VERIFIED_ONLY`, `METADATA_MFT_SKIPPED` and `METADATA_MFT_LIMIT`.
+`METADATA_VERIFIED_ONLY`, `METADATA_MFT_SKIPPED`, `METADATA_MFT_LIMIT` and
+`METADATA_ORPHAN_LIMIT`.
 `METADATA_TIME_LIMIT`, `METADATA_PARSE_FAILED`, `METADATA_MEMORY_LIMIT`,
-`METADATA_CANDIDATE_LIMIT`, `METADATA_MFT_SKIPPED` and
-`METADATA_MFT_LIMIT` are in the exit-3 incomplete set because they indicate
-dropped evidence.
+`METADATA_CANDIDATE_LIMIT`, `METADATA_MFT_SKIPPED`,
+`METADATA_MFT_LIMIT` and `METADATA_ORPHAN_LIMIT` are in the exit-3 incomplete
+set because they indicate dropped evidence.
 
 A file system keeps the entry of a deleted file long after its clusters went to
 other files, so on a used disk most entries lead to nothing. They are not
@@ -748,8 +749,10 @@ counted as skipped and reported with `METADATA_MFT_SKIPPED`. Zeroed or unused
 `$MFT` slots are not damage and produce neither warning. The counts are
 appended to the existing `METADATA` summary text (`; NTFS $MFT records: X
 scanned, Y skipped, Z unscanned`) rather than new JSON keys, so the report
-schema and exact-key default-report contract are unchanged. FAT recovery is
-unaffected.
+schema and exact-key default-report contract are unchanged. The directories of
+FAT, exFAT, ext2/3/4 and XFS that a limit or a read error leaves out, and an ext
+journal read only in part, are reported with the same two codes in their own
+words.
 
 **Update, 2026-12-16.** The size bounds above changed after a deleted
 501,597,639-byte MP4 in four NTFS fragments could not be recovered. One
@@ -1122,15 +1125,16 @@ in `docs/DECISIONS.md` with its evidence and what it does not do.
   volumes, their deleted entries and names, the backup boot sector (FAT32
   sector 6, exFAT sector 12, NTFS last sector; warning `FS_BOOT_BACKUP_USED`,
   informational) and NTFS `$ATTRIBUTE_LIST` extension records. An exFAT
-  `NoFatChain` file is exact; a deleted file that had a FAT chain is carved as
+  `NoFatChain` file is exact, and so is a deleted file whose chain in the FAT is
+  still whole (`exfat_fat_chain_intact`); without a whole chain it is taken as
   contiguous from its first cluster and says so
   (`exfat_chain_assumed_contiguous`). Checked against `mkfs.fat` volumes (4 of 4
   deleted files recovered with names on each), `fsck.exfat` and `dump.exfat` on
   the test writer's exFAT volumes (live, and with two deleted files), and one
   real ntfs-3g volume (the exFAT volumes written by `mkfs.exfat` held no deleted
-  file, so their deleted-file evidence is the in-test writer only). Orphan MFT
-  and orphan FAT-directory scans are not implemented. While checking NTFS on
-  real volumes the metadata pass was found to flag every real non-resident
+  file, so their deleted-file evidence is the in-test writer only). Old `$MFT`
+  records and directories in free space are read by `--recover orphans`. While
+  checking NTFS on real volumes the metadata pass was found to flag every real non-resident
   deleted file `unsupported_mft_feature` and `parent_sequence_mismatch` (30 of 30
   and 20 of 20 on the NTFS benchmark images, with a `METADATA_UNSUPPORTED`
   warning); both rules were fixed at their source (starting VCN at offset

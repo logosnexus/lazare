@@ -54,7 +54,10 @@ behind it where one exists.
   is rounded up to whole blocks until a validator finds its end. Names come
   from directory blocks; a freed name in a directory small enough to live
   inside its inode is not kept, and neither is a name in a directory that
-  has since been reused. A removed entry that kept only the low 32 bits of
+  has since been reused. The kernel gives a group of 64 inodes back once all
+  of them are free; `--recover metadata` then no longer finds the deleted
+  files in it, and `--recover orphans` finds those whose inodes had reached the
+  disk before. A removed entry that kept only the low 32 bits of
   its inode number gives no name when two recovered files share them, and
   on a volume whose inode numbers need more than 32 bits a name matched that
   way carries a note. A file whose block map tree was overwritten comes
@@ -122,9 +125,15 @@ behind it where one exists.
   result is always `suspect`. Several pieces of other types separated by other
   files' data, such as the four fragments of a large video on a busy volume,
   are out of reach by carving. `--recover metadata` reads them from the file
-  system: on NTFS the run list of a deleted file names every piece, while FAT
-  and exFAT keep only the first cluster and the size of a deleted file, so the
-  rest is assumed to be contiguous.
+  system. On NTFS the run list of a deleted file names every piece, and on
+  exFAT the cluster chain of a deleted file stays until another file takes its
+  entries. FAT clears the chain and keeps the first cluster and the size. The
+  rest of such a file is looked for behind its first cluster: as one run, then
+  around the clusters in use, then also around the clusters that other deleted
+  files name. Of these layouts only one that the file format confirms from the
+  first byte to the last is used; without one the file counts as one run. A
+  file split around clusters that nothing names, as in free space that was
+  used and freed before, is not put together this way.
 - **Payload decoding.** Structural validation does not render content. JPEG
   is checked for marker structure; PDF `--validate decode` checks the object
   graph, xref and page tree but does not render pages, nor read the hint
@@ -173,8 +182,11 @@ behind it where one exists.
   order a database's index pages are kept up to 16 MiB (and a sixteenth of
   `--max-memory`); past that some index pages are placed with one bound
   only and the database is `suspect`. The stage
-  has a wall-clock budget of 30 s per head and 120 s in all; Ctrl-C and
-  `--time-budget` end it within one step of a head. The ZIP central
+  has a wall-clock budget of 30 s per head and of `--fragment-time-limit` in all,
+  counted from its own start; Ctrl-C and `--time-budget` end it within one step of
+  a head. On a volume of 512 MB, 80 heads took two minutes; the time grows with the
+  number of heads and with the free space, so on a large volume the limit leaves
+  the later heads out. The ZIP central
   directories are searched once per volume, within the first ZIP head's
   budget: when that search runs out of time, the later heads use what it
   found and the run is marked `nondeterministic_stop: true`.
@@ -227,9 +239,37 @@ behind it where one exists.
 - **Directory entries.** Without `--recover metadata`, Lazare does not use file names,
   sizes or paths from the directory or MFT: output files are named by sequence
   number, type and offset. With `--recover metadata`, deleted entries are read and
-  reported, but never used as output paths. Orphan-MFT and orphan-directory
-  scans are not implemented, and an exFAT file that had a FAT chain is carved
-  as contiguous and marked as an assumption.
+  reported, but never used as output paths. The layout of a FAT file, and of
+  an exFAT file whose chain is gone, is an assumption and marked as one
+  (`contiguous_assumed` or a `cluster_layout` check). Deleting a FAT file
+  overwrites the first letter of its short name; it is shown as `_` unless a
+  long name is there. The Linux driver `ntfs3` removes the name from the
+  `$MFT` record of a file it deletes, so such a file comes back without one.
+- **Old records in free space (`--recover orphans`).** A quick format leaves the
+  old directories, `$MFT` records and XFS inodes in what is free space now. They
+  can be read only where they still lead to the right clusters: the old file
+  system must have begun at the same byte, and for FAT, exFAT and XFS the volume
+  of today must be of the same type and laid out in the same way. `$MFT` records
+  are read on a volume of any type, because each one tells its own cluster size,
+  and on FAT and exFAT also in front of the first cluster.
+  On FAT and exFAT the format clears the first cluster of the root directory, so
+  the entries of files that lay directly in it are lost; such files can still be
+  carved. A record counts only if all its clusters are free and hold one whole
+  file that ends where the record says; the `METADATA` note gives the number of
+  files left out for that reason. Not read are NTFS files whose runs fill more
+  than one record (`$ATTRIBUTE_LIST`), XFS version 4 inodes, which do not carry
+  their own number, and ext2/3/4: `mke2fs` clears the journal, and the old inode
+  tables, which it may leave for the kernel to clear after the first mount, are
+  not searched. An `$MFT` record in free space may be older than the last
+  format, so the name and the times it gives describe the file as it was then.
+- **Large volumes.** One stage of the search for deleted files reads at most
+  4 GiB of metadata: the `$MFT` or the inode tables, the journal, the
+  directories, the block maps. What the search holds follows `--max-memory`:
+  with the default of 1 GiB, 131,072 deleted files of one volume and an NTFS
+  cluster map of 256 MiB (volumes up to 8 TiB with 4 KiB clusters). What a
+  limit leaves out is named in `METADATA_MFT_LIMIT`, and the run exits 3; a
+  longer cluster map leaves the state of every cluster unknown
+  (`allocation_state_unknown`).
 - **Large deleted files.** `--recover metadata` reads one deleted file whole into
   memory, up to the smallest of `--max-size`, the memory left under
   `--max-memory` and `--max-output`; there is no streaming analyzer. A larger
@@ -294,7 +334,8 @@ behind it where one exists.
   `--time-budget` and `--fragment-time-limit` are wall-clock safety nets, so
   the report marks such a stop as `nondeterministic_stop: true`
   (`--fragment-time-limit` is one limit for `--recover fragments` and
-  `--recover images` together). With the defaults the candidates run out first:
+  `--recover images` together, and one for `--recover index`). With the defaults
+  the candidates run out first:
   1,024 took 30 s on a 26 GB image, and the time limit is 5 minutes. They were
   enough for 48 and for 153 files that looked split, in free space of small
   pieces, but only for the first 32 of 615 where the whole image was one area,

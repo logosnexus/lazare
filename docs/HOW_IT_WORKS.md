@@ -221,8 +221,8 @@ after the other in image order, and `--fragment-time-limit` a wall-clock safety
 net; either writes a partial report and exits 3. Measured results are in the
 [benchmark page](BENCHMARK.md#fragment-recovery).
 
-`--recover free-stream` is a complementary pass that reads one volume's free extents
-as a single stream, to recover files fragmented in ascending order across
+`--recover free-stream` is a complementary pass that reads the free extents of each
+volume as a single stream, to recover files fragmented in ascending order across
 allocated clusters, without reading those clusters.
 
 ## 9. Deleted metadata (opt-in)
@@ -233,17 +233,34 @@ entry sets of exFAT, the root directory and subdirectories of FAT12/16/32,
 from older inode copies in the journal, and freed XFS inodes that kept their
 extent records or block map tree. The recovered names, sizes and times annotate the carved files and can
 add files that the carver did not find. They are reported, never used as
-output paths, and never on their own make a file `verified`. Orphan-MFT and
-orphan-directory scans are not implemented.
+output paths, and never on their own make a file `verified`.
 
-A deleted file is rebuilt from its NTFS run list, FAT or exFAT cluster chain,
-ext extent tree or block map, or XFS extent list into one buffer, which the format analyzers then check like a carve. The
-buffer is limited by `--max-size`, `--max-memory` and `--max-output`; a larger
-file is kept as a prefix and named in a warning rather than dropped. A row that
-extends the carve at the same offset does not replace it: both rows stay, each
-pointing at the other in `metadata_notes`. When a normal scan ends a `partial`
-file exactly at the end of its free extent, it suggests `--recover metadata`, because
-that is how a fragmented file looks to a carver.
+A deleted file is rebuilt in one buffer, which the format analyzers then check
+like a carve. Its clusters come from the NTFS run list, the exFAT cluster chain,
+the ext extent tree or block map, or the XFS extent list; on FAT they have to be
+looked for (see below). The buffer is limited by `--max-size`, `--max-memory`
+and `--max-output`; a larger file is kept as a prefix and named in a warning
+rather than dropped. A row that extends the carve at the same offset does not
+replace it: both rows stay, each pointing at the other in `metadata_notes`. So
+do two rows of the same offset and size whose bytes differ; an entry annotates a
+carved file only when the bytes are the same. When a normal scan ends a
+`partial` file exactly at the end of its free extent, it suggests `--recover
+metadata`, because that is how a fragmented file looks to a carver.
+
+FAT clears the cluster chain of a deleted file, so its directory entry gives
+the first cluster and the size and nothing about the rest. Lazare tries up to
+three layouts from that cluster on: one run, the clusters that are free, and
+the free clusters that no other deleted entry names. The analyzer of the file
+type decides: a layout with gaps is used only when the bytes check out as one
+whole file. An exFAT chain that is still complete is followed instead.
+
+`--recover orphans` adds records that nothing leads to. It reads the free space
+of the volume once, on FAT and exFAT also what lies in front of the first
+cluster, and remembers where it sees an `$MFT` record, a directory cluster of FAT
+or exFAT, or an XFS inode; then it reads each of them as if it belonged to the
+volume. A quick format leaves such records behind. Since they describe another
+time, one is used only when all its clusters are free now and the content is one
+whole file that ends where the record says.
 
 ## 10. Writing outputs
 

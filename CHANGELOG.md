@@ -6,16 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Changed
-
-- `mimalloc`, the allocator of the static Linux builds, moves from 0.1.52 to
-  3.7.3. Peak memory and the files written stay as they were. The new version
-  would reserve twice the address space for a long file; a build setting turns
-  that off.
-- `libc`, `rustix`, `toml_edit` and the action that installs tools in CI are
-  updated.
-
-## [0.1.0] — 2026-12-27
+## [0.1.0] — 2026-12-29
 
 First public version, *Lazare, veni foras*.
 
@@ -29,7 +20,7 @@ First public version, *Lazare, veni foras*.
 - **Filesystem awareness** for FAT12/16/32, exFAT and NTFS inside MBR, GPT or
   superfloppy layouts: `--mode unallocated` (default) scans only free clusters,
   with `allocated` and `raw` modes, partition selection, backup boot sectors
-  and `--free-stream` for one volume's free space.
+  and `--free-stream`, which reads the free space of each volume as one stream.
 - **Inputs:** raw/dd, split raw, EnCase E01 segment sets, VHD (fixed and
   dynamic), VMDK (flat and sparse), stdin and raw disk or volume devices on
   Linux and Windows, all opened read-only.
@@ -208,6 +199,17 @@ First public version, *Lazare, veni foras*.
 - **`nested_in` in the JSON report.** For a file written although it lies
   inside a larger complete one (the note `NESTED_KEPT`, or `--keep-nested`),
   the field now holds the sequence number of that file. It was always `null`.
+- **`--recover orphans`** (opt-in, implies `--recover metadata`) also reads the
+  records that a quick format leaves in free space: NTFS `$MFT` records, FAT
+  and exFAT directories, XFS inodes. They give names, sizes, times and the
+  pieces of split files. A record counts only if all its clusters are free and
+  hold one whole file; the rows carry the note `orphan_record` and are never
+  `verified` through the record. On test volumes with 140 files each, all 140
+  come back after a quick format on NTFS and exFAT, and after NTFS was formatted
+  as exFAT, 124 on XFS and 119 on FAT32; carving alone gives 98 or 99. The
+  report's `options` gains
+  `metadata_orphans`; `METADATA_ORPHAN_LIMIT` (exit 3) says when a limit ended
+  the search. New fuzz target `orphan_records`.
 
 #### Changed
 
@@ -368,6 +370,10 @@ First public version, *Lazare, veni foras*.
   on a slow and on a fast machine. On some images `--recover fragments` and
   `--recover images` therefore take longer than before; give
   `--fragment-time-limit 5s` for the old limit.
+- **`--fragment-time-limit` is also the limit of `--recover index`**, counted
+  from the start of that method. It had a fixed limit of two minutes, which a
+  volume of 512 MB with 80 heads could reach, so that the files found depended on
+  the load of the machine. The option is accepted with `--recover index` alone.
 - **Complete files are written before truncated ones.** Near `--max-output`,
   or when a run is stopped while it writes, truncated files are now the ones
   left out. The `OUTPUT_LIMIT` warning says how many of the missing files are
@@ -405,6 +411,15 @@ First public version, *Lazare, veni foras*.
   `--verified-only` leaves these files out.
 - **Release binaries are compiled without a cache**, so the run that the build
   provenance attestation names has compiled everything in them.
+- `mimalloc`, the allocator of the static Linux builds, moves from 0.1.52 to
+  3.7.3. Peak memory and the files written stay as they were. The new version
+  would reserve twice the address space for a long file; a build setting turns
+  that off.
+- `libc`, `rustix`, `toml_edit` and the action that installs tools in CI are
+  updated.
+- **The search for deleted files has larger limits.** One stage of it reads up
+  to 4 GiB of metadata, was 256 MiB or 64 MiB, and holds up to 131,072 deleted
+  files of a volume under the default `--max-memory`, was 4,096.
 
 #### Deprecated
 
@@ -950,6 +965,49 @@ First public version, *Lazare, veni foras*.
   empty pages with zeros byte by byte. A scan of an 86 GB disk image takes 29 s
   of CPU time instead of 64 s, a scan of a 512 GB disk image 651 s instead of
   856 s.
+- **`--recover metadata` finds the deleted files of large ext3 and ext4
+  volumes.** From about 16 GB on, the journal is so long that reading its
+  headers used up the work limit. The run then said that there were no deleted
+  files, with exit code 0. On a volume with some 8,000 directories, the walk
+  over them used up the limit, and no inode was read.
+- **Split files on exFAT come back.** exFAT leaves the cluster chain of a
+  deleted file in its table, and `--recover metadata` now follows it. It took
+  the clusters behind the first one before. On a test volume, all 42 deleted
+  files that were in pieces are now whole; none was.
+- **Many split files on FAT come back.** FAT clears the chain. Lazare now looks
+  for the rest of the file around the clusters that other files hold or held,
+  and uses such a layout only when the file format confirms the whole file. On
+  a FAT32 test volume 32 of 42 files in pieces are now whole; none was.
+- **A deleted entry no longer names the wrong file.** `--recover metadata` gave
+  its name to the carved file with the same start and size, and dropped the
+  file it had read itself. For a split SQLite database the carved file was the
+  wrong one. Lazare now compares the bytes; if they differ, both files are
+  kept, and `metadata_notes` links them with `differs_from_seq_N`.
+- **`--recover free-stream` works on a disk with several volumes.** It asked for
+  exactly one, so a disk with an EFI or a recovery partition was refused. It
+  now reads the free space of each volume as a stream of its own.
+- **Every file is in the folder of its volume.** When several volumes are
+  scanned, their files are written to `part1/`, `part2/` and so on. The files of
+  `--recover metadata` were not put there; now they are. Files from the space
+  between the partitions were put into `part1/`; now they lie beside the folders.
+- **Space behind the end of a file system is scanned.** If a file system is
+  smaller than its partition, the rest was left out without a word. It is now
+  scanned like the space between partitions, and `--no-gaps` leaves it out with
+  a warning.
+- **Long names of deleted FAT files are complete.** The checksum that ties a
+  long name to its file was computed wrongly. On a test volume 30 of 96 names
+  were dropped for that reason, and the files were labelled `partial`.
+- **NTFS on disks with 4,096-byte sectors.** Deleted files could come back with
+  a wrong name or wrong clusters, because the check numbers inside an `$MFT`
+  record were put back at the wrong places.
+- **`--recover metadata` says what it did not read.** Directories of FAT and
+  exFAT below the eighth level or beyond a limit were left out without a word,
+  and so were deleted files beyond the 4,096th on every file system but NTFS.
+  Now the limits are higher, and `METADATA_MFT_LIMIT` or
+  `METADATA_MFT_SKIPPED` (exit 3) names what a limit or a damaged place leaves
+  out. An unreadable directory cluster costs only the files in it.
+- **NTFS volumes over 2 TiB.** Their cluster map was longer than a limit, so it
+  was unknown for every deleted file whether its clusters had been used again.
 
 #### Removed
 
