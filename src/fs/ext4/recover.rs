@@ -12,8 +12,9 @@
 //!    [`SOURCE_JOURNAL`]. The tree blocks of such a file are read from the
 //!    newest journal copy no newer than the inode copy, else from disk.
 //!
-//! Names come from directory blocks: the slack of live entries in the current
-//! directory tree and every directory block copy in the journal.
+//! Names come from directory blocks: every directory block copy in the journal
+//! and, once the deleted inodes are known, the current directory tree with the
+//! slack of its live entries.
 
 use super::dir;
 use super::inode::{self, BlockMap, Inode, NodeSource, FL_ENCRYPT, FL_INLINE_DATA};
@@ -130,6 +131,9 @@ struct Recovery<'v, 'a, 'b> {
     volume: &'v Volume<'a, 'b>,
     limits: &'v MetadataLimits,
     names: Names,
+    /// Bytes read by the current stage. Every stage starts at zero (D-831):
+    /// with one budget for all of them, the first left the others nothing on
+    /// a large volume.
     work: u64,
     bitmaps: BitmapCache,
     stats: MetadataScanStats,
@@ -142,9 +146,13 @@ impl Recovery<'_, '_, '_> {
         self.volume.blocks.sb
     }
 
-    fn stop(&self) -> bool {
+    fn halted(&self) -> bool {
         self.volume.blocks.ctx.reads.stop.reached()
-            || self.work >= self.limits.max_work_bytes
+    }
+
+    fn stop(&self) -> bool {
+        self.halted()
+            || self.work >= self.limits.max_mft_scan_bytes
             || self.out.len() >= self.limits.max_entries
     }
 
@@ -155,7 +163,7 @@ impl Recovery<'_, '_, '_> {
     /// Tree or indirect blocks a map may still read, from the work budget
     /// (D-473).
     fn node_allowance(&self) -> usize {
-        let left = self.limits.max_work_bytes.saturating_sub(self.work);
+        let left = self.limits.max_mft_scan_bytes.saturating_sub(self.work);
         usize::try_from(left / self.sb().block_size.max(1)).unwrap_or(usize::MAX)
     }
 
@@ -172,7 +180,8 @@ impl Recovery<'_, '_, '_> {
         self.volume.inode(number).map(|(inode, _)| inode)
     }
 
-    /// Names from the live directory tree, the slack of each block included.
+    /// Names of the inodes in `wanted` from the live directory tree, the slack
+    /// of each block included. The directories left unread are counted.
     ///
     /// D-474: every inode and directory block read is charged to the work
     /// budget, the queue and the visited set hold at most `max_candidates`
@@ -183,14 +192,20 @@ impl Recovery<'_, '_, '_> {
     /// is read, not only per directory, and a child found not to be a
     /// directory is remembered (up to `max_candidates`), so a directory that
     /// names one inode many times reads it once.
-    fn walk_directories(&mut self) {
+    fn walk_directories(&mut self, wanted: &BTreeSet<u64>) {
+        self.work = 0;
+        self.stats.dirs_unread = self.unread_after_walk(wanted);
+    }
+
+    fn unread_after_walk(&mut self, wanted: &BTreeSet<u64>) -> u64 {
+        let mut unread = 0u64;
         let mut queue = VecDeque::from([(2u64, 0usize)]);
         let mut visited = BTreeSet::from([2u64]);
         let mut not_dirs = BTreeSet::new();
         let cap = self.limits.max_candidates_usize();
         while let Some((number, depth)) = queue.pop_front() {
             if self.stop() {
-                return;
+                return unread + queue.len() as u64 + 1;
             }
             let Some(dir_inode) = self.read_inode(number) else {
                 continue;
@@ -198,19 +213,19 @@ impl Recovery<'_, '_, '_> {
             if !dir_inode.is_dir() || dir_inode.flags & (FL_INLINE_DATA | FL_ENCRYPT) != 0 {
                 continue;
             }
-            for (child, name) in self.directory_names(&dir_inode) {
-                if depth >= self.limits.max_depth
-                    || visited.len() >= cap
-                    || visited.contains(&child)
-                    || not_dirs.contains(&child)
-                {
+            for (child, name) in self.directory_names(&dir_inode, wanted) {
+                if visited.contains(&child) || not_dirs.contains(&child) {
+                    continue;
+                }
+                if depth >= self.limits.max_depth || visited.len() >= cap {
+                    unread += u64::from(name == ChildKind::Dir);
                     continue;
                 }
                 let descend = match name {
                     ChildKind::Dir => true,
                     ChildKind::Unknown => {
                         if self.stop() {
-                            return;
+                            return unread + queue.len() as u64 + 1;
                         }
                         let is_dir = self.read_inode(child).is_some_and(|i| i.is_dir());
                         if !is_dir && not_dirs.len() < cap {
@@ -225,13 +240,20 @@ impl Recovery<'_, '_, '_> {
                 }
             }
         }
+        // The last directory may have ended at the budget.
+        unread.max(u64::from(self.stop()))
     }
 
-    /// The names in the blocks of one directory, recorded in [`Names`], and
-    /// the live children that may be directories.
-    fn directory_names(&mut self, dir_inode: &Inode) -> Vec<(u64, ChildKind)> {
+    /// The names in the blocks of one directory, those of the inodes in
+    /// `wanted` recorded in [`Names`], and the live children that may be
+    /// directories.
+    fn directory_names(
+        &mut self,
+        dir_inode: &Inode,
+        wanted: &BTreeSet<u64>,
+    ) -> Vec<(u64, ChildKind)> {
         let inodes = self.sb().inodes_count;
-        let want = dir_inode.size.min(self.limits.max_work_bytes);
+        let want = dir_inode.size.min(self.limits.max_mft_scan_bytes);
         let Ok(map) = inode::block_map(
             &self.volume.blocks,
             self.sb(),
@@ -270,12 +292,14 @@ impl Recovery<'_, '_, '_> {
                             children.push((u64::from(name.inode), kind));
                         }
                     }
-                    self.names.add(
-                        name.inode,
-                        NOW,
-                        name.name,
-                        self.limits.max_candidates_usize(),
-                    );
+                    if wanted.contains(&u64::from(name.inode)) {
+                        self.names.add(
+                            name.inode,
+                            NOW,
+                            name.name,
+                            self.limits.max_candidates_usize(),
+                        );
+                    }
                 }
             }
         }
@@ -310,7 +334,7 @@ impl Recovery<'_, '_, '_> {
         let mut cached: Option<(u64, Option<Vec<u8>>)> = None;
         let mut number = FIRST_INO;
         while number <= sb.inodes_count {
-            if self.stop() {
+            if self.halted() {
                 self.stats.mft_unscanned = sb.inodes_count + 1 - number;
                 break;
             }
@@ -758,21 +782,27 @@ pub fn deleted_entries(
     };
     let copies = match volume.journal() {
         Ok(journal) if sb.has_journal() && !sb.external_journal => {
-            let scan = journal::scan(&volume.blocks, &journal, limits.max_work_bytes);
-            recovery.work = recovery
-                .work
-                .saturating_add(scan.headers_seen.saturating_mul(sb.block_size));
+            let budget = journal::LogBudget {
+                read_bytes: limits.max_mft_scan_bytes,
+                memory: limits.max_work_bytes,
+            };
+            let scan = journal::scan(&volume.blocks, &journal, budget);
+            recovery.stats.journal_cut = scan.capped;
             Some((journal, journal::committed_copies(&scan)))
         }
         _ => None,
     };
-    recovery.walk_directories();
     let mut candidates = recovery.scan_current();
     let empty = BTreeMap::new();
     if let Some((journal, copies)) = &copies {
         candidates.extend(recovery.scan_journal(journal, copies));
     }
     let copies = copies.as_ref().map_or(&empty, |(_, c)| c);
+    let wanted: BTreeSet<u64> = candidates.iter().map(|c| c.inode.number).collect();
+    if !wanted.is_empty() {
+        recovery.walk_directories(&wanted);
+    }
+    recovery.work = 0;
     for (index, cand) in candidates.iter().enumerate() {
         // D-473: the work budget, the deadline and the entry limit all end
         // the loop, and the candidates left are reported as not examined.
@@ -791,6 +821,7 @@ pub fn deleted_entries(
         }
     }
     Ok(DeletedEntries {
+        claims: Vec::new(),
         entries: recovery.out,
         scan: recovery.stats,
     })
@@ -937,7 +968,11 @@ mod tests {
         let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
         let volume = Volume::open(&ctx, &sb).unwrap();
         let journal = volume.journal().unwrap();
-        let scan = journal::scan(&volume.blocks, &journal, 1 << 30);
+        let budget = journal::LogBudget {
+            read_bytes: 1 << 30,
+            memory: 1 << 30,
+        };
+        let scan = journal::scan(&volume.blocks, &journal, budget);
         let copies = journal::committed_copies(&scan);
         let n_copies: u64 = copies.values().map(|list| list.len() as u64).sum();
         let run = |limits: &MetadataLimits, work: u64| {
@@ -960,10 +995,92 @@ mod tests {
         let (found, reads, _) = run(&limits, 0);
         assert!(found > 0, "ext4_kernel has journal candidates");
         assert!(reads > n_copies, "{reads} reads for {n_copies} copies");
-        let spent = limits.max_work_bytes - n_copies * sb.block_size;
+        let spent = limits.max_mft_scan_bytes - n_copies * sb.block_size;
         let (_, reads, work) = run(&limits, spent);
-        assert_eq!(work, limits.max_work_bytes);
+        assert_eq!(work, limits.max_mft_scan_bytes);
         assert_eq!(reads, n_copies);
+    }
+
+    /// `ext2_nofiletype` with its root directory (block 76, 1 KiB) rewritten
+    /// to `.`, `..` and 83 more names, the inode of each from `inode(i)`.
+    fn root_naming(inode: impl Fn(u32) -> u32) -> Vec<u8> {
+        let mut bytes = fixture("ext2_nofiletype");
+        let root = &mut bytes[76 * 1024..77 * 1024];
+        assert_eq!(&root[..4], &2u32.to_le_bytes());
+        root.fill(0);
+        let mut at = 0usize;
+        let mut put = |ino: u32, name: &[u8], len: usize| {
+            root[at..at + 4].copy_from_slice(&ino.to_le_bytes());
+            root[at + 4..at + 6].copy_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+            root[at + 6..at + 8].copy_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+            root[at + 8..at + 8 + name.len()].copy_from_slice(name);
+            at += len;
+        };
+        put(2, b".", 12);
+        put(2, b"..", 12);
+        for i in 0..83u32 {
+            let len = if i == 82 { 1024 - 24 - 82 * 12 } else { 12 };
+            put(inode(i), format!("f{i:03}").as_bytes(), len);
+        }
+        bytes
+    }
+
+    /// Walk the directories of `data` for the name of inode 12: the reads it
+    /// took and the directories it left.
+    fn walk(data: Vec<u8>, max_mft_scan_bytes: u64) -> (u64, u64) {
+        let source = Counting {
+            data,
+            reads: Default::default(),
+        };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: source.data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let limits = MetadataLimits {
+            max_mft_scan_bytes,
+            ..crate::fs::DEFAULT_METADATA_LIMITS
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let mut recovery = Recovery {
+            volume: &volume,
+            limits: &limits,
+            names: Names::default(),
+            // What another stage has read is not the walk's (D-831).
+            work: limits.max_mft_scan_bytes,
+            bitmaps: BitmapCache::default(),
+            stats: MetadataScanStats::default(),
+            out: Vec::new(),
+            emitted: BTreeSet::new(),
+        };
+        source.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        recovery.walk_directories(&BTreeSet::from([12]));
+        assert!(recovery.names.by_inode.keys().all(|&inode| inode == 12));
+        let reads = source.reads.load(std::sync::atomic::Ordering::Relaxed);
+        (reads, recovery.stats.dirs_unread)
+    }
+
+    #[test]
+    fn d579_the_directory_walk_reads_no_child_inode_past_its_budget() {
+        // No file types, so each live name's inode is read to see whether it
+        // is a directory: 83 names of 83 different inodes. With three blocks
+        // of budget (the root inode, its block and one child) the walk stops
+        // there and says so.
+        let (all, unread) = walk(root_naming(|i| 20 + i), 1 << 26);
+        assert!(all >= 83, "{all}");
+        assert_eq!(unread, 0);
+        let (few, unread) = walk(root_naming(|i| 20 + i), 3 * 1024);
+        assert!(few <= 4, "{few}");
+        assert_eq!(unread, 1);
+        // 83 names of one file: its inode is read once.
+        let (once, unread) = walk(root_naming(|_| 12), 1 << 26);
+        assert!(once <= 4, "{once}");
+        assert_eq!(unread, 0);
     }
 
     #[test]

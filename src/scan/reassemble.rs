@@ -19,9 +19,8 @@ mod zip;
 use space::{fragments_of, read_file, Run, Space};
 use walk::{Clock, Miss, Placed, Plan, Walker};
 
-/// Wall-clock budget for the whole stage.
-const STAGE_TIME: Duration = Duration::from_secs(120);
-/// Wall-clock budget for one head.
+/// Wall-clock budget for one head. The stage as a whole has
+/// `--fragment-time-limit` (D-832).
 const HEAD_TIME: Duration = Duration::from_secs(30);
 
 /// Kinds whose index D-156 follows.
@@ -171,7 +170,7 @@ pub(super) fn reassemble_by_index(
         return Ok((kept, false));
     }
     let started = Instant::now();
-    let stage_deadline = started + STAGE_TIME;
+    let stage_deadline = started + ctx.opts.frag_time_limit;
     let mut tally = Tally::default();
     // D-312: each volume's copy of its free space is held for the stage.
     let mut spaces = HeldCharge::new(ctx.budget);

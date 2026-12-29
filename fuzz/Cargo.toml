@@ -237,3 +237,10 @@ path = "fuzz_targets/resume_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "orphan_records"
+path = "fuzz_targets/orphan_records.rs"
+test = false
+doc = false
+bench = false

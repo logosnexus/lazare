@@ -43,10 +43,10 @@ const AGI_CRC_AT: usize = 312;
 const DIR_LEAF_OFFSET: u64 = 32 << 30;
 const INODES_PER_RECORD: u64 = 64;
 
-struct Recovery<'v, 'a, 'b> {
+pub(super) struct Recovery<'v, 'a, 'b> {
     volume: &'v Volume<'a, 'b>,
     limits: &'v MetadataLimits,
-    free: FreeMap,
+    free: &'v FreeMap,
     live_names: BTreeMap<u64, Vec<u8>>,
     /// Names of removed entries that kept their whole inode number; `None`
     /// when two different names claim one inode (D-483).
@@ -57,16 +57,38 @@ struct Recovery<'v, 'a, 'b> {
     /// low half alone says nothing about which of them it named.
     low_shared: BTreeSet<u32>,
     names: usize,
+    /// Bytes read by the current stage. Every stage starts at zero (D-831).
     work: u64,
     stats: MetadataScanStats,
     out: Vec<DeletedEntry>,
 }
 
-/// One freed inode that kept a map.
-struct Candidate {
-    inode: Inode,
-    map: FileMap,
-    at: u64,
+/// The inodes that a name is looked for.
+#[derive(Default)]
+struct Wanted {
+    numbers: BTreeSet<u64>,
+    lows: BTreeSet<u32>,
+}
+
+impl Wanted {
+    fn has(&self, name: &Name) -> bool {
+        if name.low_only {
+            u32::try_from(name.inode).is_ok_and(|low| self.lows.contains(&low))
+        } else {
+            self.numbers.contains(&name.inode)
+        }
+    }
+}
+
+/// One inode with a map to read a deleted file through.
+pub(super) struct Candidate {
+    pub inode: Inode,
+    pub map: FileMap,
+    /// Image offset of the inode.
+    pub at: u64,
+    /// The size of the file, where the inode still has it (D-828). Freeing an
+    /// inode clears it.
+    pub size: Option<u64>,
 }
 
 /// Free inode slots of one group, from its inode tree.
@@ -91,7 +113,11 @@ enum Slot {
 
 /// Remember `name` for `key`; a second, different name makes it ambiguous.
 /// True when the key is new.
-fn remember<K: Ord>(map: &mut BTreeMap<K, Option<Vec<u8>>>, key: K, name: Vec<u8>) -> bool {
+pub(super) fn remember<K: Ord>(
+    map: &mut BTreeMap<K, Option<Vec<u8>>>,
+    key: K,
+    name: Vec<u8>,
+) -> bool {
     match map.entry(key) {
         Entry::Vacant(slot) => {
             slot.insert(Some(name));
@@ -107,7 +133,11 @@ fn remember<K: Ord>(map: &mut BTreeMap<K, Option<Vec<u8>>>, key: K, name: Vec<u8
 }
 
 impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
-    fn new(volume: &'v Volume<'a, 'b>, limits: &'v MetadataLimits, free: FreeMap) -> Self {
+    pub(super) fn new(
+        volume: &'v Volume<'a, 'b>,
+        limits: &'v MetadataLimits,
+        free: &'v FreeMap,
+    ) -> Self {
         Self {
             volume,
             limits,
@@ -125,7 +155,7 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
 
     fn stop(&self) -> bool {
         self.volume.ctx.reads.stop.reached()
-            || self.work >= self.limits.max_work_bytes
+            || self.work >= self.limits.max_mft_scan_bytes
             || self.out.len() >= self.limits.max_entries
     }
 
@@ -177,15 +207,16 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         }
     }
 
-    /// The names in directory `dir`, and its subdirectories.
-    fn read_directory(&mut self, dir: &Inode) -> Vec<u64> {
+    /// The names in directory `dir` of the inodes in `wanted`, and its
+    /// subdirectories.
+    fn read_directory(&mut self, dir: &Inode, wanted: &Wanted) -> Vec<u64> {
         let sb = &self.volume.sb;
-        let mut found = Vec::new();
+        let mut subdirs = Vec::new();
         if !sb.dirv2 {
-            return Vec::new();
+            return subdirs;
         }
         if dir.format == FORMAT_LOCAL {
-            found = dir::short_form(sb, dir.data_fork());
+            self.take_names(dir::short_form(sb, dir.data_fork()), wanted, &mut subdirs);
         } else {
             let map = inode::live_map(self.volume, dir, self.limits.max_runlist_entries);
             let per_block = (sb.dir_block_size / sb.block_size).max(1);
@@ -195,30 +226,34 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
                 let first = mapping.logical.next_multiple_of(per_block);
                 let mut logical = first;
                 while logical < mapping.logical + mapping.len && logical < leaf {
-                    // Stop once the names held reach the cap, not after
+                    // Stop once the names kept reach the cap, not after
                     // reading every block (D-479).
-                    if self.stop() || self.names.saturating_add(found.len()) >= self.cap() {
+                    if self.stop() || self.names >= self.cap() {
                         break;
                     }
                     if let Some((bytes, rel)) = self.dir_block(&map, logical, per_block) {
                         if let Some(names) = dir::names(sb, &bytes, rel, dir.number) {
-                            found.extend(names);
+                            self.take_names(names, wanted, &mut subdirs);
                         }
                     }
                     logical += per_block;
                 }
             }
         }
-        let mut subdirs = Vec::new();
+        subdirs
+    }
+
+    fn take_names(&mut self, found: Vec<Name>, wanted: &Wanted, subdirs: &mut Vec<u64>) {
         for name in found {
             // Without a file type in the entry, the inode itself says
             // whether it is a directory.
             if !name.deleted && (name.is_dir() || name.file_type == 0) {
                 subdirs.push(name.inode);
             }
-            self.add_name(name);
+            if wanted.has(&name) {
+                self.add_name(name);
+            }
         }
-        subdirs
     }
 
     /// The directory block starting at file block `logical`. Each block
@@ -236,13 +271,21 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         Some((bytes, first))
     }
 
-    fn walk_directories(&mut self) {
+    /// Names from the live directory tree. The directories left unread are
+    /// counted.
+    fn walk_directories(&mut self, wanted: &Wanted) {
+        self.work = 0;
+        self.stats.dirs_unread = self.unread_after_walk(wanted);
+    }
+
+    fn unread_after_walk(&mut self, wanted: &Wanted) -> u64 {
+        let mut unread = 0u64;
         let root = self.volume.sb.root_inode;
         let mut queue = VecDeque::from([(root, 0usize)]);
         let mut visited = BTreeSet::from([root]);
         while let Some((number, depth)) = queue.pop_front() {
             if self.stop() || self.names >= self.cap() {
-                return;
+                return unread + queue.len() as u64 + 1;
             }
             let Some(dir) = inode::read(self.volume, number) else {
                 continue;
@@ -250,15 +293,20 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             if !dir.is_dir() {
                 continue;
             }
-            for child in self.read_directory(&dir) {
-                if depth < self.limits.max_depth
-                    && visited.len() < self.cap()
-                    && visited.insert(child)
-                {
-                    queue.push_back((child, depth + 1));
+            for child in self.read_directory(&dir, wanted) {
+                if visited.contains(&child) {
+                    continue;
                 }
+                if depth >= self.limits.max_depth || visited.len() >= self.cap() {
+                    unread += 1;
+                    continue;
+                }
+                visited.insert(child);
+                queue.push_back((child, depth + 1));
             }
         }
+        // The last directory may have ended at the budget.
+        unread.max(u64::from(self.stop()))
     }
 
     /// The root and depth of group `ag`'s inode tree, and the free inodes
@@ -310,7 +358,8 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         let sparse = sb.has(super::superblock::INCOMPAT_SPINODES);
         let budget = usize::try_from(sb.ag_len(ag) / 8 + 16).unwrap_or(usize::MAX);
         let mut walk = Walk::new(volume, shape, budget);
-        let work_left = self.limits.max_work_bytes.saturating_sub(self.work) / sb.block_size.max(1);
+        let most = self.limits.max_mft_scan_bytes;
+        let work_left = most.saturating_sub(self.work) / sb.block_size.max(1);
         walk.stop_at = usize::try_from(work_left).unwrap_or(usize::MAX);
         let cap = self.cap();
         let mut numbers = Vec::new();
@@ -389,6 +438,7 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
             inode,
             map,
             at: volume.ctx.offset.saturating_add(at),
+            size: None,
         })
     }
 
@@ -466,9 +516,10 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         found
     }
 
-    fn entry(&mut self, cand: &Candidate) -> Option<DeletedEntry> {
+    pub(super) fn entry(&mut self, cand: &Candidate) -> Option<DeletedEntry> {
         let sb = &self.volume.sb;
-        let size = cand.map.end_block().saturating_mul(sb.block_size);
+        let mapped = cand.map.end_block().saturating_mul(sb.block_size);
+        let size = cand.size.unwrap_or(mapped);
         if size < self.limits.min_size || size == 0 {
             return None;
         }
@@ -476,7 +527,9 @@ impl<'v, 'a, 'b> Recovery<'v, 'a, 'b> {
         if !self.pieces(&mut entry, &cand.map, size)? {
             return None;
         }
-        entry.notes.push(NOTE_SIZE_FROM_EXTENTS.to_string());
+        if cand.size.is_none() {
+            entry.notes.push(NOTE_SIZE_FROM_EXTENTS.to_string());
+        }
         if cand.map.btree {
             entry.notes.push(NOTE_BTREE_MAP.to_string());
         }
@@ -634,15 +687,18 @@ fn trim_pieces(entry: &mut DeletedEntry, readable: u64) {
 pub fn deleted_entries(ctx: &VolumeCtx<'_>, limits: &MetadataLimits) -> Result<DeletedEntries> {
     let volume = Volume::open(ctx)?;
     let (free, _) = space::free_space(&volume)?;
-    let mut recovery = Recovery::new(&volume, limits, free);
-    recovery.walk_directories();
+    let mut recovery = Recovery::new(&volume, limits, &free);
     let candidates = recovery.scan_inodes();
-    let mut lows = BTreeSet::new();
+    let mut wanted = Wanted::default();
     for cand in &candidates {
         let low = u32::try_from(cand.inode.number & u64::from(u32::MAX)).unwrap_or(0);
-        if !lows.insert(low) {
+        wanted.numbers.insert(cand.inode.number);
+        if !wanted.lows.insert(low) {
             recovery.low_shared.insert(low);
         }
+    }
+    if !candidates.is_empty() {
+        recovery.walk_directories(&wanted);
     }
     for (index, cand) in candidates.iter().enumerate() {
         if recovery.out.len() >= limits.max_entries || ctx.reads.stop.reached() {
@@ -655,6 +711,7 @@ pub fn deleted_entries(ctx: &VolumeCtx<'_>, limits: &MetadataLimits) -> Result<D
         }
     }
     Ok(DeletedEntries {
+        claims: Vec::new(),
         entries: recovery.out,
         scan: recovery.stats,
     })
@@ -717,7 +774,7 @@ mod tests {
         };
         let volume = Volume::open(&ctx).unwrap();
         let (free, _) = space::free_space(&volume).unwrap();
-        let mut recovery = Recovery::new(&volume, limits, free);
+        let mut recovery = Recovery::new(&volume, limits, &free);
         f(&mut recovery);
     }
 
@@ -760,11 +817,18 @@ mod tests {
         root
     }
 
+    fn every_number() -> Wanted {
+        Wanted {
+            numbers: (0..4096).collect(),
+            lows: (0..4096).collect(),
+        }
+    }
+
     #[test]
     fn d479_the_name_walk_stops_reading_blocks_at_the_cap() {
         with_recovery("xfs_v5", &DEFAULT_METADATA_LIMITS, |r| {
             let root = repeated_root(r, 3);
-            r.read_directory(&root);
+            r.read_directory(&root, &every_number());
             assert_eq!(r.work, 3 * r.volume.sb.block_size);
         });
         let limits = MetadataLimits {
@@ -773,7 +837,7 @@ mod tests {
         };
         with_recovery("xfs_v5", &limits, |r| {
             let root = repeated_root(r, 3);
-            r.read_directory(&root);
+            r.read_directory(&root, &every_number());
             assert_eq!(r.names, 1);
             // The first block holds more names than the cap, so no other
             // block is read.

@@ -160,7 +160,7 @@ impl<'a, 'b> Volume<'a, 'b> {
             };
             // D-578: what the replay keeps comes out of the memory one
             // metadata read may take under `--max-memory`.
-            let budget = journal::ReplayBudget {
+            let budget = journal::LogBudget {
                 read_bytes: MAX_REPLAY_BYTES,
                 memory: match ctx.reads.max_read_bytes {
                     0 => journal::MAX_REPLAY_MEMORY,

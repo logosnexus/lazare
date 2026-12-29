@@ -43,6 +43,35 @@ impl ImageSource for MemSource {
     }
 }
 
+/// In-memory image whose selected byte range always fails, for H-43 tests.
+pub struct FailingSource {
+    pub data: Vec<u8>,
+    pub fail_start: u64,
+    pub fail_end: u64,
+}
+
+impl ImageSource for FailingSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let end = offset.saturating_add(buf.len() as u64);
+        if end > self.fail_start && offset < self.fail_end {
+            return Err(io::Error::other("synthetic metadata read failure"));
+        }
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.data.len() - start);
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), self.data.get(start..start + n)) {
+            dst.copy_from_slice(src);
+        }
+        Ok(n)
+    }
+}
+
 /// D-805: files are written while others are still being carved, and a written
 /// file is never taken back. The output directory must hold what the report
 /// lists and nothing else, with one file for each header.
@@ -105,6 +134,7 @@ pub fn scan_options(types: Vec<FileType>, mode: ScanMode) -> ScanOptions {
         free_stream: false,
         metadata: false,
         metadata_history: lazare::fs::HistorySources::NONE,
+        metadata_orphans: false,
         index_reassembly: false,
         custom_signatures: None,
     }

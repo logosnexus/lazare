@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::{fat32_volume_sectors_spc, png_1x1, png_with_cluster_split, scan_options, JPEG_1X1};
+use common::{
+    fat32_volume_sectors_spc, png_1x1, png_with_cluster_split, scan_options, FailingSource,
+    JPEG_1X1,
+};
 use lazare::fs::{MetadataReads, VolumeCtx, DEFAULT_METADATA_LIMITS};
 use lazare::io::{ImageSource, OnReadError, RegionLog};
 use lazare::scan::{MetadataPassSpec, ScanMode, ScanOptions};
@@ -12,7 +15,6 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -84,7 +86,9 @@ fn scan_sized(image: &[u8], dir: &Path, metadata: bool, extra: &[&str]) -> Scan 
     if !extra.contains(&"--types") {
         cmd.args(["--types", "jpeg,png,pdf"]);
     }
-    cmd.args(["--validate", "decode"]);
+    if !extra.contains(&"--validate") {
+        cmd.args(["--validate", "decode"]);
+    }
     if !extra.contains(&"--max-output") {
         cmd.args(["--max-output", "134217728"]);
     }
@@ -136,7 +140,7 @@ fn row_by_hash<'a>(report: &'a Value, hash: &str) -> &'a Value {
 fn short_checksum(name11: &[u8]) -> u8 {
     let mut sum = 0u8;
     for byte in name11.iter().take(11) {
-        sum = sum.rotate_left(1).wrapping_add(*byte);
+        sum = sum.rotate_right(1).wrapping_add(*byte);
     }
     sum
 }
@@ -194,7 +198,11 @@ fn fat_image_ex(
         _ => b"PDF",
     };
     let short = short_name(stem, ext);
-    let checksum = short_checksum(&short);
+    let mut summed = short.clone();
+    if !valid_checksum {
+        summed[0] = b'*'; // no 8.3 name begins with it
+    }
+    let checksum = short_checksum(&summed);
     let mut entries = Vec::new();
     if let Some(name) = lfn {
         let units: Vec<u16> = name.encode_utf16().collect();
@@ -206,16 +214,7 @@ fn fat_image_ex(
             padded.resize(13, 0xFFFF);
             let seq =
                 u8::try_from(part + 1).unwrap_or(1) | if part + 1 == count { 0x40 } else { 0 };
-            entries.push(lfn_entry(
-                seq,
-                if valid_checksum {
-                    checksum
-                } else {
-                    checksum ^ 0x48
-                },
-                &padded,
-                deleted_lfn_slots,
-            ));
+            entries.push(lfn_entry(seq, checksum, &padded, deleted_lfn_slots));
         }
     }
     let mut dir = [0u8; 32];
@@ -687,17 +686,26 @@ fn file_name_value(name: &str) -> Vec<u8> {
 }
 
 fn mft_record(seq: u16, attrs: &[Vec<u8>], broken_fixup: bool) -> Vec<u8> {
-    let mut rec = vec![0u8; 1024];
+    mft_record_of(1024, seq, attrs, broken_fixup)
+}
+
+/// An `$MFT` record of `len` bytes. Its update sequence covers the end of
+/// every 512 bytes, whatever the sector size is.
+fn mft_record_of(len: usize, seq: u16, attrs: &[Vec<u8>], broken_fixup: bool) -> Vec<u8> {
+    const USA: usize = 0x30;
+    let strides = len / 512;
+    let first_attr = align8(USA + 2 * (strides + 1));
+    let mut rec = vec![0u8; len];
     rec[0..4].copy_from_slice(b"FILE");
-    le16_mut(&mut rec, 0x04, 0x30); // update sequence array offset
-    le16_mut(&mut rec, 0x06, 3); // two sector trailers plus the USN
+    le16_mut(&mut rec, 0x04, USA as u16); // update sequence array offset
+    le16_mut(&mut rec, 0x06, strides as u16 + 1); // the trailers plus the USN
     le16_mut(&mut rec, 0x10, seq);
     le16_mut(&mut rec, 0x12, 1);
-    le16_mut(&mut rec, 0x14, 0x38);
+    le16_mut(&mut rec, 0x14, first_attr as u16);
     le16_mut(&mut rec, 0x16, 0); // deleted
-    le32_mut(&mut rec, 0x18, 1024);
-    le32_mut(&mut rec, 0x1C, 1024);
-    let mut offset = 0x38usize;
+    le32_mut(&mut rec, 0x18, len as u32);
+    le32_mut(&mut rec, 0x1C, len as u32);
+    let mut offset = first_attr;
     for attr in attrs {
         if offset + attr.len() + 4 > rec.len() {
             break;
@@ -707,20 +715,20 @@ fn mft_record(seq: u16, attrs: &[Vec<u8>], broken_fixup: bool) -> Vec<u8> {
     }
     le32_mut(&mut rec, offset, 0xFFFF_FFFF);
 
-    // Preserve the bytes that currently occupy each sector trailer in the USA
+    // Preserve the bytes that currently occupy each trailer in the USA
     // slots, then replace the trailers with the USN.  Fixup restores the saved
-    // bytes, so attributes that cross a sector boundary stay byte-exact.
-    let original = [[rec[510], rec[511]], [rec[1022], rec[1023]]];
-    le16_mut(&mut rec, 0x30, 0xBBAA);
-    rec[0x32..0x34].copy_from_slice(&original[0]);
-    rec[0x34..0x36].copy_from_slice(&original[1]);
+    // bytes, so attributes that cross a trailer stay byte-exact.
+    le16_mut(&mut rec, USA, 0xBBAA);
     let usn = if broken_fixup {
         [0xEEu8, 0xEEu8]
     } else {
         [0xAAu8, 0xBBu8]
     };
-    rec[510..512].copy_from_slice(&usn);
-    rec[1022..1024].copy_from_slice(&usn);
+    for stride in 0..strides {
+        let trailer = stride * 512 + 510;
+        rec.copy_within(trailer..trailer + 2, USA + 2 + stride * 2);
+        rec[trailer..trailer + 2].copy_from_slice(&usn);
+    }
     rec
 }
 
@@ -1021,13 +1029,27 @@ fn ntfs_mft_scan_bound_is_reported() {
             .iter()
             .map(lazare::fs::FsInfo::retained_bytes)
             .sum();
+    // D-831: the records are read one at a time, so little memory does not
+    // end the scan.
     let (results, stats, warnings) = direct_metadata_pass(&image, dir.path(), |opts| {
-        // 200 KiB / 1 KiB records: scan records 0..199 only.
         opts.max_memory = 200 * 1024 + held;
     });
     assert!(results.iter().any(|r| r.file.sha256 == sha256(&payload)));
-    assert_eq!(stats.mft_unscanned, 4_800);
-    assert!(warnings.iter().any(|w| w.code == "METADATA_MFT_LIMIT"));
+    assert_eq!(stats.mft_unscanned, 0);
+    assert!(warnings.iter().all(|w| w.code != "METADATA_MFT_LIMIT"));
+
+    let source = common::MemSource::new(image.clone());
+    let regions = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &regions);
+    // 200 KiB / 1 KiB records: scan records 0..199 only.
+    let limits = lazare::fs::MetadataLimits {
+        max_mft_scan_bytes: 200 * 1024,
+        ..DEFAULT_METADATA_LIMITS
+    };
+    let found = lazare::fs::ntfs::deleted_entries(&ctx, &image[..512], &limits).unwrap();
+    assert_eq!(found.scan.mft_unscanned, 4_800);
+    let name = found.entries.last().and_then(|e| e.name.as_deref());
+    assert_eq!(name, Some("bounded.png"));
 }
 
 /// D-210 (Low 5): stopping at the deleted-entry limit leaves records
@@ -1088,35 +1110,6 @@ fn encode_runlist(runs: &[(u64, Option<i64>)]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// In-memory image whose selected byte range always fails, for H-43 tests.
-struct FailingSource {
-    data: Vec<u8>,
-    fail_start: u64,
-    fail_end: u64,
-}
-
-impl ImageSource for FailingSource {
-    fn len(&self) -> u64 {
-        self.data.len() as u64
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let end = offset.saturating_add(buf.len() as u64);
-        if end > self.fail_start && offset < self.fail_end {
-            return Err(io::Error::other("synthetic metadata read failure"));
-        }
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start >= self.data.len() {
-            return Ok(0);
-        }
-        let n = buf.len().min(self.data.len() - start);
-        if let (Some(dst), Some(src)) = (buf.get_mut(..n), self.data.get(start..start + n)) {
-            dst.copy_from_slice(src);
-        }
-        Ok(n)
-    }
 }
 
 fn volume_ctx<'a>(
@@ -1201,7 +1194,7 @@ fn unreadable_fat32_head_is_recorded_not_silently_empty() {
         &DEFAULT_METADATA_LIMITS,
     )
     .unwrap();
-    assert!(entries.is_empty());
+    assert!(entries.entries.is_empty());
     let regions = log.lock().unwrap();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].offset, file_phys as u64);
@@ -1347,32 +1340,43 @@ fn synthetic_ntfs_image() -> Vec<u8> {
 /// The first run must start at LCN 4 (the boot sector pins that LCN).  Records
 /// are 1 KiB and the cluster size is 4 KiB.
 fn synthetic_ntfs_image_with(runs: &[u8], records: usize, image_len: usize) -> Vec<u8> {
-    const RECORD: usize = 1024;
+    synthetic_ntfs(512, 1024, runs, records, image_len)
+}
+
+/// The same with sectors of `bps` bytes and records of `record` bytes.
+fn synthetic_ntfs(
+    bps: usize,
+    record: usize,
+    runs: &[u8],
+    records: usize,
+    image_len: usize,
+) -> Vec<u8> {
     const MFT_LCN: usize = 4;
 
     let mut image = vec![0u8; image_len];
     let boot = &mut image[..512];
     boot[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
     boot[3..11].copy_from_slice(b"NTFS    ");
-    le16_mut(boot, 0x0B, 512);
-    boot[0x0D] = 8;
+    le16_mut(boot, 0x0B, bps as u16);
+    boot[0x0D] = (CLUSTER / bps) as u8;
     le16_mut(boot, 0x0E, 1);
     le16_mut(boot, 0x18, 63);
     le16_mut(boot, 0x1A, 255);
     le32_mut(boot, 0x20, 0);
-    le64_mut(boot, 0x28, (image_len / 512 - 1) as u64);
+    le64_mut(boot, 0x28, (image_len / bps - 1) as u64);
     le64_mut(boot, 0x30, MFT_LCN as u64);
     le64_mut(boot, 0x38, (MFT_LCN + 1) as u64);
-    boot[0x40] = 0xF6; // negative clusters-per-record: 1 KiB records
+    boot[0x40] = (record.ilog2() as u8).wrapping_neg(); // the record size as a power of two
     le64_mut(boot, 0x48, 0x2026_1128);
     boot[510..512].copy_from_slice(&[0x55, 0xAA]);
 
-    let mft0 = mft_record(
+    let mft0 = mft_record_of(
+        record,
         1,
         &[
             resident_attr(0x10, &standard_info()),
             resident_attr(0x30, &file_name_value("$MFT")),
-            nonresident_attr(0x80, runs, (records * RECORD) as u64, 0),
+            nonresident_attr(0x80, runs, (records * record) as u64, 0),
         ],
         false,
     );
@@ -1380,13 +1384,14 @@ fn synthetic_ntfs_image_with(runs: &[u8], records: usize, image_len: usize) -> V
     let mut bitmap = vec![0u8; bitmap_len];
     // The boot sector's cluster is in use on every NTFS volume (D-492).
     bitmap[0] |= 1;
-    let mft_clusters = (records * RECORD).div_ceil(CLUSTER);
+    let mft_clusters = (records * record).div_ceil(CLUSTER);
     for cluster in MFT_LCN..MFT_LCN + mft_clusters {
         if let Some(byte) = bitmap.get_mut(cluster / 8) {
             *byte |= 1u8 << (cluster % 8);
         }
     }
-    let mut bitmap_rec = mft_record(
+    let mut bitmap_rec = mft_record_of(
+        record,
         1,
         &[
             resident_attr(0x10, &standard_info()),
@@ -1398,10 +1403,10 @@ fn synthetic_ntfs_image_with(runs: &[u8], records: usize, image_len: usize) -> V
     bitmap_rec[0x16] = 1; // $Bitmap is in use; parse() requires it
 
     let mft_off = MFT_LCN * CLUSTER;
-    image[mft_off..mft_off + RECORD].copy_from_slice(&mft0);
-    image[mft_off + RECORD..mft_off + 2 * RECORD].copy_from_slice(&mft0);
-    let bitmap_off = mft_off + 6 * RECORD;
-    image[bitmap_off..bitmap_off + RECORD].copy_from_slice(&bitmap_rec);
+    image[mft_off..mft_off + record].copy_from_slice(&mft0);
+    image[mft_off + record..mft_off + 2 * record].copy_from_slice(&mft0);
+    let bitmap_off = mft_off + 6 * record;
+    image[bitmap_off..bitmap_off + record].copy_from_slice(&bitmap_rec);
     image
 }
 
@@ -1532,6 +1537,13 @@ fn d490_overflowing_run_vcn_spoils_only_its_own_record() {
     );
 }
 
+/// Where the resident `$Bitmap` value of [`synthetic_ntfs_image`] starts:
+/// after the three attribute headers of its record.
+fn bitmap_value_at() -> usize {
+    let bitmap_rec = 4 * CLUSTER + 6 * 1024;
+    bitmap_rec + 0x38 + align8(0x18 + 72) + align8(0x18 + 0x42 + 14) + 0x18
+}
+
 /// D-492: a `$Bitmap` that marks the volume's own boot sector, `$MFT` and
 /// `$Bitmap` clusters free is refused, instead of reporting every cluster as
 /// free and carving allocated space as if it were unallocated. D-600: the
@@ -1542,9 +1554,7 @@ fn d600_zeroed_ntfs_bitmap_keeps_the_volume_not_all_free() {
     let mut image = synthetic_ntfs_image();
     let source = common::MemSource::new(image.clone());
     lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
-    // The resident $Bitmap value starts after the three attribute headers.
-    let bitmap_rec = 4 * CLUSTER + 6 * 1024;
-    let value = bitmap_rec + 0x38 + align8(0x18 + 72) + align8(0x18 + 0x42 + 14) + 0x18;
+    let value = bitmap_value_at();
     // Byte 0 holds the boot sector's cluster and the first $MFT clusters.
     assert_eq!(image[value], 0xF1, "first bitmap byte of the fixture");
     image[value] = 0;
@@ -3117,6 +3127,8 @@ fn d605_ntfs_pieces_kept_by_one_scan_are_bounded() {
 
     let mut tight = DEFAULT_METADATA_LIMITS;
     tight.max_work_bytes = 3 * std::mem::size_of::<lazare::fs::MetadataPiece>() as u64;
+    // Without the cluster map the volume's own records are not kept.
+    tight.max_bitmap_bytes = 0;
     let cut = run(&tight);
     let entry = named(&cut, "fragments.png").expect("the entry keeps what fits");
     assert_eq!(entry.pieces.len(), 3);
@@ -3291,4 +3303,769 @@ fn d742_metadata_analysis_and_validation_are_metered() {
     assert!(results.is_empty());
     assert_eq!(stats.work_limited, 1);
     assert!(warnings.iter().any(|w| w.code == "WORK_LIMIT"));
+}
+
+// ---------------------------------------------------------------------------
+// D-825: a row is annotated only when its file holds the deleted file's bytes.
+// ---------------------------------------------------------------------------
+
+/// A deleted NTFS file in two runs, `head` clusters from cluster 100 on and
+/// the rest from cluster 80 on, with filler behind the first run.
+fn ntfs_with_split_file(name: &str, payload: &[u8], head: usize) -> Vec<u8> {
+    let mut image = synthetic_ntfs_image();
+    let cut = head * CLUSTER;
+    let first = 100 * CLUSTER;
+    let second = 80 * CLUSTER;
+    let filler = first + cut..first + payload.len() + CLUSTER;
+    image[filler].fill(0x5A);
+    image[first..first + cut].copy_from_slice(&payload[..cut]);
+    image[second..second + payload.len() - cut].copy_from_slice(&payload[cut..]);
+    let rest = u64::try_from((payload.len() - cut).div_ceil(CLUSTER)).unwrap();
+    insert_mft_record(
+        &mut image,
+        9,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value(name)),
+            nonresident_attr(
+                0x80,
+                &[
+                    runlist(u64::try_from(head).unwrap(), 100),
+                    runlist(rest, -20),
+                ]
+                .concat(),
+                payload.len() as u64,
+                0,
+            ),
+        ],
+        false,
+    );
+    image
+}
+
+fn row_notes(row: &Value) -> Vec<String> {
+    row["metadata_notes"]
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A database names its own length, so the carve that reads on over the gap
+/// has the size of the deleted file and other bytes. The recovered file used
+/// to be dropped, and its name given to the wrong carve.
+#[test]
+fn d825_a_carve_of_the_same_place_and_size_does_not_replace_the_file() {
+    let payload = include_bytes!("fixtures/d152_btree.sqlite").to_vec();
+    let image = ntfs_with_split_file("ledger.sqlite", &payload, 3);
+    for validate in ["structure", "decode"] {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = scan_with(
+            &image,
+            dir.path(),
+            true,
+            &["--types", "sqlite", "--validate", validate],
+        );
+        let rows = scan.report["files"].as_array().unwrap();
+        let whole = row_by_hash(&scan.report, &sha256(&payload));
+        assert_eq!(whole["source"], "metadata");
+        assert_eq!(whole["original_name"], "ledger.sqlite");
+        assert_eq!(whole["fragments"].as_array().unwrap().len(), 2);
+        assert!(scan.files.contains(&payload));
+        let carved = rows
+            .iter()
+            .find(|row| row["source"] == "carve")
+            .unwrap_or_else(|| panic!("the carve stays: {}", scan.report));
+        assert_eq!(carved["offset"], whole["offset"]);
+        assert_eq!(carved["size"], whole["size"]);
+        assert_ne!(carved["sha256"], whole["sha256"]);
+        assert!(carved["original_name"].is_null(), "{carved}");
+        let seq = |row: &Value| row["seq"].as_u64().unwrap();
+        assert!(row_notes(whole).contains(&format!("differs_from_seq_{}", seq(carved))));
+        assert!(row_notes(carved).contains(&format!("differs_from_seq_{}", seq(whole))));
+        let summary = scan.report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["code"] == "METADATA")
+            .unwrap();
+        assert!(
+            summary["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 added file(s) start where another row starts and hold other bytes"),
+            "{summary}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D-827: a FAT file that was split went around clusters that were taken.
+// ---------------------------------------------------------------------------
+
+/// What lies between the two parts of a split file.
+#[derive(Clone, Copy, PartialEq)]
+enum Gap {
+    /// Clusters in use.
+    Live,
+    /// Free clusters that another deleted entry starts at.
+    Deleted,
+    /// Free clusters that nothing names.
+    Unnamed,
+}
+
+/// A FAT32 volume with one deleted file, split after `head` clusters around a
+/// gap of `len` clusters.
+fn fat_image_with_split_file(payload: &[u8], head: usize, len: usize, gap: Gap) -> Vec<u8> {
+    let mut image = fat32_volume_sectors_spc(2048, 8);
+    let at = |cluster: usize| DATA_START + (cluster - 2) * CLUSTER;
+    let first = 3usize;
+    let cut = head * CLUSTER;
+    let tail = first + head + len;
+    image[at(first)..at(first) + cut].copy_from_slice(&payload[..cut]);
+    image[at(first + head)..at(tail)].fill(0x5A);
+    image[at(tail)..at(tail) + payload.len() - cut].copy_from_slice(&payload[cut..]);
+    let entry = |name: &[u8; 11], cluster: usize, size: usize| {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = 0x20;
+        entry[0x1A..0x1C].copy_from_slice(&u16::try_from(cluster).unwrap().to_le_bytes());
+        entry[0x1C..0x20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        entry
+    };
+    let mut root = entry(b"\xE5PLIT   BIN", first, payload.len()).to_vec();
+    match gap {
+        Gap::Live => {
+            root.extend(entry(b"KEPT    TMP", first + head, len * CLUSTER));
+            for cluster in first + head..tail {
+                let next = if cluster + 1 == tail {
+                    0x0FFF_FFFFu32
+                } else {
+                    u32::try_from(cluster + 1).unwrap()
+                };
+                let slot = 512 + cluster * 4;
+                image[slot..slot + 4].copy_from_slice(&next.to_le_bytes());
+            }
+        }
+        Gap::Deleted => root.extend(entry(b"\xE5PACER  TMP", first + head, len * CLUSTER)),
+        Gap::Unnamed => {}
+    }
+    image[at(2)..at(2) + root.len()].copy_from_slice(&root);
+    image
+}
+
+#[test]
+fn d827_a_split_fat_file_is_read_around_the_clusters_that_were_taken() {
+    let database = include_bytes!("fixtures/d152_btree.sqlite").to_vec();
+    for (name, payload, head) in [
+        ("sqlite", database, 4),
+        ("png", corpus("png/png_07_small_200x150.png"), 2),
+        ("jpeg", corpus("jpeg/jpeg_01_baseline_640x480.jpg"), 2),
+        ("pdf", corpus("pdf/pdf_09_text_long.pdf"), 1),
+    ] {
+        for (gap, note) in [
+            (Gap::Live, "layout_skips_allocated_clusters"),
+            (Gap::Deleted, "layout_skips_clusters_of_deleted_files"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let image = fat_image_with_split_file(&payload, head, 3, gap);
+            let scan = scan_with(&image, dir.path(), true, &["--types", name]);
+            let row = reused_row(&scan.report, &sha256(&payload));
+            assert_eq!(row["validity"], "structural", "{name}: {row}");
+            assert_eq!(row["overwritten_clusters"], 0, "{name}");
+            assert_eq!(row["original_name"], "_PLIT.BIN", "{name}");
+            assert!(row["contiguous_assumed"].is_null(), "{name}: {row}");
+            assert!(row_notes(row).iter().any(|n| n == note), "{name}: {row}");
+            assert_eq!(row["fragments"].as_array().unwrap().len(), 2, "{name}");
+            assert!(row["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| check["name"] == "cluster_layout" && check["ok"].is_null()));
+            assert!(scan.files.contains(&payload), "{name}");
+        }
+    }
+}
+
+/// D-833: on a disk with several volumes the pass puts a file into the folder
+/// of its volume, as the scan does.
+#[test]
+fn d833_files_of_several_volumes_go_into_the_folder_of_their_volume() {
+    let payloads = [
+        corpus("png/png_07_small_200x150.png"),
+        corpus("jpeg/jpeg_01_baseline_640x480.jpg"),
+    ];
+    let volumes = payloads
+        .each_ref()
+        .map(|payload| fat_image_with_split_file(payload, 2, 3, Gap::Live));
+    let second = 2048 + (volumes[0].len() / 512) as u64;
+    let image = common::mbr_image(&[(2048, 0x0C, &volumes[0]), (second, 0x0C, &volumes[1])]);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), true, &["--manifest"]);
+    let manifest = fs::read_to_string(dir.path().join("out/SHA256SUMS")).unwrap();
+    for (payload, folder) in payloads.iter().zip(["part1/", "part2/"]) {
+        let row = row_by_hash(&scan.report, &sha256(payload));
+        assert_eq!(row["source"], "metadata", "{row}");
+        let path = row["path"].as_str().unwrap();
+        assert!(path.starts_with(folder), "{path}");
+        assert_eq!(
+            &fs::read(dir.path().join("out").join(path)).unwrap(),
+            payload
+        );
+        assert!(manifest.contains(path), "{manifest}");
+    }
+}
+
+/// A place that nothing supports is not invented, and a layout that does not
+/// check out is not written: the run from the first cluster stays, labelled
+/// as before.
+#[test]
+fn d827_a_layout_is_kept_only_for_a_whole_file() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let dir = tempfile::tempdir().unwrap();
+    let image = fat_image_with_split_file(&payload, 2, 3, Gap::Unnamed);
+    let scan = scan_with(&image, dir.path(), true, &["--types", "png"]);
+    assert!(scan.files.iter().all(|f| *f != payload));
+
+    // The gap is in use, and the file's last cluster was overwritten.
+    let mut image = fat_image_with_split_file(&payload, 2, 3, Gap::Live);
+    let clusters = payload.len().div_ceil(CLUSTER);
+    let last = DATA_START + (3 + clusters - 1 + 3 - 2) * CLUSTER;
+    image[last..last + CLUSTER].fill(0xA5);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), true, &["--types", "png"]);
+    for row in metadata_rows(&scan.report) {
+        assert_eq!(row["validity"], "partial", "{row}");
+        assert_eq!(row["contiguous_assumed"], true, "{row}");
+        assert_eq!(row["overwritten_clusters"], 3, "{row}");
+        assert_eq!(reallocated_notes(row), 1, "{row}");
+    }
+}
+
+/// D-825: the directory entry of a file that the scan joined from its pieces
+/// still gives it its name, though the entry alone could not find the pieces.
+#[test]
+fn d825_a_joined_file_gets_the_name_of_the_entry_that_starts_there() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let dir = tempfile::tempdir().unwrap();
+    let image = fat_image_with_split_file(&payload, 2, 3, Gap::Unnamed);
+    let scan = scan_with(
+        &image,
+        dir.path(),
+        true,
+        &["--types", "png", "--recover", "fragments"],
+    );
+    let row = row_by_hash(&scan.report, &sha256(&payload));
+    assert_eq!(row["source"], "joined", "{row}");
+    assert_eq!(row["original_name"], "_PLIT.BIN", "{row}");
+    assert_eq!(
+        scan.report["files"].as_array().unwrap().len(),
+        1,
+        "{}",
+        scan.report
+    );
+}
+
+/// D-829: the words that the update sequence protects are 512 bytes apart on
+/// every volume. One word per sector was read on a volume with 4096-byte
+/// sectors, and the other seven were left in the data of a resident file.
+#[test]
+fn d829_update_sequences_are_512_bytes_apart_on_4096_byte_sectors() {
+    const RECORD: usize = 4096;
+    let payload = png_with_text(2000);
+    assert!(payload.len() > 2000 && payload.len() < RECORD - 512);
+    let mut image = synthetic_ntfs(4096, RECORD, &runlist(16, 4), 16, 8 * 1024 * 1024);
+    let record = mft_record_of(
+        RECORD,
+        5,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("resident.png")),
+            resident_attr(0x80, &payload),
+        ],
+        false,
+    );
+    let at = 4 * CLUSTER + 9 * RECORD;
+    image[at..at + RECORD].copy_from_slice(&record);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), true, &[]);
+    assert_eq!(scan.report["filesystem"]["bytes_per_sector"], 4096);
+    let row = row_by_hash(&scan.report, &sha256(&payload));
+    assert_eq!(row["original_name"], "resident.png", "{row}");
+    assert_eq!(row["source"], "metadata", "{row}");
+}
+
+// ---------------------------------------------------------------------------
+// D-828: records in free space.
+// ---------------------------------------------------------------------------
+
+/// An `$MFT` record of a file in runs of `(clusters, first cluster)`, as the
+/// record of a live file has it: with the space that the runs take.
+fn file_record(name: &str, runs: &[(u64, u64)], cluster: usize, size: usize) -> Vec<u8> {
+    let mut last = 0i32;
+    let mut list = Vec::new();
+    for &(clusters, first) in runs {
+        let first = i32::try_from(first).unwrap();
+        list.extend([0x41, u8::try_from(clusters).unwrap()]);
+        list.extend((first - last).to_le_bytes());
+        last = first;
+    }
+    let mut data = nonresident_attr(0x80, &list, size as u64, 0);
+    let clusters: u64 = runs.iter().map(|run| run.0).sum();
+    le64_mut(&mut data, 0x28, clusters * cluster as u64);
+    let mut record = mft_record(
+        7,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value(name)),
+            data,
+        ],
+        false,
+    );
+    record[0x16] = 1; // it was in use when the volume was formatted
+    le32_mut(&mut record, 0x2C, 40); // its own number
+    record
+}
+
+const OLD_RECORD: usize = 5 * 1024 * 1024;
+
+/// `image` with an old record in free space and the file it names, in two
+/// parts that no carver can join: the second lies before the first.
+fn with_old_record(mut image: Vec<u8>, cluster: usize, payload: &[u8]) -> Vec<u8> {
+    let head = payload.len().div_ceil(cluster) / 2;
+    let rest = payload.len().div_ceil(cluster) - head;
+    let (first, second) = (3 * 1024 * 1024 / cluster, 2 * 1024 * 1024 / cluster);
+    let cut = head * cluster;
+    image[first * cluster..][..cut].copy_from_slice(&payload[..cut]);
+    image[first * cluster + cut..][..payload.len()].fill(0x5A);
+    image[second * cluster..][..payload.len() - cut].copy_from_slice(&payload[cut..]);
+    let runs = [(head as u64, first as u64), (rest as u64, second as u64)];
+    let record = file_record("holiday.png", &runs, cluster, payload.len());
+    image[OLD_RECORD..OLD_RECORD + record.len()].copy_from_slice(&record);
+    image
+}
+
+fn metadata_message(report: &Value) -> &str {
+    report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "METADATA")
+        .and_then(|w| w["message"].as_str())
+        .expect("the summary of the metadata pass")
+}
+
+const ORPHANS: [&str; 4] = ["--types", "png", "--recover", "orphans"];
+
+/// The volume can be NTFS again, with other clusters, or something else: the
+/// record says how large its clusters were.
+#[test]
+fn d828_an_old_mft_record_in_free_space_gives_its_file_back() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    for (volume, cluster) in [
+        (synthetic_ntfs_image(), CLUSTER),
+        (synthetic_ntfs_image(), 1024),
+        (fat32_volume_sectors_spc(16384, 8), CLUSTER),
+        (fat32_volume_sectors_spc(16384, 1), CLUSTER),
+    ] {
+        let image = with_old_record(volume, cluster, &payload);
+        let dir = tempfile::tempdir().unwrap();
+        let plain = scan_with(&image, dir.path(), true, &["--types", "png"]);
+        assert!(plain.files.iter().all(|f| *f != payload));
+        assert!(!metadata_message(&plain.report).contains("old record"));
+        assert!(plain.report["options"].get("metadata_orphans").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let scan = scan_with(&image, dir.path(), false, &ORPHANS);
+        assert_eq!(scan.exit, 0);
+        assert!(scan.files.contains(&payload));
+        let row = row_by_hash(&scan.report, &sha256(&payload));
+        assert_eq!(row["original_name"], "holiday.png", "{row}");
+        assert_eq!(row["validity"], "structural", "never verified: {row}");
+        assert_eq!(row["overwritten_clusters"], 0, "{row}");
+        assert_eq!(row["fragments"].as_array().unwrap().len(), 2, "{row}");
+        assert_eq!(row_notes(row)[0], "orphan_record", "{row}");
+        let text = metadata_message(&scan.report);
+        assert!(
+            text.contains("1 old record(s) in ") && text.contains("1 file(s) taken from them"),
+            "{text}"
+        );
+        assert_eq!(scan.report["options"]["metadata_orphans"], true);
+    }
+    let schema = include_str!("../docs/report.schema.json");
+    let schema: Value = serde_json::from_str(schema).unwrap();
+    assert_eq!(
+        schema["$defs"]["options"]["properties"]["metadata_orphans"]["type"],
+        "boolean"
+    );
+}
+
+/// `mkntfs` begins the `$MFT` 16 KiB into the volume. When the volume becomes
+/// exFAT that place lies in front of the first cluster, in space that aligns
+/// the tables and is not written. FAT32 with many reserved sectors is the same.
+#[test]
+fn d828_an_old_mft_record_in_front_of_the_first_cluster_is_read() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let mut volume = fat32_volume_sectors_spc(16384, 8);
+    let more = 64u16; // sectors
+    volume.splice(512..512, vec![0u8; usize::from(more) * 512]);
+    le16_mut(&mut volume, 0x0E, 1 + more);
+    le32_mut(&mut volume, 0x20, 16384 + u32::from(more));
+    let mut image = with_old_record(volume, CLUSTER, &payload);
+    image.copy_within(OLD_RECORD..OLD_RECORD + 1024, 16 * 1024);
+    image[OLD_RECORD..OLD_RECORD + 1024].fill(0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), false, &ORPHANS);
+    assert_eq!(scan.report["filesystem"]["kind"], "fat32");
+    let row = row_by_hash(&scan.report, &sha256(&payload));
+    assert_eq!(row["original_name"], "holiday.png", "{row}");
+    let text = metadata_message(&scan.report);
+    assert!(text.contains("1 old record(s) in "), "{text}");
+}
+
+/// An old record is no proof that its clusters still hold the file.
+#[test]
+fn d828_an_old_record_counts_only_for_a_whole_file_in_free_clusters() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let second = 2 * 1024 * 1024usize;
+    let image = with_old_record(fat32_volume_sectors_spc(16384, 8), CLUSTER, &payload);
+    let left_out = |image: &[u8], why: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = scan_with(image, dir.path(), false, &ORPHANS);
+        assert!(metadata_rows(&scan.report).is_empty(), "{why}");
+        let text = metadata_message(&scan.report);
+        assert!(
+            text.contains("0 file(s) taken from them and 1 left out"),
+            "{why}: {text}"
+        );
+        assert_eq!(scan.exit, 0, "{why}: no loss to report");
+    };
+    let mut overwritten = image.clone();
+    overwritten[second..second + 512].fill(0xA5);
+    left_out(&overwritten, "other bytes in the second part");
+
+    // The bytes are all there, in a cluster that a live file has by now.
+    let mut taken = image;
+    let data_start = 512 + (16384usize * 4 + 1024).div_ceil(512) * 512;
+    let cluster = 2 + (second - data_start) / CLUSTER;
+    taken[512 + cluster * 4..][..4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    left_out(&taken, "a cluster in use");
+}
+
+/// What the volume knows about a file comes before what an old record says.
+#[test]
+fn d828_an_old_record_does_not_rename_a_file_that_the_volume_names() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let mut image = ntfs_with_deleted_file("new name.png", &payload, 100);
+    let clusters = payload.len().div_ceil(CLUSTER) as u64;
+    let old = file_record("old name.png", &[(clusters, 100)], CLUSTER, payload.len());
+    image[OLD_RECORD..OLD_RECORD + old.len()].copy_from_slice(&old);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), false, &ORPHANS);
+    let rows = scan.report["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["original_name"], "new name.png");
+    assert!(metadata_message(&scan.report).contains("suppressed 1 duplicate(s)"));
+}
+
+/// A search that has to stop early says so.
+#[test]
+fn d828_records_that_were_not_searched_are_named() {
+    let payload = corpus("png/png_07_small_200x150.png");
+    let mut image = with_old_record(synthetic_ntfs_image(), CLUSTER, &payload);
+    image.copy_within(OLD_RECORD..OLD_RECORD + 1024, OLD_RECORD + 1024);
+    let source = common::MemSource::new(image.clone());
+    let info = lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
+    let regions = RegionLog::default();
+    let ctx = volume_ctx(&source, info.length, &regions);
+    let find = |max_work_bytes: u64| {
+        let limits = lazare::fs::MetadataLimits {
+            max_work_bytes,
+            ..lazare::fs::DEFAULT_METADATA_LIMITS
+        };
+        let found = lazare::fs::orphans::Orphans::find(&ctx, &info, &limits).unwrap();
+        found.stats
+    };
+    let all = find(1 << 20);
+    assert_eq!((all.records, all.full), (2, false));
+    assert_eq!(all.searched_bytes, all.free_bytes);
+    let one = find(8);
+    assert_eq!((one.records, one.full), (1, true));
+
+    // A bitmap that calls the boot sector free says nothing about the rest.
+    image[bitmap_value_at()] = 0;
+    let dir = tempfile::tempdir().unwrap();
+    let (results, stats, warnings) =
+        direct_metadata_pass(&image, dir.path(), |opts| opts.metadata_orphans = true);
+    assert!(results.is_empty());
+    assert_eq!(stats.orphans, lazare::scan::OrphanPassStats::default());
+    let limit = warnings
+        .iter()
+        .find(|w| w.code == "METADATA_ORPHAN_LIMIT")
+        .unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(limit.incomplete());
+}
+
+/// A FAT32 volume after a quick format, with an old directory in clusters 3
+/// and 5: a live file with a long name, a split one with the file it was
+/// split around, a deleted one, and, in the second cluster, one more file.
+/// Returns the payloads with their names.
+fn reformatted_fat() -> (Vec<u8>, Vec<(&'static str, Vec<u8>)>) {
+    let mut image = fat32_volume_sectors_spc(4096, 8);
+    let data_start = 512 + (4096usize * 4 + 1024).div_ceil(512) * 512;
+    let at = |cluster: usize| data_start + (cluster - 2) * CLUSTER;
+    let files = vec![
+        ("holiday photo.png", corpus("png/png_07_small_200x150.png")),
+        ("SPLIT.JPG", corpus("jpeg/jpeg_01_baseline_640x480.jpg")),
+        ("_ONE.PDF", corpus("pdf/pdf_09_text_long.pdf")),
+        ("LAST.PNG", png_with_text(5000)),
+    ];
+    let entry = |name: &[u8; 11], cluster: usize, size: usize| {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = 0x20;
+        entry[0x1A..0x1C].copy_from_slice(&u16::try_from(cluster).unwrap().to_le_bytes());
+        entry[0x1C..0x20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        entry
+    };
+    let directory = |name: &[u8; 11], cluster: usize| {
+        let mut directory = entry(name, cluster, 0);
+        directory[11] = 0x10;
+        directory
+    };
+    let short = b"HOLIDA~1PNG";
+    let name: Vec<u16> = "holiday photo.png".encode_utf16().collect();
+    let sum = short_checksum(short);
+    let mut first = vec![directory(b".          ", 3), directory(b"..         ", 0)];
+    first.push(lfn_entry(0x42, sum, &name[13..], false));
+    first.push(lfn_entry(0x01, sum, &name[..13], false));
+    first.push(entry(short, 40, files[0].1.len()));
+    // Split after two clusters, around the three clusters of another file.
+    first.push(entry(b"SPLIT   JPG", 80, files[1].1.len()));
+    first.push(entry(b"GAP     TMP", 82, 3 * CLUSTER));
+    first.push(entry(b"\xE5ONE    PDF", 150, files[2].1.len()));
+    while first.len() < CLUSTER / 32 {
+        first.push(entry(b"EMPTY   TXT", 0, 0));
+    }
+    let last = [entry(b"LAST    PNG", 200, files[3].1.len())];
+    image[at(3)..at(4)].copy_from_slice(&first.concat());
+    image[at(5)..at(5) + 32].copy_from_slice(&last.concat());
+    for (cluster, file) in [(40, 0), (150, 2), (200, 3)] {
+        let bytes = &files[file].1;
+        image[at(cluster)..at(cluster) + bytes.len()].copy_from_slice(bytes);
+    }
+    let split = &files[1].1;
+    image[at(80)..at(82)].copy_from_slice(&split[..2 * CLUSTER]);
+    image[at(82)..at(85)].fill(0x5A);
+    image[at(85)..at(85) + split.len() - 2 * CLUSTER].copy_from_slice(&split[2 * CLUSTER..]);
+    (image, files)
+}
+
+#[test]
+fn d828_an_old_fat_directory_in_free_space_gives_its_files_back() {
+    let (image, files) = reformatted_fat();
+    let types = ["--types", "png,jpeg,pdf"];
+    let dir = tempfile::tempdir().unwrap();
+    let plain = scan_with(&image, dir.path(), true, &types);
+    assert!(metadata_message(&plain.report).contains("examined 0 candidate(s)"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = types.to_vec();
+    args.extend(["--recover", "orphans"]);
+    let scan = scan_with(&image, dir.path(), false, &args);
+    for (name, payload) in &files {
+        let row = row_by_hash(&scan.report, &sha256(payload));
+        assert_eq!(row["original_name"], *name, "{row}");
+        // A carved file keeps the label that the scan gave it.
+        if row["source"] == "metadata" {
+            assert_eq!(row["validity"], "structural", "{name}: {row}");
+        }
+        assert_eq!(row_notes(row)[0], "orphan_record", "{name}: {row}");
+        let split = row_notes(row)
+            .iter()
+            .any(|n| n == "layout_skips_clusters_of_deleted_files");
+        assert_eq!(split, *name == "SPLIT.JPG", "{row}");
+    }
+    let text = metadata_message(&scan.report);
+    assert!(
+        text.contains("2 old record(s) in ") && text.contains("4 file(s) taken from them"),
+        "{text}"
+    );
+}
+
+/// What only looks like a directory is not one.
+#[test]
+fn d828_other_bytes_in_free_space_are_no_fat_directory() {
+    let (image, files) = reformatted_fat();
+    let records = |image: &[u8]| {
+        let source = common::MemSource::new(image.to_vec());
+        let info = lazare::fs::detect(&source, image.len() as u64, None, None).unwrap();
+        let regions = RegionLog::default();
+        let ctx = volume_ctx(&source, info.length, &regions);
+        let limits = lazare::fs::DEFAULT_METADATA_LIMITS;
+        let found = lazare::fs::orphans::Orphans::find(&ctx, &info, &limits).unwrap();
+        found.stats.records
+    };
+    assert_eq!(records(&image), 2);
+    let data_start = 512 + (4096usize * 4 + 1024).div_ceil(512) * 512;
+    let second = data_start + 3 * CLUSTER;
+    type Damage = dyn Fn(&mut [u8]);
+    let damage: [(&str, &Damage); 6] = [
+        ("a lower-case short name", &|d| d[0] = b'l'),
+        ("a reserved attribute", &|d| d[11] |= 0x80),
+        ("no such date", &|d| {
+            d[0x18..0x1A].copy_from_slice(&[0xFF, 0xFF])
+        }),
+        ("a cluster past the volume", &|d| d[0x15] = 0x0F),
+        ("bytes behind the last entry", &|d| d[CLUSTER - 1] = 1),
+        ("only a label", &|d| d[11] = 0x08),
+    ];
+    for (what, change) in damage {
+        let mut image = image.clone();
+        change(&mut image[second..second + CLUSTER]);
+        assert_eq!(records(&image), 1, "{what}");
+    }
+    // The first cluster moved: its own entry names another place.
+    let mut image = image;
+    image.copy_within(
+        data_start + CLUSTER..data_start + 2 * CLUSTER,
+        data_start + 300 * CLUSTER,
+    );
+    assert_eq!(records(&image), 2);
+    // File content is no directory either.
+    let mut image = fat32_volume_sectors_spc(4096, 8);
+    let mut at = data_start + CLUSTER;
+    for (_, payload) in &files {
+        image[at..at + payload.len()].copy_from_slice(payload);
+        at += payload.len().next_multiple_of(CLUSTER);
+    }
+    let mut state = 0x2545_F491u32;
+    for byte in &mut image[at..at + 200 * CLUSTER] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *byte = state as u8;
+    }
+    image[at + 200 * CLUSTER..][..2 * CLUSTER].fill(b' ');
+    image[at + 210 * CLUSTER..][..2 * CLUSTER].fill(b'A');
+    assert_eq!(records(&image), 0);
+}
+
+/// Offset of the directory `depth` levels below the root of [`nested_fat`].
+fn nested_directory(depth: usize) -> usize {
+    DATA_START + (1 + 2 * depth) * CLUSTER
+}
+
+/// A FAT32 volume with `depth` directories, each inside the one before, and a
+/// deleted PNG in each. The root holds the first of them, and one more
+/// directory with a deleted PNG.
+fn nested_fat(depth: usize) -> Vec<u8> {
+    let mut image = fat32_volume_sectors_spc(2048, 8);
+    let entry = |name: &[u8; 11], attributes: u8, cluster: usize, size: usize| {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = attributes;
+        entry[0x1A..0x1C].copy_from_slice(&u16::try_from(cluster).unwrap().to_le_bytes());
+        entry[0x1C..0x20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        entry
+    };
+    let png = png_1x1();
+    let mut put = |directory: usize, slot: usize, entry: [u8; 32]| {
+        let at = directory + slot * 32;
+        image[at..at + 32].copy_from_slice(&entry);
+    };
+    let mut parent = DATA_START;
+    for level in 0..=depth {
+        // The last one is the second directory of the root.
+        let parent_of = if level == depth { DATA_START } else { parent };
+        let cluster = 3 + 2 * level;
+        put(
+            parent_of,
+            usize::from(level == depth),
+            entry(b"DIRECTORY  ", 0x10, cluster, 0),
+        );
+        parent = nested_directory(level);
+        let name: [u8; 11] = format!("\u{1}{level:07}PNG")
+            .into_bytes()
+            .try_into()
+            .unwrap();
+        let mut file = entry(&name, 0x20, cluster + 1, png.len());
+        file[0] = 0xE5;
+        put(parent, 2, file);
+    }
+    for level in 0..=depth {
+        let at = nested_directory(level) + CLUSTER;
+        image[at..at + png.len()].copy_from_slice(&png);
+        let fat = 512 + (3 + 2 * level) * 4;
+        image[fat..fat + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    }
+    image
+}
+
+/// D-831: the walk of a FAT volume ended eight directories below the root.
+/// What it leaves out for another reason is counted.
+#[test]
+fn d831_fat_directories_are_read_however_deep_they_lie() {
+    let image = nested_fat(40);
+    let source = common::MemSource::new(image.clone());
+    let regions = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &regions);
+    let read = |limits: &lazare::fs::MetadataLimits| {
+        lazare::fs::fat32::deleted_entries(&ctx, &image[..512], limits).unwrap()
+    };
+    let all = read(&DEFAULT_METADATA_LIMITS);
+    assert_eq!(all.entries.len(), 41);
+    assert_eq!(all.scan, lazare::fs::MetadataScanStats::default());
+    let some = read(&lazare::fs::MetadataLimits {
+        max_mft_scan_bytes: 10 * CLUSTER as u64,
+        ..DEFAULT_METADATA_LIMITS
+    });
+    assert_eq!(some.entries.len(), 9);
+    assert_eq!(some.scan.dirs_unread, 1, "{:?}", some.scan);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, warnings) = direct_metadata_pass(&image, dir.path(), |o| o.max_candidates = 5);
+    let limit = warnings
+        .iter()
+        .find(|w| w.code == "METADATA_MFT_LIMIT")
+        .unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(limit.incomplete());
+    assert!(limit.message.contains("so deleted files may be missing"));
+}
+
+/// D-831: one directory cluster that could not be read ended the pass over the
+/// whole volume.
+#[test]
+fn d831_an_unreadable_fat_directory_costs_only_its_own_files() {
+    let image = nested_fat(6);
+    let lost = nested_directory(3) as u64;
+    let source = FailingSource {
+        data: image.clone(),
+        fail_start: lost,
+        fail_end: lost + 512,
+    };
+    let regions = RegionLog::default();
+    let ctx = volume_ctx(&source, image.len() as u64, &regions);
+    let found =
+        lazare::fs::fat32::deleted_entries(&ctx, &image[..512], &DEFAULT_METADATA_LIMITS).unwrap();
+    // Those of the three directories above it and of the other one.
+    assert_eq!(found.entries.len(), 4);
+    assert_eq!(found.scan.dirs_skipped, 1);
+    assert_eq!(regions.lock().unwrap().len(), 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, warnings) = metadata_pass_on(&image, &source, dir.path(), |_| {});
+    let skipped = warnings
+        .iter()
+        .find(|w| w.code == "METADATA_MFT_SKIPPED")
+        .unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(skipped.incomplete());
+    assert!(skipped
+        .message
+        .contains("directory walk skipped 1 cluster(s)"));
 }

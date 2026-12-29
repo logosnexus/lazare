@@ -1,6 +1,7 @@
 //! Optional deleted-metadata pass: files recovered from filesystem metadata.
 
 use super::*;
+use crate::fs::orphans::Orphans;
 
 /// Counters for the optional deleted-metadata pass.
 #[derive(Debug, Default, Clone, Copy)]
@@ -23,6 +24,9 @@ pub struct MetadataPassStats {
     pub clipped: usize,
     /// New rows whose bytes extend a prefix the normal scan had carved (D-151).
     pub extended: usize,
+    /// New rows that start where another row starts and hold other bytes
+    /// (D-825).
+    pub differing: usize,
     /// True when the pass stopped at its time limit.
     pub time_limited: bool,
     /// True when a Ctrl-C stopped the pass (D-290).
@@ -42,6 +46,21 @@ pub struct MetadataPassStats {
     /// D-742: entries skipped because their analysis or decode check reached
     /// `--max-work-per-candidate`.
     pub work_limited: usize,
+    /// What `--recover orphans` came to (D-828).
+    pub orphans: OrphanPassStats,
+}
+
+/// Counters of the search for old records in free space (D-828).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanPassStats {
+    /// Bytes of free space searched.
+    pub searched_bytes: u64,
+    /// Records found there.
+    pub records: usize,
+    /// Rows added or annotated from them.
+    pub files: usize,
+    /// Files they describe whose clusters no longer hold the whole file.
+    pub left_out: usize,
 }
 
 /// Deleted entries whose content is no file any more, by reason. None of them
@@ -99,10 +118,10 @@ pub struct MetadataResult {
     pub file: CarvedFile,
     /// Index of an existing row to annotate, or `None` for a new row.
     pub attach_to: Option<usize>,
-    /// Index of an existing carved row that is a byte-identical prefix of this
-    /// new row (D-151). The caller cross-references the two rows; neither is
-    /// removed.
-    pub extends: Option<usize>,
+    /// An existing row that starts at the same byte as this new row and holds
+    /// other bytes, or only the first of them (D-151, D-825). The caller
+    /// cross-references the two rows; neither is removed.
+    pub related: Option<RelatedRow>,
 }
 
 /// Bundled inputs for [`run_metadata_pass`].
@@ -203,41 +222,85 @@ pub(super) fn metadata_limits(opts: &ScanOptions, held_bytes: u64) -> (MetadataL
     limits.max_entry_bytes = cap.0;
     limits.max_output_bytes = output;
     limits.max_candidates = effective_max_candidates(opts);
-    limits.max_entries = limits
-        .max_entries
-        .min(usize::try_from(limits.max_candidates).unwrap_or(usize::MAX));
-    limits.max_work_bytes = limits.max_work_bytes.min(memory);
-    limits.max_mft_scan_bytes = limits.max_mft_scan_bytes.min(memory);
+    // D-831: what the pass holds grows with `--max-memory`. The limits were
+    // fixed (4096 deleted files, a cluster map of 64 MiB), and no option could
+    // raise them for a large volume.
+    let share = memory / 16;
+    limits.max_work_bytes = share.clamp(limits.max_work_bytes, 1 << 30).min(memory);
+    limits.max_bitmap_bytes = limits.max_work_bytes.max(memory / 4);
+    let entries = (share / fsx::ENTRY_COST).max(4096);
+    limits.max_entries = usize::try_from(entries.min(limits.max_candidates)).unwrap_or(usize::MAX);
     limits.time_budget = opts.time_budget;
     limits.history = opts.metadata_history;
     (limits, cap.1)
 }
 
-/// D-381: the ext inode-table scan reports through the same warning codes as
-/// the NTFS `$MFT` scan, in its own words, and leaves the `$MFT` counters of
-/// the summary note alone.
-fn push_ext_scan_warnings(
-    fs: &str,
+/// D-381: the ext and XFS inode scans report through the same warning codes as
+/// the NTFS `$MFT` scan, in their own words, and leave the `$MFT` counters of
+/// the summary note alone. So do the directory walks (D-831): on FAT and exFAT
+/// a directory left out hides its files, on ext and XFS it hides names.
+fn push_scan_warnings(
+    kind: fsx::FsKind,
     scan: &fsx::MetadataScanStats,
     state: &mut MetadataPassState<'_>,
 ) {
+    const LIMITS: &str = "at the byte budget, the time budget or the deleted-entry limit";
+    let fs = if kind.is_ext() {
+        "ext".to_string()
+    } else {
+        kind.to_string()
+    };
+    let mut warn = |code: &'static str, message: String| {
+        state.warnings.push(Warning::new(code, message));
+    };
     if scan.mft_skipped > 0 {
-        state.warnings.push(Warning::new(
+        warn(
             "METADATA_MFT_SKIPPED",
             format!(
                 "{fs} inode scan skipped {} inode(s) or inode tree(s) with a checksum mismatch or read error",
                 scan.mft_skipped
             ),
-        ));
+        );
     }
     if scan.mft_unscanned > 0 {
-        state.warnings.push(Warning::new(
+        warn(
             "METADATA_MFT_LIMIT",
             format!(
-                "{fs} inode scan examined {} inode(s) and left {} unscanned at the byte budget, the time budget or the deleted-entry limit",
+                "{fs} inode scan examined {} inode(s) and left {} unscanned {LIMITS}",
                 scan.mft_scanned, scan.mft_unscanned
             ),
-        ));
+        );
+    }
+    if scan.journal_cut {
+        warn(
+            "METADATA_MFT_LIMIT",
+            format!(
+                "{fs} journal was read only in part {LIMITS} or because a part of it could not be read, so deleted files may be missing"
+            ),
+        );
+    }
+    if scan.dirs_skipped > 0 {
+        warn(
+            "METADATA_MFT_SKIPPED",
+            format!(
+                "{fs} directory walk skipped {} cluster(s) that could not be read",
+                scan.dirs_skipped
+            ),
+        );
+    }
+    if scan.dirs_unread > 0 {
+        let lost = if kind.is_ext() || kind == fsx::FsKind::Xfs {
+            "names of deleted files"
+        } else {
+            "deleted files"
+        };
+        warn(
+            "METADATA_MFT_LIMIT",
+            format!(
+                "{fs} directory walk left at least {} director(y/ies) unread {LIMITS}, so {lost} may be missing",
+                scan.dirs_unread
+            ),
+        );
     }
 }
 
@@ -345,26 +408,9 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
             ));
         }
     }
-    match entry.metadata_source {
-        fsx::ntfs::LOGFILE_SOURCE => checks.push(ValidationCheck::new(
-            "history_source",
-            None,
-            "runlist rebuilt from an older $MFT record image kept in $LogFile; the record may describe an earlier version of the file",
-        )),
-        fsx::ntfs::VSS_SOURCE => checks.push(ValidationCheck::new(
-            "history_source",
-            None,
-            "runlist and bytes read through a Volume Shadow Copy snapshot, as the volume stood when the snapshot was taken",
-        )),
-        fsx::ext4::SOURCE_JOURNAL => checks.push(ValidationCheck::new(
-            "history_source",
-            None,
-            "block map and size read from a copy of the inode kept in the ext journal; the copy may describe an earlier version of the file",
-        )),
-        _ => {}
-    }
+    push_origin_checks(entry, &mut checks);
     if entry.is_fat_source()
-        || entry.metadata_source == "ntfs_deleted_mft"
+        || entry.metadata_source == fsx::ntfs::MFT_SOURCE
         || entry.metadata_source == fsx::ntfs::LOGFILE_SOURCE
         || entry.metadata_source == crate::fs::exfat::METADATA_SOURCE
         || entry.metadata_source == fsx::ext4::SOURCE_INODE
@@ -389,6 +435,43 @@ fn metadata_checks(entry: &fsx::DeletedEntry) -> Vec<ValidationCheck> {
         }
     }
     checks
+}
+
+/// What a row owes to a place other than the volume's own current records: a
+/// journal, a snapshot, an old record, or clusters the reader had to choose.
+fn push_origin_checks(entry: &fsx::DeletedEntry, checks: &mut Vec<ValidationCheck>) {
+    match entry.metadata_source {
+        fsx::ntfs::LOGFILE_SOURCE => checks.push(ValidationCheck::new(
+            "history_source",
+            None,
+            "runlist rebuilt from an older $MFT record image kept in $LogFile; the record may describe an earlier version of the file",
+        )),
+        fsx::ntfs::VSS_SOURCE => checks.push(ValidationCheck::new(
+            "history_source",
+            None,
+            "runlist and bytes read through a Volume Shadow Copy snapshot, as the volume stood when the snapshot was taken",
+        )),
+        fsx::ext4::SOURCE_JOURNAL => checks.push(ValidationCheck::new(
+            "history_source",
+            None,
+            "block map and size read from a copy of the inode kept in the ext journal; the copy may describe an earlier version of the file",
+        )),
+        _ => {}
+    }
+    if entry.is_orphan() {
+        checks.push(ValidationCheck::new(
+            "orphan_record",
+            None,
+            "the record was found in free space and nothing on the volume leads to it; its clusters are free, and the bytes check out as one whole file",
+        ));
+    }
+    if entry.skips_clusters() {
+        checks.push(ValidationCheck::new(
+            "cluster_layout",
+            None,
+            "the file system no longer names the clusters after the first; the ones other files hold were left out, and the bytes check out as one whole file",
+        ));
+    }
 }
 
 /// The bytes of one deleted entry, read into a single buffer.
@@ -493,6 +576,8 @@ struct MetadataPassState<'a> {
     known: &'a mut HashSet<String>,
     /// Clipped entries recovered so far, by prefix hash and declared size.
     clipped_known: HashSet<(String, u64)>,
+    /// Existing rows that this pass annotated so far.
+    annotated: HashSet<usize>,
 }
 
 fn take_metadata_pass(
@@ -512,8 +597,16 @@ fn describe_entry(entry: &fsx::DeletedEntry) -> String {
         .name
         .as_deref()
         .map_or_else(|| "(no name)".to_string(), |name| format!("'{name}'"));
+    let inode = matches!(
+        entry.metadata_source,
+        fsx::xfs::SOURCE_INODE | fsx::ext4::SOURCE_INODE | fsx::ext4::SOURCE_JOURNAL
+    );
+    let record = if inode { "inode" } else { "NTFS MFT record" };
     match (entry.record_number, entry.record_offset) {
-        (Some(number), _) => format!("{name} (NTFS MFT record {number})"),
+        (Some(number), _) => format!("{name} ({record} {number})"),
+        (None, Some(at)) if entry.metadata_source == fsx::ntfs::MFT_SOURCE => {
+            format!("{name} ({record} at byte {at})")
+        }
         (None, Some(at)) => format!("{name} (directory entry at byte {at})"),
         (None, None) => name,
     }
@@ -549,17 +642,14 @@ fn metadata_stop_reached(ctx: &MetadataPassCtx<'_>, stats: &mut MetadataPassStat
     false
 }
 
-fn deleted_entries_for_volume(
-    ctx: &MetadataPassCtx<'_>,
-    volume: &FsInfo,
-    state: &mut MetadataPassState<'_>,
-) -> Option<Vec<fsx::DeletedEntry>> {
+/// How the parsers read `volume`.
+fn volume_ctx<'a>(ctx: &MetadataPassCtx<'a>, volume: &'a FsInfo) -> VolumeCtx<'a> {
     let max_len = ctx
         .source
         .len()
         .saturating_sub(volume.offset)
         .min(volume.length);
-    let volume_ctx = VolumeCtx {
+    VolumeCtx {
         source: ctx.source,
         offset: volume.offset,
         max_len,
@@ -567,14 +657,21 @@ fn deleted_entries_for_volume(
         partition_type: volume.partition_type.clone(),
         reads: ctx.reads,
         fat: volume.fat_cache.as_deref(),
-    };
+    }
+}
+
+fn deleted_entries_for_volume(
+    ctx: &MetadataPassCtx<'_>,
+    volume: &FsInfo,
+    state: &mut MetadataPassState<'_>,
+) -> Option<fsx::DeletedEntries> {
+    let volume_ctx = volume_ctx(ctx, volume);
     match catch_unwind(AssertUnwindSafe(|| {
         fsx::deleted_entries_for(&volume_ctx, volume, ctx.limits)
     })) {
-        Ok(Ok(deleted)) if volume.kind.is_ext() || volume.kind == crate::fs::FsKind::Xfs => {
-            let fs = if volume.kind.is_ext() { "ext" } else { "XFS" };
-            push_ext_scan_warnings(fs, &deleted.scan, state);
-            Some(deleted.entries)
+        Ok(Ok(deleted)) if volume.kind != fsx::FsKind::Ntfs => {
+            push_scan_warnings(volume.kind, &deleted.scan, state);
+            Some(deleted)
         }
         Ok(Ok(deleted)) => {
             state.stats.mft_scanned = state
@@ -607,10 +704,8 @@ fn deleted_entries_for_volume(
                     ),
                 ));
             }
-            if volume.kind == crate::fs::FsKind::Ntfs {
-                push_history_warnings(ctx, &deleted.scan.history, state);
-            }
-            Some(deleted.entries)
+            push_history_warnings(ctx, &deleted.scan.history, state);
+            Some(deleted)
         }
         // D-601: a volume whose reads the deadline or Ctrl-C cut short is
         // reported by the pass's own stop, not as a parse failure.
@@ -694,31 +789,128 @@ fn push_history_warnings(
     }
 }
 
+/// A file found in the bytes of an entry, and what its checks said.
+struct Checked {
+    kind: FileType,
+    analysis: Analysis,
+    detail: ValidationDetail,
+    /// The file ends where the bytes of the entry end.
+    fills_entry: bool,
+}
+
+impl Checked {
+    /// D-827: whether these bytes are one whole file as far as its format can
+    /// tell: it is complete and no check of its content failed. Where the
+    /// content could not be checked (a progressive JPEG, an encrypted
+    /// archive), the file has to end at the very byte the entry ends at.
+    fn is_whole(&self) -> bool {
+        let content = match self.detail.validation {
+            Validation::Decoded | Validation::Structure => true,
+            Validation::Unverified => self.fills_entry,
+            Validation::Partial => false,
+        };
+        self.analysis.complete && content && !self.detail.checks.iter().any(|c| c.ok == Some(false))
+    }
+}
+
+/// What the bytes of one entry came to. Nothing is counted here, because more
+/// than one place may be read for one entry (D-827).
+enum Examined {
+    /// A file of a selected type.
+    File(Box<Checked>),
+    /// Left out by an option; nothing to count.
+    LeftOut,
+    /// No file is left in the content.
+    Lost,
+    /// Its analysis or validation reached `--max-work-per-candidate`.
+    WorkLimited,
+    /// A truncated file above `--max-truncated-size`.
+    TooLong(Warning),
+    /// The analysis panicked and was contained.
+    Panicked(String),
+}
+
+/// The bytes read for one entry, and what they came to.
+struct Reading<'a> {
+    entry: std::borrow::Cow<'a, fsx::DeletedEntry>,
+    content: Materialized,
+    examined: Examined,
+}
+
+impl<'a> Reading<'a> {
+    fn new(
+        ctx: &MetadataPassCtx<'_>,
+        entry: std::borrow::Cow<'a, fsx::DeletedEntry>,
+    ) -> Reading<'a> {
+        let content = materialize_metadata(ctx.source, &entry, ctx.limits);
+        let examined = examine_contained(ctx, &entry, &content.data);
+        Reading {
+            entry,
+            content,
+            examined,
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        !self.content.read_failed
+            && matches!(&self.examined, Examined::File(checked) if checked.is_whole())
+    }
+}
+
+/// D-827: read a deleted entry from the place where its bytes check out.
+///
+/// A FAT entry names only the first cluster, and the run that starts there is
+/// the file unless it was split. When that run holds no whole file, or runs
+/// into clusters that are in use now, the places that
+/// [`fsx::DeletedEntry::other_layouts`] proposes are read too, and the first
+/// one that holds a whole file is taken. Without one the run stays, with the
+/// labels it always had. One buffer is held at a time.
+fn read_best_layout<'a>(
+    ctx: &MetadataPassCtx<'_>,
+    volume: &FsInfo,
+    claims: &[Extent],
+    entry: &'a fsx::DeletedEntry,
+) -> Reading<'a> {
+    use std::borrow::Cow;
+    let run = || Reading::new(ctx, Cow::Borrowed(entry));
+    if !entry.contiguity_assumed() {
+        return run();
+    }
+    if entry.overwritten_clusters == 0 {
+        let reading = run();
+        if reading.is_whole() {
+            return reading;
+        }
+    }
+    entry
+        .other_layouts(&volume.free_extents, claims)
+        .into_iter()
+        .map(|other| Reading::new(ctx, Cow::Owned(other)))
+        .find(Reading::is_whole)
+        .unwrap_or_else(run)
+}
+
 /// D-742 (review N17): each type tried for an entry is one candidate for
 /// `--max-work-per-candidate`, as in the carve stage, and its decode check
-/// shares that candidate's counter. The counter of the accepted type is
-/// returned with it.
-fn metadata_analysis_for_entry(
-    ctx: &MetadataPassCtx<'_>,
-    state: &mut MetadataPassState<'_>,
-    entry: &fsx::DeletedEntry,
-    (data, read_failed): (&[u8], bool),
-) -> Option<(FileType, Analysis, WorkCounter)> {
+/// shares that candidate's counter.
+fn examine(ctx: &MetadataPassCtx<'_>, entry: &fsx::DeletedEntry, data: &[u8]) -> Examined {
     if data.len() < ctx.limits.min_size as usize {
-        return None;
+        return Examined::LeftOut;
     }
     // D-799: below `--min-size` only a complete file is wanted. Anything else
     // that small is left out for its size.
     let small = (data.len() as u64) < ctx.opts.min_size;
+    let lost = if small {
+        Examined::LeftOut
+    } else {
+        Examined::Lost
+    };
     let matching: Vec<FileType> = FileType::all()
         .into_iter()
         .filter(|kind| kind.matches_head(data))
         .collect();
     if matching.is_empty() {
-        if !small {
-            state.stats.lost.add(entry, read_failed);
-        }
-        return None;
+        return lost;
     }
     // The OOXML types and ZIP share one header (D-137, D-142): try each selected type and
     // keep the first one its analyzer accepts. Every other header names one
@@ -728,7 +920,7 @@ fn metadata_analysis_for_entry(
         .filter(|kind| ctx.opts.types.contains(kind))
         .collect();
     if selected.is_empty() {
-        return None;
+        return Examined::LeftOut;
     }
     // A deleted-entry size is authoritative: the reconstructed buffer is exact,
     // so footer parsers must not ask for trailing bytes.
@@ -755,15 +947,14 @@ fn metadata_analysis_for_entry(
         }
     });
     let Some((kind, analysis, work)) = found else {
-        if work_limited {
-            state.stats.work_limited = state.stats.work_limited.saturating_add(1);
-        } else if !small {
-            state.stats.lost.add(entry, read_failed);
-        }
-        return None;
+        return if work_limited {
+            Examined::WorkLimited
+        } else {
+            lost
+        };
     };
     if small && !analysis.complete {
-        return None;
+        return Examined::LeftOut;
     }
     let prefix = analysis.end.min(data.len());
     // D-151: an entry that the per-entry cap clipped is the front of a real
@@ -774,10 +965,10 @@ fn metadata_analysis_for_entry(
         && entry.clipped_from.is_none()
         && prefix as u64 > ctx.opts.max_truncated_size
     {
-        // The named warning below is this file's report. Counting it as a
-        // parse failure too would add an anonymous "could not be parsed" line
-        // for a file that parsed fine and was dropped for its size (D-151).
-        state.warnings.push(Warning::for_candidate(
+        // The named warning is this file's report. Counting it as a parse
+        // failure too would add an anonymous "could not be parsed" line for a
+        // file that parsed fine and was dropped for its size (D-151).
+        return Examined::TooLong(Warning::for_candidate(
             "TRUNCATED_TOO_LARGE",
             format!(
                 "truncated deleted file {} is {prefix} byte(s), exceeding --max-truncated-size {}",
@@ -788,12 +979,69 @@ fn metadata_analysis_for_entry(
             entry.record_offset.unwrap_or(0),
             prefix as u64,
         ));
-        return None;
     }
     if analysis.score < ctx.opts.min_score || (ctx.opts.complete_only && !analysis.complete) {
-        return None;
+        return Examined::LeftOut;
     }
-    Some((kind, analysis, work))
+    let checked = data.get(..prefix).unwrap_or(data);
+    // D-742: the decode check is metered with the analysis.
+    let meter = work.meter();
+    match validate_deep_detail_meter(kind, checked, &analysis, ctx.vlimits, Some(&meter)) {
+        Ok(detail) => Examined::File(Box::new(Checked {
+            kind,
+            fills_entry: analysis.end == data.len(),
+            analysis,
+            detail,
+        })),
+        Err(_) => Examined::WorkLimited,
+    }
+}
+
+/// D-189 (B6): [`examine`] with a panic contained as the carve stage does.
+fn examine_contained(
+    ctx: &MetadataPassCtx<'_>,
+    entry: &fsx::DeletedEntry,
+    data: &[u8],
+) -> Examined {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        test_panic_probe(
+            entry.record_offset.unwrap_or(u64::MAX - 1),
+            "metadata_analyze",
+        );
+        examine(ctx, entry, data)
+    }));
+    outcome.unwrap_or_else(|payload| Examined::Panicked(panic_message(payload.as_ref())))
+}
+
+/// Count what the bytes of an entry came to, and return the file, if any.
+fn account(
+    state: &mut MetadataPassState<'_>,
+    entry: &fsx::DeletedEntry,
+    examined: Examined,
+    read_failed: bool,
+) -> Option<Checked> {
+    match examined {
+        Examined::File(checked) => return Some(*checked),
+        Examined::LeftOut => {}
+        Examined::Lost => state.stats.lost.add(entry, read_failed),
+        Examined::WorkLimited => {
+            state.stats.work_limited = state.stats.work_limited.saturating_add(1);
+        }
+        Examined::TooLong(warning) => state.warnings.push(warning),
+        // The entry is skipped and named, and the pass goes on (D-189).
+        Examined::Panicked(why) => {
+            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
+            let name = entry.name.as_deref().unwrap_or("(no name)");
+            push_named_warning(
+                state,
+                Warning::new(
+                    "METADATA_PARSE_FAILED",
+                    format!("analysis of deleted entry {name} panicked and was contained: {why}"),
+                ),
+            );
+        }
+    }
+    None
 }
 
 fn metadata_labels(
@@ -880,23 +1128,25 @@ fn metadata_seq_path(
         )),
         None => {
             let filename = format!(
-                "{:05}_{}_{:016x}.{}",
+                "{}{:05}_{}_{physical:016x}.{}",
+                volume_folder(ctx.volumes, physical),
                 *state.seq,
                 kind.ext(),
-                physical,
                 kind.ext()
             );
+            let path = ctx.out_dir.join(&filename);
             // D-143 (LZ-05): the same private temporary file and rename as
             // every other carved result, so a planted symlink or a crash
             // never leaves a half-written or redirected metadata file.
-            write_file_atomic(&ctx.out_dir.join(&filename), data, ctx.opts.sync).with_context(
-                || {
+            crate::util::create_dir_beneath(ctx.out_dir, path.parent().unwrap_or(ctx.out_dir))
+                .map_err(anyhow::Error::from)
+                .and_then(|()| write_file_atomic(&path, data, ctx.opts.sync))
+                .with_context(|| {
                     format!(
                         "cannot write metadata result '{filename}' to '{}'",
                         ctx.out_dir.display()
                     )
-                },
-            )?;
+                })?;
             Ok((*state.seq, filename))
         }
     }
@@ -1028,60 +1278,123 @@ fn extended_row(existing: &[CarvedFile], physical: u64, data: &[u8]) -> Option<u
     })
 }
 
+/// How a new metadata row relates to a row that starts at the same byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelatedRow {
+    /// Index of a carved row that is a byte-identical prefix of the new row
+    /// (D-151).
+    Extends(usize),
+    /// Index of a row whose file starts at the same byte and holds other
+    /// bytes (D-825).
+    DiffersFrom(usize),
+}
+
+impl RelatedRow {
+    /// Index of the row in the report.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Extends(index) | Self::DiffersFrom(index) => index,
+        }
+    }
+
+    /// The note the new row gets, naming the older one.
+    fn note(self, existing: &[CarvedFile]) -> Option<String> {
+        let seq = existing.get(self.index())?.seq;
+        Some(match self {
+            Self::Extends(_) => format!("extends_seq_{seq}"),
+            Self::DiffersFrom(_) => format!("differs_from_seq_{seq}"),
+        })
+    }
+
+    /// The note the older row gets, naming the new one.
+    pub fn back_note(self, seq: u64) -> String {
+        match self {
+            Self::Extends(_) => format!("extended_by_seq_{seq}"),
+            Self::DiffersFrom(_) => format!("differs_from_seq_{seq}"),
+        }
+    }
+}
+
 /// Where a metadata result belongs among the rows of the normal scan.
 struct Placement {
     /// Size the row reports.
     size: u64,
     /// Existing row that holds the same bytes and only gets the new fields.
     attach_to: Option<usize>,
-    /// Existing row that is a byte-identical prefix of the new row.
-    extends: Option<usize>,
+    /// Existing row that starts at the same byte with other content.
+    related: Option<RelatedRow>,
 }
 
-/// Decide how the bytes of `entry` relate to the rows the normal scan wrote.
+/// A recovered entry as [`place_metadata_row`] compares it with the rows of
+/// the normal scan.
+struct Recovered<'a> {
+    entry: &'a fsx::DeletedEntry,
+    data: &'a [u8],
+    hash: &'a str,
+    physical: u64,
+    /// The clusters were only assumed (FAT) and what they hold did not check
+    /// out as a whole file.
+    failed_guess: bool,
+}
+
+/// Decide how a recovered entry relates to the rows the normal scan wrote.
 ///
-/// A clipped entry reports the size the filesystem declares, and a row holding
-/// the same bytes is matched on what was actually read. Annotation is decided
-/// by location, not content hash: when the normal pass already carved the same
-/// bytes, its row is kept and gets only the metadata fields (D-151).
+/// A row is annotated when it starts at the same byte and its file holds the
+/// same bytes. D-825: the same offset and size do not prove that. A carve
+/// reads on over a gap in a split file, and for a format whose length is in
+/// its header (SQLite) it then has the right size and the wrong bytes; the
+/// recovered file used to be dropped in favour of that carve. Both rows are
+/// kept now and name each other.
+///
+/// The one row annotated on its place and size alone is a checked file where
+/// this entry has nothing better to offer: a guess that failed. There the
+/// scan joined the pieces that the directory entry could not name.
 fn place_metadata_row(
     existing: &[CarvedFile],
-    entry: &fsx::DeletedEntry,
-    data: &[u8],
-    physical: u64,
+    recovered: &Recovered<'_>,
     attachable: bool,
 ) -> Placement {
+    let Recovered {
+        entry,
+        data,
+        hash,
+        physical,
+        failed_guess,
+    } = *recovered;
     let size = entry
         .clipped_from
         .unwrap_or_else(|| entry.total_length().max(data.len() as u64));
-    let same_len = if entry.clipped_from.is_some() {
-        data.len() as u64
-    } else {
-        size
-    };
-    let attach_to = attachable
-        .then(|| {
-            existing
-                .iter()
-                .position(|row| row.offset == physical && row.size == same_len)
-        })
-        .flatten();
-    let extends = if attach_to.is_none() && attachable {
-        extended_row(existing, physical, data)
-    } else {
-        None
-    };
-    Placement {
+    let mut placement = Placement {
         size,
-        attach_to,
-        extends,
+        attach_to: None,
+        related: None,
+    };
+    if !attachable {
+        return placement;
     }
-}
-
-/// Rows of the same pass that mention each other, as `extends_seq_N` notes.
-fn extension_note(existing: &[CarvedFile], extends: Option<usize>) -> Option<String> {
-    let row = existing.get(extends?)?;
-    Some(format!("extends_seq_{}", row.seq))
+    let same_start = || {
+        existing
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.offset == physical)
+    };
+    let checked = |row: &CarvedFile| {
+        matches!(row.validity, Validity::Verified | Validity::Structural) && row.size == size
+    };
+    placement.attach_to = same_start()
+        .find(|(_, row)| row.sha256 == hash)
+        .or_else(|| same_start().find(|(_, row)| failed_guess && checked(row)))
+        .map(|(index, _)| index);
+    if placement.attach_to.is_none() {
+        placement.related = extended_row(existing, physical, data)
+            .map(RelatedRow::Extends)
+            .or_else(|| {
+                same_start()
+                    .next()
+                    .map(|(index, _)| RelatedRow::DiffersFrom(index))
+            });
+    }
+    placement
 }
 
 /// Whether a row with these bytes was already recovered. A clipped entry is
@@ -1100,99 +1413,84 @@ fn already_recovered(
     }
 }
 
-/// D-189 (B6): analyse and deep-validate one deleted entry, containing a
-/// panic in either as the carve stage does: the entry is skipped and named
-/// in a `METADATA_PARSE_FAILED` warning, and the pass goes on.
-fn analyze_entry_contained(
+/// Read one deleted entry and judge its bytes. `None` means there is no row to
+/// write; whatever has to be said about that is already counted in `state`.
+fn read_checked<'a>(
     ctx: &MetadataPassCtx<'_>,
     state: &mut MetadataPassState<'_>,
-    entry: &fsx::DeletedEntry,
-    (data, read_failed): (&[u8], bool),
-) -> Option<(FileType, Analysis, ValidationDetail)> {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        test_panic_probe(
-            entry.record_offset.unwrap_or(u64::MAX - 1),
-            "metadata_analyze",
-        );
-        let (kind, analysis, work) =
-            metadata_analysis_for_entry(ctx, state, entry, (data, read_failed))?;
-        let prefix = analysis.end.min(data.len());
-        let checked = data.get(..prefix).unwrap_or(data);
-        // D-742: the decode check is metered with the analysis.
-        let meter = work.meter();
-        match validate_deep_detail_meter(kind, checked, &analysis, ctx.vlimits, Some(&meter)) {
-            Ok(detail) => Some((kind, analysis, detail)),
-            Err(_) => {
-                state.stats.work_limited = state.stats.work_limited.saturating_add(1);
-                None
-            }
-        }
-    }));
-    match outcome {
-        Ok(found) => found,
-        Err(payload) => {
-            state.stats.parse_failed = state.stats.parse_failed.saturating_add(1);
-            let name = entry.name.as_deref().unwrap_or("(no name)");
-            push_named_warning(
-                state,
-                Warning::new(
-                    "METADATA_PARSE_FAILED",
-                    format!(
-                        "analysis of deleted entry {name} panicked and was contained: {}",
-                        panic_message(payload.as_ref())
-                    ),
-                ),
-            );
-            None
+    (volume, claims): (&FsInfo, &[Extent]),
+    entry: &'a fsx::DeletedEntry,
+) -> Option<(
+    std::borrow::Cow<'a, fsx::DeletedEntry>,
+    Materialized,
+    Checked,
+)> {
+    state.stats.candidates = state.stats.candidates.saturating_add(1);
+    if entry.unsupported {
+        state.stats.unsupported = state.stats.unsupported.saturating_add(1);
+    }
+    let Reading {
+        mut entry,
+        mut content,
+        examined,
+    } = read_best_layout(ctx, volume, claims, entry);
+    if entry.is_orphan() && !matches!(&examined, Examined::File(_)) {
+        // D-828: an old record says little about a cluster that has been
+        // free since. What is not a file there is no loss to report.
+        let gone = matches!(&examined, Examined::Lost | Examined::TooLong(_));
+        state.stats.orphans.left_out += usize::from(gone);
+        if !matches!(&examined, Examined::WorkLimited | Examined::Panicked(_)) {
+            return None;
         }
     }
+    let mut checked = account(state, &entry, examined, content.read_failed)?;
+    // D-393: an XFS entry runs to the end of its last block because the
+    // freed inode lost its size; the analyser's end of the content is the
+    // file's end, so the entry is cut there and read again.
+    if entry.size_from_content() && checked.analysis.end < content.data.len() {
+        entry.to_mut().trim_to(checked.analysis.end as u64);
+        let again = Reading::new(ctx, entry);
+        checked = account(
+            state,
+            &again.entry,
+            again.examined,
+            again.content.read_failed,
+        )?;
+        (entry, content) = (again.entry, again.content);
+    }
+    // D-828: only a whole file in free clusters is taken from an old record.
+    // The carver has read the same clusters, so nothing else is lost.
+    let sound = !content.read_failed && entry.overwritten_clusters == 0 && !entry.unsupported;
+    if entry.is_orphan() && !(sound && checked.is_whole()) {
+        state.stats.orphans.left_out += 1;
+        return None;
+    }
+    Some((entry, content, checked))
 }
 
 /// Process one deleted entry. `false` means the output budget stopped the pass.
 fn process_metadata_entry(
     ctx: &MetadataPassCtx<'_>,
     state: &mut MetadataPassState<'_>,
-    volume: &FsInfo,
+    (volume, claims): (&FsInfo, &[Extent]),
     entry: &fsx::DeletedEntry,
 ) -> Result<bool> {
-    state.stats.candidates = state.stats.candidates.saturating_add(1);
-    if entry.unsupported {
-        state.stats.unsupported = state.stats.unsupported.saturating_add(1);
-    }
-    let Materialized {
-        mut data,
-        mut fragments,
-        mut read_failed,
-        mut clipped,
-    } = materialize_metadata(ctx.source, entry, ctx.limits);
-    let Some((mut kind, mut analysis, mut detail)) =
-        analyze_entry_contained(ctx, state, entry, (&data, read_failed))
-    else {
+    let Some((entry, content, checked)) = read_checked(ctx, state, (volume, claims), entry) else {
         return Ok(true);
     };
-    // D-393: an XFS entry runs to the end of its last block because the
-    // freed inode lost its size; the analyser's end of the content is the
-    // file's end, so the entry is cut there and read again.
-    let trimmed;
-    let entry = if entry.size_from_content() && analysis.end < data.len() {
-        let mut cut = entry.clone();
-        cut.trim_to(analysis.end as u64);
-        let again = materialize_metadata(ctx.source, &cut, ctx.limits);
-        let content = (&again.data[..], again.read_failed);
-        let Some(found) = analyze_entry_contained(ctx, state, &cut, content) else {
-            return Ok(true);
-        };
-        (kind, analysis, detail) = found;
-        data = again.data;
-        fragments = again.fragments;
-        read_failed = again.read_failed;
-        clipped = again.clipped;
-        trimmed = cut;
-        &trimmed
-    } else {
-        entry
-    };
-    let budget_limited = clipped;
+    let entry = entry.as_ref();
+    let Checked {
+        kind,
+        analysis,
+        detail,
+        ..
+    } = checked;
+    let Materialized {
+        data,
+        fragments,
+        read_failed,
+        clipped: budget_limited,
+    } = content;
     let hash = sha256_hex(&data);
 
     // Resident and sparse bytes have no stable physical start. Never annotate an
@@ -1203,20 +1501,30 @@ fn process_metadata_entry(
         .map(|fragment| fragment.offset)
         .or(entry.record_offset)
         .unwrap_or(0);
+    let (validation, status, validity, reason, mut notes) =
+        metadata_labels(entry, &detail, &analysis, read_failed, budget_limited);
+    let recovered = Recovered {
+        entry,
+        data: &data,
+        hash: &hash,
+        physical,
+        failed_guess: entry.contiguity_assumed() && validity != Validity::Structural,
+    };
     let Placement {
         size,
         attach_to,
-        extends,
-    } = place_metadata_row(ctx.existing, entry, &data, physical, attachable);
+        related,
+    } = place_metadata_row(ctx.existing, &recovered, attachable);
     let duplicate = already_recovered(state, entry, &hash);
-    if attach_to.is_none() && duplicate {
+    // D-828: what the volume itself says about a row comes before what an old
+    // record says about it.
+    let settled = |row: usize| entry.is_orphan() && state.annotated.contains(&row);
+    if attach_to.map_or(duplicate, settled) {
         state.stats.duplicates = state.stats.duplicates.saturating_add(1);
         return Ok(true);
     }
-    let (validation, status, validity, reason, mut notes) =
-        metadata_labels(entry, &detail, &analysis, read_failed, budget_limited);
-    let extension = extension_note(ctx.existing, extends);
-    if let Some(note) = &extension {
+    let relation = related.and_then(|row| row.note(ctx.existing));
+    if let Some(note) = &relation {
         notes.push(note.clone());
     }
     // Reserve the whole write before touching the filesystem: a single write
@@ -1263,21 +1571,29 @@ fn process_metadata_entry(
         },
         ctx,
     );
-    if let (Some(note), Some(extra)) = (extension, file.metadata_notes.as_mut()) {
+    if let (Some(note), Some(extra)) = (relation, file.metadata_notes.as_mut()) {
         extra.push(note);
     }
     state.files.push(MetadataResult {
         attach_to,
         file,
-        extends,
+        related,
     });
-    if attach_to.is_some() {
+    state.stats.orphans.files += usize::from(entry.is_orphan());
+    if let Some(row) = attach_to {
+        state.annotated.insert(row);
         state.stats.attached = state.stats.attached.saturating_add(1);
     } else {
         *state.seq = (*state.seq).saturating_add(1);
         state.stats.added = state.stats.added.saturating_add(1);
-        if extends.is_some() {
-            state.stats.extended = state.stats.extended.saturating_add(1);
+        match related {
+            Some(RelatedRow::Extends(_)) => {
+                state.stats.extended = state.stats.extended.saturating_add(1);
+            }
+            Some(RelatedRow::DiffersFrom(_)) => {
+                state.stats.differing = state.stats.differing.saturating_add(1);
+            }
+            None => {}
         }
     }
     Ok(true)
@@ -1326,6 +1642,145 @@ fn append_metadata_pass_warnings(
             ),
         ));
     }
+}
+
+/// What the pass does after some entries.
+#[derive(PartialEq, Eq)]
+enum Flow {
+    /// It goes on; a stop or a limit that was reached is in the stats.
+    GoOn,
+    /// A file could not be written, so no other volume is read.
+    WriteFailed,
+    /// `--max-output` is used up.
+    OutputFull,
+}
+
+/// Process entries of one volume; `later` more records follow them.
+fn process_entries(
+    ctx: &MetadataPassCtx<'_>,
+    state: &mut MetadataPassState<'_>,
+    of: (&FsInfo, &[Extent]),
+    entries: &[fsx::DeletedEntry],
+    later: usize,
+) -> Flow {
+    for (index, entry) in entries.iter().enumerate() {
+        if metadata_stop_reached(ctx, state.stats) {
+            break;
+        }
+        if state.stats.candidates as u64 >= ctx.limits.max_candidates {
+            state.stats.candidate_limited = true;
+            break;
+        }
+        let full = ctx.limits.max_output_bytes != u64::MAX
+            && *state.written >= ctx.limits.max_output_bytes;
+        let more = if full {
+            false
+        } else {
+            match process_metadata_entry(ctx, state, of, entry) {
+                Ok(more) => more,
+                Err(error) => {
+                    // D-805: the files written before this one are
+                    // reported (H-57).
+                    let message = format!("{error:#}");
+                    let failed = Warning::new("OUTPUT_WRITE_FAILED", message);
+                    state.warnings.push(failed);
+                    return Flow::WriteFailed;
+                }
+            }
+        };
+        if !more {
+            // D-207 (Low 2): count the entries of this volume that were
+            // not written, not the ones already processed.
+            state.stats.output_limited = true;
+            let unwritten = entries.len().saturating_sub(index).saturating_add(later);
+            state.warnings.push(output_limit_warning(
+                unwritten,
+                *state.written,
+                ctx.limits.max_output_bytes,
+            ));
+            return Flow::OutputFull;
+        }
+    }
+    Flow::GoOn
+}
+
+fn orphan_limit(state: &mut MetadataPassState<'_>, volume: &FsInfo, why: &str) {
+    state.warnings.push(Warning::new(
+        "METADATA_ORPHAN_LIMIT",
+        format!(
+            "the {} volume at byte {} was not searched for all old records: {why}",
+            volume.kind, volume.offset
+        ),
+    ));
+}
+
+/// D-828: recover the files that old records in the free space of `volume`
+/// describe, one record at a time.
+fn process_orphans(
+    ctx: &MetadataPassCtx<'_>,
+    state: &mut MetadataPassState<'_>,
+    volume: &FsInfo,
+) -> Flow {
+    if volume.allocation_unknown() {
+        orphan_limit(state, volume, "its free space is not known");
+        return Flow::GoOn;
+    }
+    let volume_ctx = volume_ctx(ctx, volume);
+    let found = catch_unwind(AssertUnwindSafe(|| {
+        Orphans::find(&volume_ctx, volume, ctx.limits)
+    }));
+    let mut orphans = match found {
+        Ok(Ok(orphans)) => orphans,
+        Ok(Err(error)) => {
+            volume_failed(state, volume, &format!("old records: {error:#}"));
+            return Flow::GoOn;
+        }
+        Err(payload) => {
+            let why = panic_message(payload.as_ref());
+            volume_failed(
+                state,
+                volume,
+                &format!("old records: panic, contained: {why}"),
+            );
+            return Flow::GoOn;
+        }
+    };
+    let stats = orphans.stats;
+    let totals = &mut state.stats.orphans;
+    totals.searched_bytes = totals.searched_bytes.saturating_add(stats.searched_bytes);
+    totals.records = totals.records.saturating_add(stats.records);
+    if stats.full {
+        orphan_limit(state, volume, "there are more than the memory limit allows");
+    }
+    let claims = std::mem::take(&mut orphans.claims);
+    for later in (0..stats.records).rev() {
+        if metadata_stop_reached(ctx, state.stats) || state.stats.candidate_limited {
+            break;
+        }
+        let files = match catch_unwind(AssertUnwindSafe(|| orphans.next_files())) {
+            Ok(Ok(Some(files))) => files,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                volume_failed(state, volume, &format!("old records: {error:#}"));
+                break;
+            }
+            // The record is skipped and named, and the next one is read.
+            Err(payload) => {
+                let why = panic_message(payload.as_ref());
+                volume_failed(
+                    state,
+                    volume,
+                    &format!("old record: panic, contained: {why}"),
+                );
+                continue;
+            }
+        };
+        let flow = process_entries(ctx, state, (volume, &claims), &files, later);
+        if flow != Flow::GoOn {
+            return flow;
+        }
+    }
+    Flow::GoOn
 }
 
 /// Recover deleted FAT, exFAT, NTFS and ext entries and turn them into report rows.
@@ -1403,51 +1858,24 @@ pub fn run_metadata_pass(
         written: &mut written,
         known,
         clipped_known: HashSet::new(),
+        annotated: HashSet::new(),
     };
-    'volumes: for volume in volumes {
+    for volume in volumes {
         if metadata_stop_reached(&ctx, state.stats) {
             break;
         }
-        let Some(entries) = deleted_entries_for_volume(&ctx, volume, &mut state) else {
-            continue;
-        };
-        for (index, entry) in entries.iter().enumerate() {
-            if metadata_stop_reached(&ctx, state.stats) {
-                break;
-            }
-            if state.stats.candidates as u64 >= ctx.limits.max_candidates {
-                state.stats.candidate_limited = true;
-                break;
-            }
-            let full = ctx.limits.max_output_bytes != u64::MAX
-                && *state.written >= ctx.limits.max_output_bytes;
-            let more = if full {
-                false
-            } else {
-                match process_metadata_entry(&ctx, &mut state, volume, entry) {
-                    Ok(more) => more,
-                    Err(error) => {
-                        // D-805: the files written before this one are
-                        // reported (H-57).
-                        let message = format!("{error:#}");
-                        let failed = Warning::new("OUTPUT_WRITE_FAILED", message);
-                        state.warnings.push(failed);
-                        break 'volumes;
-                    }
-                }
-            };
-            if !more {
-                // D-207 (Low 2): count the entries of this volume that were
-                // not written, not the ones already processed.
-                state.stats.output_limited = true;
-                let unwritten = entries.len().saturating_sub(index);
-                state.warnings.push(output_limit_warning(
-                    unwritten,
-                    *state.written,
-                    ctx.limits.max_output_bytes,
-                ));
-                return take_metadata_pass(&mut state);
-            }
+        let mut flow = Flow::GoOn;
+        if let Some(deleted) = deleted_entries_for_volume(&ctx, volume, &mut state) {
+            let of = (volume, deleted.claims.as_slice());
+            flow = process_entries(&ctx, &mut state, of, &deleted.entries, 0);
+        }
+        if opts.metadata_orphans && flow == Flow::GoOn {
+            flow = process_orphans(&ctx, &mut state, volume);
+        }
+        match flow {
+            Flow::GoOn => {}
+            Flow::WriteFailed => break,
+            Flow::OutputFull => return take_metadata_pass(&mut state),
         }
     }
     append_metadata_pass_warnings(&mut state, limits.max_candidates, effective_max_work(opts));

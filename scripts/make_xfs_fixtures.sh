@@ -8,6 +8,8 @@
 # Python 3.  Each volume is stored gzipped beside two oracle files:
 #   NAME.free     free extents from xfs_db freesp -d, one "agno agbno len"
 #   NAME.deleted  "sha256 size name" of every file deleted while mounted
+# `make_xfs_fixtures.sh reformatted` builds only the volume that no kernel has
+# to mount, and needs neither root nor a loop device.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -102,6 +104,40 @@ kernel_volume() { # name, size, block size, fragment, attrs, mkfs.xfs args...
     umount "$mnt"
     oracles "$name" "$image"
 }
+
+# D-828: a volume with files that mkfs.xfs formats a second time. mkfs.xfs
+# copies the files in as well, from a prototype. The second run clears the
+# first 128 KiB, so placeholders fill the inodes there; every file behind them
+# keeps its inode. NAME.deleted lists these files.
+reformatted_volume() {
+    local name=xfs_reformat image="$work/xfs_reformat.img"
+    local -a layout=(-b size=4096 -d agcount=2)
+    local -a file=(---644 0 0)
+    {
+        printf 'proto\n0 0\nd--755 0 0\n'
+        for i in $(seq 1 160); do echo "placeholder-$i ${file[*]} /dev/null"; done
+        # Names kept in a block, and names kept in the inode of the directory.
+        echo "many d--755 0 0"
+        for i in $(seq 1 20); do echo "placeholder-with-a-long-name-$i ${file[*]} /dev/null"; done
+        for name_of in small.png photo.png archive.zip; do
+            echo "$name_of ${file[*]} $work/payload/$name_of"
+        done
+        printf '$\nfew d--755 0 0\nfrag.png %s %s\n$\n$\n' "${file[*]}" "$work/payload/frag.png"
+    } >"$work/proto"
+    truncate -s 32M "$image"
+    mkfs.xfs -q -f -L old -m uuid=6c617a61-7265-4e00-8000-000000000828 "${layout[@]}" \
+        -p "$work/proto" "$image"
+    mkfs.xfs -q -f -L "$name" -m uuid="$uuid" "${layout[@]}" "$image"
+    for name_of in small.png photo.png archive.zip frag.png; do
+        deleted_line "$name_of" "$name_of"
+    done >"$out/$name.deleted"
+    oracles "$name" "$image"
+}
+
+reformatted_volume
+if [[ ${1:-} == reformatted ]]; then
+    exit
+fi
 
 kernel_volume xfs_v5 32M 4096 no no -d agcount=2
 kernel_volume xfs_v5_1k 32M 1024 1 no -d agcount=2

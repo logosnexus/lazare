@@ -978,7 +978,7 @@ fn append_not_scanned_warnings(
         selection.warnings.push(Warning::new(
             "GAP_NOT_SCANNED",
             format!(
-                "{} image region(s) outside every partition \
+                "{} image region(s) outside every volume \
              ({} in total) were not scanned; drop --no-gaps to scan them",
                 set.gaps.len(),
                 human_size(total)
@@ -1268,6 +1268,7 @@ fn build_scan_options(
         free_stream: args.free_stream,
         metadata: args.metadata,
         metadata_history: history_sources(&args.metadata_history),
+        metadata_orphans: args.metadata_orphans,
         index_reassembly: args.index_reassembly,
         custom_signatures: args.custom_signatures.clone(),
     };
@@ -1667,13 +1668,13 @@ fn merge_free_stream_report(
     report: &mut ScanReport,
     mut stream_report: ScanReport,
     stream: &FreeStreamSource<'_>,
-    volume: &FsInfo,
     spec: &FreeStreamRunSpec<'_>,
     temp_dir: &Path,
+    tally: &mut FreeStreamTally,
 ) {
     use std::collections::HashSet;
 
-    let (mode, out_dir) = (spec.mode, spec.out_dir);
+    let (volume, mode, out_dir) = (spec.volume, spec.mode, spec.out_dir);
     // D-160: the merge is the last guard on `--max-output`. Bytes the normal
     // pass wrote count first; a result that would cross the limit stays in
     // the scratch directory, which is removed with everything left in it.
@@ -1694,6 +1695,7 @@ fn merge_free_stream_report(
     let mut duplicates = 0usize;
     let mut copied_bytes = 0u64;
     let mut failure = None;
+    let mut folder = out_dir.to_path_buf();
 
     for mut file in std::mem::take(&mut stream_report.files) {
         if !known.insert(file.sha256.clone()) {
@@ -1715,10 +1717,9 @@ fn merge_free_stream_report(
         let physical_offset = relocate_free_stream_file(&mut file, stream, volume, mode);
 
         let filename = format!(
-            "{:05}_{}_{:016x}.{}",
-            seq,
+            "{}{seq:05}_{}_{physical_offset:016x}.{}",
+            scan::volume_folder(spec.volumes, physical_offset),
             file.file_type.ext(),
-            physical_offset,
             file.file_type.ext()
         );
         // D-160: the scratch directory lives inside the output directory, so
@@ -1726,7 +1727,11 @@ fn merge_free_stream_report(
         // (no second copy, no write through an entry planted at the name).
         let src = temp_dir.join(&stream_name);
         let dst = out_dir.join(&filename);
-        if let Err(error) = crate::util::publish_file(&src, &dst) {
+        folder = dst.parent().unwrap_or(out_dir).to_path_buf();
+        let placed = crate::util::create_dir_beneath(out_dir, &folder)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| crate::util::publish_file(&src, &dst));
+        if let Err(error) = placed {
             // D-805: as in the scan's write stage (H-57), the files in place
             // are reported.
             failure = Some(format!(
@@ -1744,10 +1749,11 @@ fn merge_free_stream_report(
 
     add_free_stream_stats(report, &stream_report, added, duplicates, copied_bytes);
     if added > 0 && !matches!(spec.opts.sync, scan::SyncMode::None) {
-        if let Err(error) = crate::util::sync_directory(out_dir) {
+        // All files of one volume share one folder.
+        if let Err(error) = crate::util::sync_directory(&folder) {
             failure = Some(format!(
                 "cannot flush output directory '{}': {error:#}",
-                out_dir.display()
+                folder.display()
             ));
         }
     }
@@ -1758,18 +1764,38 @@ fn merge_free_stream_report(
     // D-160: the nested scan's own limit warning names only the budget it was
     // handed; replace it with one that names the real `--max-output`.
     let mut limit_reached = skipped_output > 0;
-    for warning in stream_report.warnings {
+    let place = match volume.partition_index {
+        Some(index) if spec.volumes.len() > 1 => format!(" of partition {index}"),
+        _ => String::new(),
+    };
+    for mut warning in stream_report.warnings {
         if warning.code == "OUTPUT_LIMIT" {
             limit_reached = true;
-        } else {
-            report.warnings.push(warning);
+            continue;
         }
+        // D-833: the nested scan counts bytes of the stream, not of the image.
+        warning.offset = warning
+            .offset
+            .map(|offset| stream.map_offset(offset).unwrap_or(offset));
+        let names_places = ["offset", "at byte"]
+            .iter()
+            .any(|word| warning.message.contains(word));
+        let counted = if names_places {
+            ", whose offsets count free bytes only"
+        } else {
+            ""
+        };
+        warning.message = format!(
+            "in the free-space stream{place}{counted}: {}",
+            warning.message
+        );
+        report.warnings.push(warning);
     }
     if limit_reached {
         report.warnings.push(Warning::new(
             "OUTPUT_LIMIT",
             format!(
-                "--max-output {} reached during the free-space stream pass after {} byte(s); \
+                "--max-output {} reached during the free-space stream pass{place} after {} byte(s); \
                  free-space results past the limit were not written",
                 human_size(output_limit),
                 written_before.saturating_add(copied_bytes)
@@ -1779,12 +1805,43 @@ fn merge_free_stream_report(
     report.internal_errors.extend(stream_report.internal_errors);
     report.nondeterministic_stop |= stream_report.nondeterministic_stop;
     report.interrupted |= stream_report.interrupted;
+    tally.volumes += 1;
+    tally.added += added;
+    tally.duplicates += duplicates;
+}
+
+/// The one note about the free-space stream pass, and the manifest once more:
+/// the normal pass wrote SHA256SUMS before the files of this one existed
+/// (D-160).
+fn finish_free_stream_pass(
+    report: &mut ScanReport,
+    opts: &ScanOptions,
+    out_dir: &Path,
+    tally: &FreeStreamTally,
+) {
+    if tally.volumes == 0 {
+        return;
+    }
+    let over = if tally.volumes > 1 {
+        format!(" over {} volumes", tally.volumes)
+    } else {
+        String::new()
+    };
     report.warnings.push(Warning::new(
         "FREE_STREAM",
         format!(
-            "free-space stream pass added {added} file(s) and suppressed {duplicates} duplicate(s)"
+            "free-space stream pass{over} added {} file(s) and suppressed {} duplicate(s)",
+            tally.added, tally.duplicates
         ),
     ));
+    if opts.manifest {
+        if let Err(error) = scan::write_manifest_with_sync(out_dir, &report.files, opts.sync) {
+            report.warnings.push(Warning::new(
+                "OUTPUT_WRITE_FAILED",
+                format!("cannot write SHA256SUMS: {error:#}"),
+            ));
+        }
+    }
 }
 
 fn free_stream_allocation_metadata(
@@ -1812,12 +1869,14 @@ fn merge_metadata_report(
 ) {
     let mut added_bytes = 0u64;
     for result in results {
-        // D-151: a new row that extends a carved prefix is cross-referenced
-        // from the carved row; neither row nor file is changed otherwise.
-        if let Some(row) = result.extends.and_then(|index| report.files.get_mut(index)) {
-            row.metadata_notes
-                .get_or_insert_with(Vec::new)
-                .push(format!("extended_by_seq_{}", result.file.seq));
+        // D-151, D-825: a new row that starts where another one does is
+        // cross-referenced from it; neither row nor file is changed otherwise.
+        if let Some(related) = result.related {
+            if let Some(row) = report.files.get_mut(related.index()) {
+                row.metadata_notes
+                    .get_or_insert_with(Vec::new)
+                    .push(related.back_note(result.file.seq));
+            }
         }
         match result
             .attach_to
@@ -1828,7 +1887,20 @@ fn merge_metadata_report(
                 row.mtime = result.file.mtime;
                 row.contiguous_assumed = result.file.contiguous_assumed;
                 row.overwritten_clusters = result.file.overwritten_clusters;
-                row.metadata_notes = result.file.metadata_notes;
+                // The notes that name other rows stay when the entry that
+                // describes this one brings its own.
+                let mut notes = result.file.metadata_notes.unwrap_or_default();
+                notes.extend(
+                    row.metadata_notes
+                        .take()
+                        .into_iter()
+                        .flatten()
+                        .filter(|note| {
+                            note.starts_with("extended_by_seq_")
+                                || note.starts_with("differs_from_seq_")
+                        }),
+                );
+                row.metadata_notes = Some(notes);
                 row.sparse_bytes = result.file.sparse_bytes;
                 row.notes.extend(result.file.notes);
                 row.validation_checks.extend(result.file.validation_checks);
@@ -1865,6 +1937,26 @@ fn merge_metadata_report(
             stats.clipped, stats.extended
         )
     };
+    let differing = if stats.differing == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} added file(s) start where another row starts and hold other bytes",
+            stats.differing
+        )
+    };
+    let orphans = if stats.orphans.searched_bytes == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} old record(s) in {} of free space, {} file(s) taken from them and {} left out \
+             because their clusters no longer hold the whole file",
+            stats.orphans.records,
+            human_size(stats.orphans.searched_bytes),
+            stats.orphans.files,
+            stats.orphans.left_out
+        )
+    };
     let failed = if stats.parse_failed == 0 {
         String::new()
     } else {
@@ -1874,14 +1966,25 @@ fn merge_metadata_report(
         "METADATA",
         format!(
             "deleted-metadata pass examined {} candidate(s), added {} file(s), \
-             annotated {} existing row(s) and suppressed {} duplicate(s){}{failed}{limited}{mft}",
+             annotated {} existing row(s) and suppressed {} duplicate(s)\
+             {}{failed}{limited}{differing}{mft}{orphans}",
             stats.candidates, stats.added, stats.attached, stats.duplicates, stats.lost
         ),
     ));
 }
 
+/// What the free-space stream pass did over all volumes.
+#[derive(Default)]
+struct FreeStreamTally {
+    volumes: usize,
+    added: usize,
+    duplicates: usize,
+}
+
 struct FreeStreamRunSpec<'a> {
     physical: &'a dyn crate::io::ImageSource,
+    volume: &'a FsInfo,
+    /// Every selected volume, for the folder of an output.
     volumes: &'a [FsInfo],
     opts: &'a ScanOptions,
     ctx: &'a ScanContext,
@@ -1889,40 +1992,25 @@ struct FreeStreamRunSpec<'a> {
     out_dir: &'a Path,
 }
 
+/// D-160: what is left of `--max-output` for the free-space stream pass: 0 is
+/// no limit, `None` a limit that is used up. The nested scan must not get 0
+/// then.
+fn free_stream_output_budget(report: &ScanReport, opts: &ScanOptions) -> Option<u64> {
+    if opts.max_output == 0 {
+        return Some(0);
+    }
+    let left = opts.max_output.saturating_sub(report.stats.bytes_written);
+    (left > 0).then_some(left)
+}
+
+/// Read one volume's free space as one stream and add what it holds.
 fn apply_free_stream_pass(
     report: &mut ScanReport,
-    spec: FreeStreamRunSpec<'_>,
+    spec: &FreeStreamRunSpec<'_>,
+    output_budget: u64,
     interrupt: scan::Interrupt,
+    tally: &mut FreeStreamTally,
 ) -> Result<()> {
-    if spec.volumes.len() != 1 {
-        bail!("--recover free-stream requires exactly one selected volume; use --partition <N>");
-    }
-    let volume = spec
-        .volumes
-        .first()
-        .context("--recover free-stream has no selected volume")?;
-    // D-160: what the normal pass left of `--max-output`. An exhausted budget
-    // skips the pass instead of handing the nested scan 0, which means
-    // unlimited.
-    let output_budget = if spec.opts.max_output == 0 {
-        0
-    } else {
-        let left = spec
-            .opts
-            .max_output
-            .saturating_sub(report.stats.bytes_written);
-        if left == 0 {
-            report.warnings.push(Warning::new(
-                "OUTPUT_LIMIT",
-                format!(
-                    "--max-output {} reached before the free-space stream pass; the pass was not run",
-                    human_size(spec.opts.max_output)
-                ),
-            ));
-            return Ok(());
-        }
-        left
-    };
     // D-160: the scratch directory is a private (0700) hidden directory inside
     // the output directory, not the system temp directory: its bytes then
     // count where the examiner chose to write, never land on another disk
@@ -1947,7 +2035,7 @@ fn apply_free_stream_pass(
     })?;
     let (stream, stream_report) = run_free_stream_pass(
         spec.physical,
-        volume,
+        spec.volume,
         spec.opts,
         spec.ctx,
         interrupt,
@@ -1955,18 +2043,7 @@ fn apply_free_stream_pass(
         output_budget,
     )?;
     if let Some(stream_report) = stream_report {
-        merge_free_stream_report(report, stream_report, &stream, volume, &spec, temp.path());
-        // D-160: the normal pass wrote SHA256SUMS before these files existed.
-        if spec.opts.manifest {
-            if let Err(error) =
-                scan::write_manifest_with_sync(spec.out_dir, &report.files, spec.opts.sync)
-            {
-                report.warnings.push(Warning::new(
-                    "OUTPUT_WRITE_FAILED",
-                    format!("cannot write SHA256SUMS: {error:#}"),
-                ));
-            }
-        }
+        merge_free_stream_report(report, stream_report, &stream, spec, temp.path(), tally);
     }
     Ok(())
 }
@@ -2173,14 +2250,20 @@ fn runnable_post_passes(
     let free_stream = args.free_stream
         && runnable(
             "free-stream",
-            volumes.len() == 1,
-            "exactly one selected volume; use --partition <N>",
+            !volumes.is_empty(),
+            "at least one selected volume",
             "FREE_STREAM_SKIPPED",
         )?;
-    let history = !args.recover.contains(&RecoverMethod::Metadata);
+    let asked = [
+        RecoverMethod::Metadata,
+        RecoverMethod::NtfsHistory,
+        RecoverMethod::Orphans,
+    ]
+    .into_iter()
+    .find(|method| args.recover.contains(method));
     let metadata = args.metadata
         && runnable(
-            if history { "ntfs-history" } else { "metadata" },
+            asked.map_or("metadata", RecoverMethod::name),
             !volumes.is_empty(),
             "at least one selected volume",
             "METADATA_SKIPPED",
@@ -2201,6 +2284,52 @@ struct PostPasses<'a> {
 }
 
 impl PostPasses<'_> {
+    /// D-833: one stream per selected volume, because no file continues in
+    /// another volume. What an earlier volume gave stays when a later one
+    /// fails.
+    fn run_free_stream(&self, report: &mut ScanReport, opts: &mut ScanOptions) -> Result<()> {
+        let mut tally = FreeStreamTally::default();
+        let mut done = Ok(());
+        for (index, volume) in self.volumes.iter().enumerate() {
+            let Some(output_budget) = free_stream_output_budget(report, opts) else {
+                let which = if self.volumes.len() > 1 {
+                    let left = self.volumes.len() - index;
+                    format!(" on {left} of {} volumes", self.volumes.len())
+                } else {
+                    String::new()
+                };
+                report.warnings.push(Warning::new(
+                    "OUTPUT_LIMIT",
+                    format!(
+                        "--max-output {} reached before the free-space stream pass; \
+                         the pass was not run{which}",
+                        human_size(opts.max_output)
+                    ),
+                ));
+                break;
+            };
+            // D-254: each post-pass gets what is left of --time-budget now,
+            // not what was left when the scan started.
+            remaining_time_budget(opts, self.args.time_budget, self.open_started);
+            let spec = FreeStreamRunSpec {
+                physical: self.image.source.as_ref(),
+                volume,
+                volumes: self.volumes,
+                opts,
+                ctx: self.ctx,
+                mode: self.args.mode,
+                out_dir: &self.args.output,
+            };
+            let interrupt = self.interrupt.clone();
+            done = apply_free_stream_pass(report, &spec, output_budget, interrupt, &mut tally);
+            if done.is_err() || report.interrupted {
+                break;
+            }
+        }
+        finish_free_stream_pass(report, opts, &self.args.output, &tally);
+        done
+    }
+
     fn run(&self, report: &mut ScanReport, opts: &mut ScanOptions) -> Result<()> {
         // H-60/Q24: after a second SIGINT the main thread only finishes the
         // report and cleanup. Optional post-passes would delay that exit. This
@@ -2211,18 +2340,7 @@ impl PostPasses<'_> {
         }
         let source = self.image.source.as_ref();
         if self.free_stream {
-            // D-254: each post-pass gets what is left of --time-budget now,
-            // not what was left when the scan started.
-            remaining_time_budget(opts, self.args.time_budget, self.open_started);
-            let spec = FreeStreamRunSpec {
-                physical: source,
-                volumes: self.volumes,
-                opts,
-                ctx: self.ctx,
-                mode: self.args.mode,
-                out_dir: &self.args.output,
-            };
-            apply_free_stream_pass(report, spec, self.interrupt.clone())?;
+            self.run_free_stream(report, opts)?;
         }
         if self.metadata {
             remaining_time_budget(opts, self.args.time_budget, self.open_started);
@@ -2717,6 +2835,12 @@ mod display_flag_tests {
             (scan.max_gap, scan.frag_time_limit, scan.max_fragments),
             (32, 250, 4)
         );
+        // D-832: the index method has the limit without the fragments method.
+        let scan = scan_ok(&["--recover", "index", "--fragment-time-limit", "7m"]);
+        assert_eq!(
+            (scan.fragment_recovery, scan.frag_time_limit),
+            (false, 420_000)
+        );
     }
 
     #[test]
@@ -2728,7 +2852,7 @@ mod display_flag_tests {
             ),
             (
                 &["--fragment-time-limit", "1s"],
-                "--fragment-time-limit only applies",
+                "--fragment-time-limit only applies to --recover fragments, images or index",
             ),
             (
                 &["--fragment-max-candidates", "9"],

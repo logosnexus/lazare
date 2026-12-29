@@ -5,20 +5,26 @@
 //! The parser is read-only and bounded.  A deleted `exFAT` file keeps its
 //! stream-extension entry, so its first cluster and exact length survive.  When
 //! the `NoFatChain` flag is set the clusters are contiguous by definition, which
-//! makes recovery exact; otherwise the FAT chain was freed at deletion and
-//! contiguity is an assumption, reported as such.
+//! makes recovery exact.  Otherwise the file has a FAT chain, and unlike FAT32
+//! the drivers do not clear it: deletion only frees the clusters in the
+//! allocation bitmap.  The chain is followed when it still fits the file
+//! exactly (D-827); when a later file has written over it, contiguity is an
+//! assumption, reported as such.
 
 use super::fat32::dos_datetime;
+use super::layout::push_claim;
 use super::{
-    sanitize_name, DeletedEntry, FsInfo, FsKind, MetadataLimits, MetadataPiece, MetadataPieceKind,
-    VolumeCtx,
+    sanitize_name, DeletedEntries, DeletedEntry, FsInfo, FsKind, MetadataLimits, MetadataPiece,
+    MetadataPieceKind, MetadataScanStats, VolumeCtx, PIECE_COST,
 };
 use crate::fs::push_free;
-use crate::io::ImageSource;
+use crate::io::{ImageSource, OnReadError};
 use crate::signatures::FileType;
 use crate::util::Extent;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(super) mod orphans;
 
 const ENTRY_LEN: usize = 32;
 const TYPE_END: u8 = 0x00;
@@ -41,7 +47,10 @@ const FAT_PAGE: u64 = 4096;
 pub const METADATA_SOURCE: &str = "exfat_dir_entry";
 /// Note: the deleted file's `NoFatChain` flag proves contiguous clusters.
 pub const NOTE_NO_FAT_CHAIN: &str = "exfat_no_fat_chain";
-/// Note: the FAT chain was freed, so contiguous clusters are assumed.
+/// Note: the deleted file's FAT chain is whole and was followed (D-827).
+pub const NOTE_CHAIN_KEPT: &str = "exfat_fat_chain_intact";
+/// Note: the FAT chain no longer fits the file, so contiguous clusters are
+/// assumed.
 pub const NOTE_CHAIN_ASSUMED: &str = "exfat_chain_assumed_contiguous";
 
 fn le16(buf: &[u8], off: usize) -> u16 {
@@ -193,6 +202,8 @@ struct FatReader<'a, 'b> {
     fat_end: u64,
     page_start: u64,
     page: Vec<u8>,
+    /// Bytes read so far, for the bound on following chains.
+    read: u64,
 }
 
 impl<'a, 'b> FatReader<'a, 'b> {
@@ -206,6 +217,7 @@ impl<'a, 'b> FatReader<'a, 'b> {
             fat_end,
             page_start: u64::MAX,
             page: Vec::new(),
+            read: 0,
         }
     }
 
@@ -222,6 +234,7 @@ impl<'a, 'b> FatReader<'a, 'b> {
                 .ctx
                 .read_vec(page_start, usize::try_from(len).unwrap_or(0))?;
             self.page_start = page_start;
+            self.read = self.read.saturating_add(len);
         }
         let within = usize::try_from(at - page_start).unwrap_or(usize::MAX);
         Ok(self
@@ -288,6 +301,19 @@ fn read_clusters(
     clusters: &[u64],
     byte_limit: u64,
 ) -> Result<Vec<u8>> {
+    read_clusters_or(ctx, geom, clusters, byte_limit, |phys, bytes| {
+        ctx.read_vec(phys, bytes)
+    })
+}
+
+/// [`read_clusters`] with `read` for each run of consecutive clusters.
+fn read_clusters_or(
+    ctx: &VolumeCtx<'_>,
+    geom: &Geometry,
+    clusters: &[u64],
+    byte_limit: u64,
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let volume_end = ctx.offset.saturating_add(ctx.max_len);
     let mut index = 0usize;
@@ -322,7 +348,7 @@ fn read_clusters(
             "an exFAT directory or allocation bitmap",
             (out.len() as u64).saturating_add(bytes as u64),
         )?;
-        out.extend_from_slice(&ctx.read_vec(phys, bytes)?);
+        out.extend_from_slice(&read(phys, bytes)?);
         if take < run {
             break;
         }
@@ -613,14 +639,33 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
 /// `SetChecksum` of an entry set (the stored checksum field is skipped).
 #[must_use]
 pub fn set_checksum(set: &[u8]) -> u16 {
+    checksum_with(set, 0)
+}
+
+/// `SetChecksum` with `in_use` added to the type byte of every entry.
+fn checksum_with(set: &[u8], in_use: u8) -> u16 {
     let mut sum = 0u16;
     for (index, byte) in set.iter().enumerate() {
         if index == 2 || index == 3 {
             continue;
         }
-        sum = sum.rotate_right(1).wrapping_add(u16::from(*byte));
+        let byte = if index % ENTRY_LEN == 0 {
+            byte | in_use
+        } else {
+            *byte
+        };
+        sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
     }
     sum
+}
+
+/// Whether an entry set matches the checksum in its first entry. D-827:
+/// deleting a file clears the in-use bit of each entry and leaves the checksum
+/// as it was, so for a deleted set it is the set with those bits restored
+/// that has to match; a driver that computed it again is accepted too.
+fn checksum_holds(set: &[u8], in_use: bool) -> bool {
+    let stored = le16(set, 2);
+    set_checksum(set) == stored || (!in_use && checksum_with(set, IN_USE) == stored)
 }
 
 struct FileSet {
@@ -677,7 +722,7 @@ fn parse_file_set(bytes: &[u8], start: usize, limits: &MetadataLimits) -> Option
             first_cluster: u64::from(le32(stream, 0x14)),
             data_len,
             name: sanitize_name(&String::from_utf16_lossy(&units), limits.max_name_bytes),
-            checksum_ok: set_checksum(set) == le16(primary, 2),
+            checksum_ok: checksum_holds(set, kind & IN_USE != 0),
             in_use: kind & IN_USE != 0,
         },
         total,
@@ -692,14 +737,26 @@ struct DirRef {
 
 struct Walker<'a, 'b> {
     ctx: &'a VolumeCtx<'b>,
-    geom: &'a Geometry,
+    geom: Geometry,
     limits: &'a MetadataLimits,
     bitmap: Option<Vec<u8>>,
     fat: FatReader<'a, 'b>,
     queue: VecDeque<DirRef>,
     visited: BTreeSet<u64>,
     out: Vec<DeletedEntry>,
+    /// Clusters the deleted entries name, whatever they hold.
+    claims: Vec<Extent>,
+    /// Pieces the entries kept may still hold in all (as D-605 for NTFS).
+    pieces_left: u64,
     work: u64,
+    stats: MetadataScanStats,
+}
+
+/// A run of `count` clusters from cluster `first` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterRun {
+    first: u64,
+    count: u64,
 }
 
 impl Walker<'_, '_> {
@@ -711,9 +768,10 @@ impl Walker<'_, '_> {
         while let Some(dir) = self.queue.pop_front() {
             if self.ctx.reads.stop.reached()
                 || self.out.len() >= self.limits.max_entries
-                || self.work >= self.limits.max_work_bytes
+                || self.work >= self.limits.max_mft_scan_bytes
                 || dir.depth > self.limits.max_depth
             {
+                self.stats.dirs_unread += self.queue.len() as u64 + 1;
                 break;
             }
             if !self.visited.insert(dir.object.first) {
@@ -726,8 +784,8 @@ impl Walker<'_, '_> {
 
     fn walk_directory(&mut self, dir: DirRef) -> Result<()> {
         let max_clusters = (MAX_DIR_BYTES / self.geom.cluster_size).max(1);
-        let clusters = cluster_list(self.geom, &mut self.fat, dir.object, max_clusters)?;
-        let budget = self.limits.max_work_bytes.saturating_sub(self.work);
+        let clusters = cluster_list(&self.geom, &mut self.fat, dir.object, max_clusters)?;
+        let budget = self.limits.max_mft_scan_bytes.saturating_sub(self.work);
         // D-702: one directory's buffer also stays within what `--max-memory`
         // leaves for one metadata read; a longer directory is cut there, as
         // at the work budget, instead of failing the whole pass.
@@ -736,8 +794,10 @@ impl Walker<'_, '_> {
             cap => cap,
         };
         let limit = budget.min(MAX_DIR_BYTES).min(memory);
-        let bytes = read_clusters(self.ctx, self.geom, &clusters, limit)?;
+        let bytes = self.read_directory(&clusters, limit)?;
         self.work = self.work.saturating_add(bytes.len() as u64);
+        let whole = (clusters.len() as u64).saturating_mul(self.geom.cluster_size);
+        let mut cut = whole > limit;
         let per_cluster = usize::try_from(self.geom.cluster_size)
             .unwrap_or(usize::MAX)
             .checked_div(ENTRY_LEN)
@@ -748,10 +808,12 @@ impl Walker<'_, '_> {
         while index < entries {
             // D-496: a large directory polls the pass's deadline per entry.
             if self.out.len() >= self.limits.max_entries || self.ctx.reads.stop.reached() {
+                cut = true;
                 break;
             }
             let kind = bytes.get(index * ENTRY_LEN).copied().unwrap_or(TYPE_END);
             if kind == TYPE_END {
+                cut = false;
                 break;
             }
             let Some((set, span)) = parse_file_set(&bytes, index, self.limits) else {
@@ -765,84 +827,187 @@ impl Walker<'_, '_> {
             self.handle_set(&set, record, dir.depth)?;
             index += span;
         }
+        self.stats.dirs_unread += u64::from(cut);
         Ok(())
+    }
+
+    /// The bytes of a directory. A cluster that cannot be read is counted and
+    /// taken for unused entries, so that the walk goes on behind it (D-831).
+    fn read_directory(&mut self, clusters: &[u64], limit: u64) -> Result<Vec<u8>> {
+        const UNUSED: u8 = 0x01;
+        let ctx = self.ctx;
+        let size = usize::try_from(self.geom.cluster_size)?;
+        let skipped = &mut self.stats.dirs_skipped;
+        read_clusters_or(ctx, &self.geom, clusters, limit, |phys, bytes| {
+            if let Ok(data) = ctx.read_vec(phys, bytes) {
+                return Ok(data);
+            }
+            let mut out = Vec::with_capacity(bytes);
+            for at in (0..bytes).step_by(size) {
+                match ctx.read_or_unreadable(phys + at as u64, size)? {
+                    Some(data) => out.extend(data),
+                    None => {
+                        *skipped += 1;
+                        out.resize(out.len() + size, UNUSED);
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn handle_set(&mut self, set: &FileSet, record: Option<u64>, depth: usize) -> Result<()> {
         let is_dir = set.attributes & ATTR_DIRECTORY != 0;
-        let contiguous = set.flags & FLAG_NO_FAT_CHAIN != 0;
+        // A live file's clusters are the bitmap's business, and a set without
+        // clusters names none.
+        if (set.in_use && !is_dir)
+            || set.data_len == 0
+            || !self.geom.valid_cluster(set.first_cluster)
+        {
+            return Ok(());
+        }
+        let chained = set.flags & FLAG_NO_FAT_CHAIN == 0;
+        let chain = if chained && !set.in_use {
+            self.kept_chain(set.first_cluster, set.data_len)?
+        } else {
+            None
+        };
+        if !set.in_use {
+            self.claim(set, chain.as_deref());
+        }
         if is_dir {
-            // A live directory is read through its FAT chain; a deleted one has
-            // lost the chain, so it is read as a contiguous run.
-            if set.data_len > 0
-                && set.data_len <= MAX_DIR_BYTES
-                && self.geom.valid_cluster(set.first_cluster)
-                && (!set.in_use || set.checksum_ok)
-            {
+            // A live directory is read through its FAT chain, and so is a
+            // deleted one while its chain is whole; without it, a deleted
+            // directory is read as a contiguous run.
+            if set.data_len <= MAX_DIR_BYTES && (!set.in_use || set.checksum_ok) {
                 self.queue.push_back(DirRef {
                     object: ObjectRef {
                         first: set.first_cluster,
                         len: set.data_len,
-                        contiguous: contiguous || !set.in_use,
+                        contiguous: !chained || (!set.in_use && chain.is_none()),
                     },
                     depth: depth.saturating_add(1),
                 });
             }
             return Ok(());
         }
-        if set.in_use {
-            return Ok(());
-        }
-        if let Some(entry) = self.deleted_file(set, record)? {
+        if let Some(entry) = self.deleted_file(set, chain.as_deref(), record)? {
+            self.pieces_left = self.pieces_left.saturating_sub(entry.pieces.len() as u64);
             self.out.push(entry);
         }
         Ok(())
     }
 
-    fn overwritten_clusters(&self, set: &FileSet) -> Option<u64> {
-        let bitmap = self.bitmap.as_deref()?;
-        let needed = set
-            .data_len
-            .min(self.limits.max_entry_bytes)
-            .div_ceil(self.geom.cluster_size);
-        // D-607: bit `n` of the map is cluster `n + 2`; clusters 0 and 1 are
-        // not in it. Counted a byte at a time.
-        let from = set.first_cluster.max(FIRST_DATA_CLUSTER);
-        let to = set
-            .first_cluster
-            .saturating_add(needed.min(self.geom.cluster_count));
-        Some(super::count_set_bits(
-            bitmap,
-            from - FIRST_DATA_CLUSTER,
-            to.saturating_sub(from),
-        ))
+    /// D-827: the clusters that the FAT still chains from `first`, when they
+    /// are exactly the ones a file of `len` bytes takes: every link names a
+    /// cluster of the volume and the last one ends the chain. An entry that a
+    /// later file has written over leads elsewhere, and the count then fails.
+    /// A chain that comes back to a cluster never ends, so it fails as well.
+    fn kept_chain(&mut self, first: u64, len: u64) -> Result<Option<Vec<ClusterRun>>> {
+        let wanted = len.div_ceil(self.geom.cluster_size);
+        if wanted > self.geom.cluster_count {
+            return Ok(None);
+        }
+        let most = self.pieces_left.min(self.limits.max_runlist_entries as u64);
+        let mut runs: Vec<ClusterRun> = Vec::new();
+        let mut cluster = first;
+        for left in (0..wanted).rev() {
+            if !self.geom.valid_cluster(cluster)
+                || self.fat.read > self.limits.max_mft_scan_bytes
+                || self.ctx.reads.stop.reached()
+            {
+                return Ok(None);
+            }
+            let room = (runs.len() as u64) < most;
+            match runs.last_mut() {
+                Some(run) if run.first.saturating_add(run.count) == cluster => run.count += 1,
+                _ if room => runs.push(ClusterRun {
+                    first: cluster,
+                    count: 1,
+                }),
+                _ => return Ok(None),
+            }
+            let next = match self.fat.get(cluster) {
+                Ok(next) => next,
+                Err(error) if self.ctx.reads.on_read_error == OnReadError::Abort => {
+                    return Err(error);
+                }
+                Err(_) => None,
+            };
+            match next {
+                Some(end) if end >= FAT_EOC_MIN => return Ok((left == 0).then_some(runs)),
+                Some(next) if left > 0 => cluster = u64::from(next),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
-    fn deleted_file(&mut self, set: &FileSet, record: Option<u64>) -> Result<Option<DeletedEntry>> {
+    /// D-827: note the clusters a deleted entry names: its chain, or one run.
+    fn claim(&mut self, set: &FileSet, chain: Option<&[ClusterRun]>) {
+        let whole = [ClusterRun {
+            first: set.first_cluster,
+            count: set.data_len.div_ceil(self.geom.cluster_size),
+        }];
+        for run in chain.unwrap_or(&whole) {
+            if let Some(offset) = self.geom.cluster_phys(run.first) {
+                let len = run.count.saturating_mul(self.geom.cluster_size);
+                push_claim(&mut self.claims, offset, len);
+            }
+        }
+    }
+
+    /// How many of the first `needed` clusters of `runs` are in use now.
+    fn overwritten_clusters(&self, runs: &[ClusterRun], needed: u64) -> Option<u64> {
+        let bitmap = self.bitmap.as_deref()?;
+        let mut left = needed.min(self.geom.cluster_count);
+        let mut used = 0u64;
+        for run in runs {
+            let count = run.count.min(left);
+            // D-607: bit `n` of the map is cluster `n + 2`; clusters 0 and 1
+            // are not in it. Counted a byte at a time.
+            let from = run.first.max(FIRST_DATA_CLUSTER);
+            let to = run.first.saturating_add(count);
+            used = used.saturating_add(super::count_set_bits(
+                bitmap,
+                from - FIRST_DATA_CLUSTER,
+                to.saturating_sub(from),
+            ));
+            left -= count;
+        }
+        Some(used)
+    }
+
+    /// The first bytes of the file, when they carry a known signature:
+    /// without one a deleted entry is only a guess.
+    fn known_head(&self, start: u64, size: u64) -> Result<bool> {
+        let readable = self.volume_end().saturating_sub(start).min(512).min(size);
+        let head = if readable == 0 {
+            Vec::new()
+        } else {
+            let want = usize::try_from(readable).unwrap_or(512);
+            self.ctx
+                .read_or_unreadable(start, want)?
+                .unwrap_or_default()
+        };
+        Ok(FileType::head_is_known(&head))
+    }
+
+    fn deleted_file(
+        &mut self,
+        set: &FileSet,
+        chain: Option<&[ClusterRun]>,
+        record: Option<u64>,
+    ) -> Result<Option<DeletedEntry>> {
         let limits = self.limits;
         let size = set.data_len;
-        if size < limits.min_size
-            || set.valid_len == 0
-            || set.valid_len > size
-            || !self.geom.valid_cluster(set.first_cluster)
-        {
+        if size < limits.min_size || set.valid_len == 0 || set.valid_len > size {
             return Ok(None);
         }
         let Some(start) = self.geom.cluster_phys(set.first_cluster) else {
             return Ok(None);
         };
-        let volume_end = self.volume_end();
-        let readable_head = volume_end.saturating_sub(start).min(512).min(size);
-        let head = if readable_head == 0 {
-            Vec::new()
-        } else {
-            let want = usize::try_from(readable_head).unwrap_or(512);
-            self.ctx
-                .read_or_unreadable(start, want)?
-                .unwrap_or_default()
-        };
-        // Without a recognisable signature a deleted entry is only a guess.
-        if !FileType::head_is_known(&head) {
+        if !self.known_head(start, size)? {
             return Ok(None);
         }
         let mut entry = DeletedEntry::new(METADATA_SOURCE);
@@ -852,15 +1017,26 @@ impl Walker<'_, '_> {
             u16::try_from(set.modified & 0xFFFF).unwrap_or(0),
         );
         entry.record_offset = record;
-        if set.flags & FLAG_NO_FAT_CHAIN != 0 {
-            entry.notes.push(NOTE_NO_FAT_CHAIN.to_string());
+        let note = if set.flags & FLAG_NO_FAT_CHAIN != 0 {
+            NOTE_NO_FAT_CHAIN
+        } else if chain.is_some() {
+            NOTE_CHAIN_KEPT
         } else {
-            entry.notes.push(NOTE_CHAIN_ASSUMED.to_string());
-        }
+            NOTE_CHAIN_ASSUMED
+        };
+        entry.notes.push(note.to_string());
         if !set.checksum_ok {
             entry.notes.push("entry_set_checksum_mismatch".to_string());
         }
-        match self.overwritten_clusters(set) {
+        let whole = [ClusterRun {
+            first: set.first_cluster,
+            count: size.div_ceil(self.geom.cluster_size),
+        }];
+        let runs = chain.unwrap_or(&whole);
+        let needed = size
+            .min(limits.max_entry_bytes)
+            .div_ceil(self.geom.cluster_size);
+        match self.overwritten_clusters(runs, needed) {
             Some(count) => {
                 entry.overwritten_clusters = count;
                 if count > 0 {
@@ -872,21 +1048,15 @@ impl Walker<'_, '_> {
                 entry.notes.push("allocation_state_unknown".to_string());
             }
         }
-        let readable = entry.clip_readable(
-            size,
-            volume_end.saturating_sub(start),
-            limits.max_entry_bytes,
-        );
+        // Every cluster of a chain lies in the volume; a run may pass its end.
+        let in_volume = if chain.is_some() {
+            u64::MAX
+        } else {
+            self.volume_end().saturating_sub(start)
+        };
+        let readable = entry.clip_readable(size, in_volume, limits.max_entry_bytes);
         let initialized = set.valid_len.min(readable);
-        if initialized > 0 {
-            entry.pieces.push(MetadataPiece {
-                kind: MetadataPieceKind::Physical,
-                physical_start: Some(start),
-                volume_offset: 0,
-                length: initialized,
-                resident_bytes: None,
-            });
-        }
+        self.push_pieces(&mut entry, runs, initialized);
         if set.valid_len < size {
             entry.notes.push("uninitialized_tail".to_string());
             let tail = readable.saturating_sub(initialized);
@@ -902,6 +1072,29 @@ impl Walker<'_, '_> {
         }
         Ok((!entry.pieces.is_empty()).then_some(entry))
     }
+
+    /// The first `len` bytes of `runs` as pieces of the file.
+    fn push_pieces(&self, entry: &mut DeletedEntry, runs: &[ClusterRun], len: u64) {
+        let mut at = 0u64;
+        for run in runs {
+            let Some(start) = self.geom.cluster_phys(run.first) else {
+                return;
+            };
+            let bytes = run.count.saturating_mul(self.geom.cluster_size);
+            let length = bytes.min(len.saturating_sub(at));
+            if length == 0 {
+                return;
+            }
+            entry.pieces.push(MetadataPiece {
+                kind: MetadataPieceKind::Physical,
+                physical_start: Some(start),
+                volume_offset: at,
+                length,
+                resident_bytes: None,
+            });
+            at = at.saturating_add(length);
+        }
+    }
 }
 
 /// Recover deleted `exFAT` file entry sets. Bounded in depth, entries and bytes.
@@ -909,33 +1102,42 @@ pub fn deleted_entries(
     ctx: &VolumeCtx<'_>,
     boot: &[u8],
     limits: &MetadataLimits,
-) -> Result<Vec<DeletedEntry>> {
+) -> Result<DeletedEntries> {
     let geom = parse_geometry(boot, ctx.offset, ctx.max_len)?;
     let mut fat = FatReader::new(ctx, &geom);
     let root = read_root_info(ctx, &geom, &mut fat, limits)?;
     let bitmap = read_bitmap(ctx, &geom, &mut fat, &root)
         .ok()
         .and_then(std::result::Result::ok);
+    let root = DirRef {
+        object: ObjectRef {
+            first: geom.root_cluster,
+            len: 0,
+            contiguous: false,
+        },
+        depth: 0,
+    };
     let mut walker = Walker {
         ctx,
-        geom: &geom,
+        geom,
         limits,
         bitmap,
         fat,
-        queue: VecDeque::from([DirRef {
-            object: ObjectRef {
-                first: geom.root_cluster,
-                len: 0,
-                contiguous: false,
-            },
-            depth: 0,
-        }]),
+        queue: VecDeque::from([root]),
         visited: BTreeSet::new(),
         out: Vec::new(),
+        claims: Vec::new(),
+        pieces_left: limits.max_work_bytes / PIECE_COST,
         work: 0,
+        stats: MetadataScanStats::default(),
     };
     walker.run()?;
-    Ok(walker.out)
+    walker.claims.sort_unstable_by_key(|claim| claim.offset);
+    Ok(DeletedEntries {
+        entries: walker.out,
+        claims: walker.claims,
+        scan: walker.stats,
+    })
 }
 
 /// Bounded parser entry point for the `exfat_dir` fuzz target.
@@ -955,7 +1157,9 @@ pub fn deleted_entries_fuzz(
         reads: Default::default(),
         fat: None,
     };
-    deleted_entries(&ctx, boot, limits).unwrap_or_default()
+    deleted_entries(&ctx, boot, limits)
+        .unwrap_or_default()
+        .entries
 }
 
 #[cfg(test)]

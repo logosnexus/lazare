@@ -41,6 +41,10 @@ impl Inode {
         self.mode & 0xF000 == 0x4000
     }
 
+    pub fn is_regular(&self) -> bool {
+        self.mode & 0xF000 == 0x8000
+    }
+
     pub fn is_free(&self) -> bool {
         self.mode == 0
     }

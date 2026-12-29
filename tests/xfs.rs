@@ -11,6 +11,9 @@
 //! `xfs_nrext64` has 64-bit extent counters, and each of its deleted files
 //! had an attribute fork (the kernel clears the fork offset on delete but
 //! leaves the attribute format and the fork's bytes in the inode).
+//!
+//! `xfs_reformat` was formatted a second time by `mkfs.xfs`; its `.deleted`
+//! lists the files from before whose inodes the second format left alone.
 
 mod common;
 
@@ -78,8 +81,16 @@ fn deleted_oracle(name: &str) -> Vec<(String, u64, String)> {
 }
 
 /// Volumes whose `.free` oracle was taken from the image as stored.
-const CLEAN: [&str; 5] = ["xfs_v5", "xfs_v5_1k", "xfs_frag", "xfs_v4", "xfs_nrext64"];
-const ALL: [&str; 6] = [
+const CLEAN: [&str; 6] = [
+    "xfs_v5",
+    "xfs_v5_1k",
+    "xfs_frag",
+    "xfs_v4",
+    "xfs_nrext64",
+    "xfs_reformat",
+];
+const ALL: [&str; 7] = [
+    "xfs_reformat",
     "xfs_v5",
     "xfs_v5_1k",
     "xfs_frag",
@@ -734,28 +745,38 @@ fn d480_the_inode_scan_ends_at_the_cap_and_counts_every_group_it_left() {
     );
     // So does the scan budget, which here also leaves group 1 unreached:
     // the free inodes the superblock counts beyond group 0's are its own.
+    // It covers the block of the inode tree and a few inodes (D-831).
     let limits = fs::MetadataLimits {
-        max_mft_scan_bytes: 512,
+        max_mft_scan_bytes: be32(&bytes, 4) + 2 * 512,
         ..fs::DEFAULT_METADATA_LIMITS
     };
     let found = scan_with(bytes.clone(), &limits);
-    assert_eq!(found.scan.mft_scanned, 1);
+    let scanned = found.scan.mft_scanned as u64;
+    assert!((1..group0_free).contains(&scanned), "{:?}", found.scan);
     assert_eq!(
         found.scan.mft_unscanned,
-        group0_free - 1,
+        group0_free - scanned,
         "{:?}",
         found.scan
     );
-    let mut more = bytes;
+    let mut more = bytes.clone();
     more[136..144].copy_from_slice(&(group0_free + 100).to_be_bytes());
     reseal_superblock(&mut more);
     let found = scan_with(more, &limits);
     assert_eq!(
         found.scan.mft_unscanned,
-        group0_free - 1 + 100,
+        group0_free - scanned + 100,
         "{:?}",
         found.scan
     );
+    // Not enough for the tree: no slot is read, and every one counts.
+    let limits = fs::MetadataLimits {
+        max_mft_scan_bytes: 512,
+        ..fs::DEFAULT_METADATA_LIMITS
+    };
+    let found = scan_with(bytes, &limits);
+    assert_eq!(found.scan.mft_scanned, 0);
+    assert_eq!(found.scan.mft_unscanned, group0_free, "{:?}", found.scan);
 }
 
 #[test]
@@ -907,9 +928,9 @@ fn d581_the_inode_tree_walk_ends_at_the_cap_and_the_work_budget() {
     let (few, _) = scan_reads(xfs_v5_with_inode_leaves(2), &capped);
     let (many, _) = scan_reads(xfs_v5_with_inode_leaves(64), &capped);
     assert_eq!(many, few, "{many} reads with 64 leaves, {few} with 2");
-    // A work budget of a few blocks ends the walk too, before the leaves.
+    // A budget of a few blocks ends the walk too, before the leaves.
     let small = fs::MetadataLimits {
-        max_work_bytes: 8 * 4096,
+        max_mft_scan_bytes: 8 * 4096,
         ..fs::DEFAULT_METADATA_LIMITS
     };
     let (few, _) = scan_reads(xfs_v5_with_inode_leaves(2), &small);
@@ -1040,4 +1061,93 @@ fn d688_the_holes_of_a_sparse_inode_chunk_are_not_read() {
         .filter_map(|e| e.record_number)
         .collect();
     assert_eq!(now, kept);
+}
+
+// ---------------------------------------------------------------------------
+// D-828: inodes in free space.
+// ---------------------------------------------------------------------------
+
+/// The files that old inodes in the free space of `bytes` describe; with
+/// `all_free` the whole volume is searched as if it were free.
+fn orphans(bytes: Vec<u8>, all_free: bool) -> Vec<(Vec<u8>, fs::DeletedEntry)> {
+    let src = MemSource::new(bytes);
+    let mut info = fs::detect(&src, src.len(), None, None).unwrap();
+    if all_free {
+        info.free_extents = vec![lazare::util::Extent {
+            offset: 0,
+            len: src.len(),
+        }];
+    }
+    let ctx = fs::VolumeCtx {
+        source: &src,
+        offset: info.offset,
+        max_len: info.length,
+        partition_index: None,
+        partition_type: None,
+        reads: Default::default(),
+        fat: None,
+    };
+    let limits = fs::DEFAULT_METADATA_LIMITS;
+    let mut found = fs::orphans::Orphans::find(&ctx, &info, &limits).unwrap();
+    assert!(!found.stats.full);
+    let mut out = Vec::new();
+    while let Some(files) = found.next_files().unwrap() {
+        out.extend(files.into_iter().map(|e| (file_bytes(&src, &e), e)));
+    }
+    out
+}
+
+#[test]
+fn d828_files_from_before_a_format_come_back_from_their_old_inodes() {
+    // The volume itself knows nothing about them.
+    assert!(recovered("xfs_reformat").is_empty());
+    let check = |found: &[(Vec<u8>, fs::DeletedEntry)]| {
+        let oracle = deleted_oracle("xfs_reformat");
+        assert_eq!(found.len(), oracle.len());
+        for (hash, size, name) in oracle {
+            let (bytes, entry) = found
+                .iter()
+                .find(|(_, entry)| entry.name.as_deref() == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!((sha(bytes), bytes.len() as u64), (hash, size), "{name}");
+            assert!(entry.is_orphan(), "{name}");
+            assert_eq!(entry.overwritten_clusters, 0, "{name}");
+            assert!(!entry
+                .notes
+                .iter()
+                .any(|n| n == fs::xfs::NOTE_SIZE_FROM_EXTENTS));
+        }
+    };
+    let bytes = image("xfs_reformat");
+    check(&orphans(bytes.clone(), false));
+
+    // A copy of an inode at another place is not that inode.
+    let inode = (0..bytes.len())
+        .step_by(512)
+        .find(|&at| {
+            bytes[at..].starts_with(b"IN") && bytes[at + 56..at + 64] == 2396u64.to_be_bytes()
+        })
+        .expect("the inode of small.png");
+    let mut moved = bytes;
+    moved.copy_within(inode..inode + 512, 0x80_0000);
+    check(&orphans(moved, false));
+}
+
+/// An inode that was freed before the volume was formatted reads like one
+/// that the volume still has.
+#[test]
+fn d828_a_freed_inode_in_free_space_is_read_like_one_the_volume_has() {
+    let key = |(bytes, entry): (Vec<u8>, fs::DeletedEntry)| (entry.name, sha(&bytes));
+    for name in ["xfs_v5", "xfs_frag"] {
+        let expected: BTreeSet<_> = recovered(name).into_iter().map(key).collect();
+        assert_eq!(expected.len(), 4, "{name}");
+        let found: BTreeSet<_> = orphans(image(name), true)
+            .into_iter()
+            .filter(|(_, e)| e.notes.iter().any(|n| n == fs::xfs::NOTE_SIZE_FROM_EXTENTS))
+            .map(key)
+            .collect();
+        assert_eq!(found, expected, "{name}");
+    }
+    // Version 4 inodes do not say which file system they belong to.
+    assert!(orphans(image("xfs_v4"), true).is_empty());
 }

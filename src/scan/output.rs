@@ -42,33 +42,35 @@ struct OutputPaths {
     tmp: PathBuf,
 }
 
+/// The folder of `-o` for a file that starts at `offset`, with its slash.
+/// With more than one scanned volume each file goes into the `part<N>/` of its
+/// volume, so outputs of different partitions cannot be confused (A-07
+/// `--partition all`). It is empty with one volume or none and, D-833, for a
+/// file outside every volume. Every pass asks here.
+pub(crate) fn volume_folder(volumes: &[FsInfo], offset: u64) -> String {
+    if volumes.len() < 2 {
+        return String::new();
+    }
+    let holder = volumes
+        .iter()
+        .enumerate()
+        .find(|(_, v)| offset >= v.offset && offset < v.offset.saturating_add(v.length));
+    holder.map_or_else(String::new, |(index, volume)| {
+        format!("part{}/", volume.partition_index.unwrap_or(index + 1))
+    })
+}
+
 fn output_paths(seq: u64, data: &CarvedData, volumes: &[FsInfo], out_dir: &Path) -> OutputPaths {
     // D-411: a custom carve is named after its definition and extension.
     let (tag, ext) = data.custom.as_ref().map_or_else(
         || (data.candidate.kind.ext(), data.candidate.kind.ext()),
         |custom| (custom.name.as_str(), custom.extension.as_str()),
     );
-    let filename = format!("{seq:05}_{tag}_{:016x}.{ext}", data.candidate.offset);
-    // With more than one scanned volume each file goes into its own
-    // `part<N>/` sub-directory so outputs of different partitions cannot be
-    // confused (A-07 `--partition all`).
-    let rel_path = if volumes.len() > 1 {
-        let part = volumes
-            .iter()
-            .position(|v| {
-                data.candidate.offset >= v.offset
-                    && data.candidate.offset < v.offset.saturating_add(v.length)
-            })
-            .map_or(1, |i| {
-                volumes
-                    .get(i)
-                    .and_then(|volume| volume.partition_index)
-                    .unwrap_or(i + 1)
-            });
-        format!("part{part}/{filename}")
-    } else {
-        filename
-    };
+    let rel_path = format!(
+        "{}{seq:05}_{tag}_{:016x}.{ext}",
+        volume_folder(volumes, data.candidate.offset),
+        data.candidate.offset
+    );
     let path = out_dir.join(&rel_path);
     // H-58: the temporary name is created by `create_private_temp` after the
     // parent exists; nothing predictable is reserved here.

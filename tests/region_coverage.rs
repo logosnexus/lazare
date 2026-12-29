@@ -179,3 +179,111 @@ fn info_regions_use_real_free_extents() {
     }
     assert_eq!(end, doc["image_size"].as_u64().unwrap());
 }
+
+/// D-826: a file system can be smaller than its partition, or than the image
+/// it starts at byte 0 of. What lies behind its end used to be in no region:
+/// it was not scanned, and nothing said so.
+#[test]
+fn d826_the_space_behind_a_volume_is_scanned_or_named() {
+    let picture = common::png_1x1();
+    let mut bytes = fat32_volume_sectors(2048);
+    let volume = bytes.len();
+    bytes.resize(volume + 64 * 1024, 0);
+    bytes[volume + 8 * 512..volume + 8 * 512 + picture.len()].copy_from_slice(&picture);
+    for (what, data, start) in [
+        ("partition", mbr_image(&[(2048, 0x0C, &bytes)]), 2048 * 512),
+        ("whole image", bytes.clone(), 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("volume.img");
+        fs::write(&image, &data).unwrap();
+        let scan = |out: &str, extra: &[&str]| {
+            let report_path = dir.path().join(format!("{out}.json"));
+            let out_dir = dir.path().join(out);
+            let mut args = vec![
+                "scan",
+                image.to_str().unwrap(),
+                "-o",
+                out_dir.to_str().unwrap(),
+                "--types",
+                "png",
+                "--min-size",
+                "1",
+                "--quiet",
+                "--json-report",
+                report_path.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            let result = run(&args);
+            (result, report_from(&report_path))
+        };
+        let end = (start + volume) as u64;
+
+        let (result, report) = scan("all", &[]);
+        assert_eq!(result.status.code(), Some(0), "{what}: {}", stderr(&result));
+        let files = report["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{what}: {report}");
+        assert_eq!(files[0]["offset"].as_u64(), Some(end + 8 * 512), "{what}");
+        let scanned = report["bytes_scanned"].as_u64().unwrap();
+        let regions = assert_coverage(&report, data.len() as u64, scanned);
+        let tail = regions
+            .iter()
+            .find(|r| r["offset"].as_u64() == Some(end))
+            .unwrap_or_else(|| panic!("{what}: no region at {end}: {regions:?}"));
+        assert_eq!(tail["kind"], "gap", "{what}");
+        assert_eq!(tail["scanned"], true, "{what}");
+        assert_eq!(tail["len"].as_u64(), Some(64 * 1024), "{what}");
+
+        let (result, report) = scan("no-gaps", &["--no-gaps"]);
+        assert_eq!(result.status.code(), Some(3), "{what}: {}", stderr(&result));
+        assert!(report["files"].as_array().unwrap().is_empty(), "{what}");
+        let warning = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["code"] == "GAP_NOT_SCANNED")
+            .unwrap_or_else(|| panic!("{what}: {report}"));
+        let text = warning["message"].as_str().unwrap();
+        assert!(text.contains("outside every volume"), "{what}: {text}");
+    }
+}
+
+/// D-833: on a disk with several volumes a file outside all of them lies beside
+/// their folders. It used to go into the folder of partition 1.
+#[test]
+fn d833_a_file_outside_every_volume_is_in_no_volume_folder() {
+    let picture = common::png_1x1();
+    let mut data = common::mbr_two_fat32(common::JPEG_1X1, &picture);
+    let gap = 64 * 512;
+    data[gap..gap + picture.len()].copy_from_slice(&picture);
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.img");
+    let report_path = dir.path().join("report.json");
+    let out = dir.path().join("out");
+    fs::write(&image, &data).unwrap();
+    let result = run(&[
+        "scan",
+        image.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--types",
+        "jpeg,png",
+        "--min-size",
+        "1",
+        "--quiet",
+        "--json-report",
+        report_path.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+    let report = report_from(&report_path);
+    let mut folders = Vec::new();
+    for file in report["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        assert!(out.join(path).is_file(), "{path}");
+        let folder = path.rsplit_once('/').map(|(folder, _)| folder.to_string());
+        folders.push((file["partition_index"].as_u64(), folder));
+    }
+    folders.sort();
+    let part = |n: u64| (Some(n), Some(format!("part{n}")));
+    assert_eq!(folders, [(None, None), part(1), part(2)]);
+}

@@ -266,6 +266,10 @@ pub struct ReportOptions {
     /// D-153 NTFS history sources the metadata pass read (omitted unless set).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_history: Option<Vec<&'static str>>,
+    /// D-828 search of free space for old records was enabled (omitted
+    /// otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_orphans: Option<bool>,
     /// D-156 index-guided reassembly was enabled (omitted otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_reassembly: Option<bool>,
@@ -418,6 +422,7 @@ impl Warning {
                 | "METADATA_MFT_LIMIT"
                 | "METADATA_HISTORY_LIMIT"
                 | "METADATA_HISTORY_UNREADABLE"
+                | "METADATA_ORPHAN_LIMIT"
                 | "SESSION_NOT_SAVED"
         )
     }

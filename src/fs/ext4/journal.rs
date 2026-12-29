@@ -53,9 +53,9 @@ const REVOKE_RECORD_BYTES: u64 = 48;
 /// list and its entry in the overlay.
 const COPY_RECORD_BYTES: u64 = 80;
 
-/// What one replay may read and keep (D-578).
+/// What one pass over the log may read and keep (D-578).
 #[derive(Debug, Clone, Copy)]
-pub struct ReplayBudget {
+pub struct LogBudget {
     /// Bytes of log read.
     pub read_bytes: u64,
     /// Bytes kept for copies and revoke records.
@@ -212,7 +212,6 @@ pub struct Transaction {
 #[derive(Debug, Default)]
 pub struct Scan {
     pub transactions: Vec<Transaction>,
-    pub headers_seen: u64,
     pub rejected: u64,
     pub bad_tags: u64,
     pub capped: bool,
@@ -431,29 +430,31 @@ impl Reader<'_, '_, '_> {
 }
 
 /// Scan the whole log for committed transactions, oldest sequence first.
-/// At most `budget` bytes of log are read.
+/// The log is read twice, for its header blocks and for its transactions, and
+/// `budget` bounds each time. It used to bound both together at 64 MiB: a
+/// volume from 16 GB on has a log of that size, so nothing was left for the
+/// transactions, and the scan found none (D-831).
 ///
 /// A first pass lists the header blocks; a transaction starts at a
 /// descriptor or revoke block whose previous header (around the ring) is of
 /// another sequence, so a transaction that wraps is still read from its start.
-pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
-    // D-578: the copies kept here cost a few dozen bytes per block read, so
-    // the read budget bounds them; revoke records are not kept at all.
+pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: LogBudget) -> Scan {
+    // D-578: revoke records are not kept at all.
     let mut reader = Reader {
         blocks,
         journal,
         read_bytes: 0,
-        budget,
+        budget: budget.read_bytes,
         stopped: false,
         keep_revokes: false,
         held: 0,
-        memory: u64::MAX,
+        memory: budget.memory,
         cut_short: false,
     };
     let mut out = Scan::default();
     let mut headers: Vec<(u64, u32, u32)> = Vec::new();
     for pos in journal.first..journal.end {
-        if blocks.ctx.reads.stop.reached() || reader.read_bytes >= budget {
+        if blocks.ctx.reads.stop.reached() || reader.read_bytes >= reader.budget {
             out.capped = true;
             break;
         }
@@ -465,12 +466,12 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
             headers.push((pos, kind, sequence));
         }
     }
-    out.headers_seen = headers.len() as u64;
+    reader.read_bytes = 0;
     let uniform = headers
         .first()
         .is_some_and(|&(_, _, first)| headers.iter().all(|&(_, _, seq)| seq == first));
     for (index, &(pos, kind, sequence)) in headers.iter().enumerate() {
-        if blocks.ctx.reads.stop.reached() || reader.read_bytes >= budget {
+        if blocks.ctx.reads.stop.reached() || reader.stopped {
             out.capped = true;
             break;
         }
@@ -511,7 +512,7 @@ pub fn scan(blocks: &Blocks<'_, '_>, journal: &Journal, budget: u64) -> Scan {
 /// D-578: the copies and revoke records kept are charged against
 /// `budget.memory`; a transaction that would pass it is not applied and the
 /// replay ends there, reported as stopped early.
-pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: ReplayBudget) -> Overlay {
+pub fn replay_overlay(blocks: &Blocks<'_, '_>, journal: &Journal, budget: LogBudget) -> Overlay {
     let mut reader = Reader {
         blocks,
         journal,
@@ -595,6 +596,41 @@ mod tests {
         bytes
     }
 
+    /// D-831: a log as long as the budget was read once for its headers and
+    /// then not at all for its transactions.
+    #[test]
+    fn d831_a_log_as_long_as_the_budget_gives_its_transactions() {
+        let data = fixture("ext4_kernel");
+        let source = crate::fs::fat32::SliceSource { data: &data };
+        let ctx = VolumeCtx {
+            source: &source,
+            offset: 0,
+            max_len: data.len() as u64,
+            partition_index: None,
+            partition_type: None,
+            reads: Default::default(),
+            fat: None,
+        };
+        let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
+        let volume = Volume::open(&ctx, &sb).unwrap();
+        let journal = volume.journal().unwrap();
+        let length = (journal.end - journal.first) * journal.block_size;
+        let run = |read_bytes: u64, memory: u64| {
+            let budget = LogBudget { read_bytes, memory };
+            let found = scan(&volume.blocks, &journal, budget);
+            (found.transactions.len(), found.capped)
+        };
+        let (all, capped) = run(4 * length, 1 << 20);
+        assert!(all > 1);
+        assert!(!capped);
+        assert_eq!(run(length, 1 << 20), (all, false));
+        // A shorter budget, and one that holds a single copy, are reported.
+        assert!(run(length - journal.block_size, 1 << 20).1);
+        let (some, capped) = run(length, COPY_RECORD_BYTES);
+        assert!(some < all, "{some} of {all}");
+        assert!(capped);
+    }
+
     /// D-686: a replay that ends at a log block the journal inode's map does
     /// not reach (the map stopped early) cannot tell whether the log went on,
     /// so it is reported as stopped early, not as complete.
@@ -613,7 +649,7 @@ mod tests {
         };
         let sb = read_superblock(&ctx, superblock_at(&ctx, None)).unwrap();
         let volume = Volume::open(&ctx, &sb).unwrap();
-        let budget = ReplayBudget {
+        let budget = LogBudget {
             read_bytes: 256 << 20,
             memory: MAX_REPLAY_MEMORY,
         };

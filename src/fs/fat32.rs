@@ -1,7 +1,8 @@
 #![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+use super::layout::push_claim;
 use super::{
-    sanitize_name, DeletedEntry, FsInfo, FsKind, MetadataLimits, MetadataPiece, MetadataPieceKind,
-    VolumeCtx,
+    sanitize_name, DeletedEntries, DeletedEntry, FsInfo, FsKind, MetadataLimits, MetadataPiece,
+    MetadataPieceKind, MetadataScanStats, VolumeCtx,
 };
 use crate::fs::push_free;
 use crate::io::ImageSource;
@@ -9,6 +10,8 @@ use crate::signatures::FileType;
 use crate::util::Extent;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(super) mod orphans;
 
 const FAT_BAD: u32 = 0x0FFF_FFF7;
 
@@ -936,12 +939,16 @@ pub(super) fn dos_datetime(date: u16, time: u16) -> Option<String> {
     ))
 }
 
+/// The checksum of an 8.3 name that each slot of its long name carries.
+///
+/// D-830: the FAT specification rotates the sum to the right. It was rotated
+/// to the left here and in the tests, which agreed with each other and with
+/// no volume.
 fn lfn_checksum(short: &[u8]) -> u8 {
-    let mut sum = 0u8;
-    for byte in short.iter().take(11) {
-        sum = sum.rotate_left(1).wrapping_add(*byte);
-    }
-    sum
+    short
+        .iter()
+        .take(11)
+        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
 }
 
 /// Legal first bytes of an 8.3 name at the moment it was deleted.
@@ -955,7 +962,21 @@ fn plausible_short_first(byte: u8) -> bool {
         || byte.is_ascii_digit()
         || matches!(
             byte,
-            b'$' | b'%' | b'\'' | b'-' | b'_' | b'@' | b'~' | b'`' | b'{' | b'}'
+            b'$' | b'%'
+                | b'\''
+                | b'-'
+                | b'_'
+                | b'@'
+                | b'~'
+                | b'`'
+                | b'{'
+                | b'}'
+                | b'!'
+                | b'#'
+                | b'&'
+                | b'('
+                | b')'
+                | b'^'
         )
         || byte >= 0x80
 }
@@ -1012,7 +1033,10 @@ fn decode_lfn(parts: &[(u8, Vec<u16>, u8)], limit: usize) -> Option<(String, u8)
     sanitize_name(&raw, limit).map(|name| (name, checksum))
 }
 
-fn short_display_name(raw: &[u8], limit: usize) -> Option<String> {
+/// An 8.3 name as it is shown. Bits 3 and 4 of `case`, the entry's byte 12,
+/// say that the name before or after the dot is in lower case (D-830):
+/// Windows writes no long name where that is all it would add.
+fn short_display_name(raw: &[u8], case: u8, limit: usize) -> Option<String> {
     let mut base = Vec::new();
     for byte in raw.iter().take(8) {
         if *byte == 0 || *byte == 0x20 {
@@ -1026,6 +1050,12 @@ fn short_display_name(raw: &[u8], limit: usize) -> Option<String> {
             break;
         }
         ext.push(*byte);
+    }
+    if case & 0x08 != 0 {
+        base.make_ascii_lowercase();
+    }
+    if case & 0x10 != 0 {
+        ext.make_ascii_lowercase();
     }
     let stem = String::from_utf8_lossy(&base);
     let suffix = String::from_utf8_lossy(&ext);
@@ -1052,14 +1082,10 @@ fn dir_start(entry: &[u8], width: FatWidth) -> u64 {
     }
 }
 
-fn fat32_queue_done(
-    depth: usize,
-    out_len: usize,
-    queue_len: usize,
-    limits: &MetadataLimits,
-) -> bool {
-    depth > limits.max_depth || out_len >= limits.max_entries || queue_len >= limits.max_entries
-}
+/// Most bytes of one directory: 65,536 entries, by the specification.
+const MAX_DIR_BYTES: u64 = 65_536 * 32;
+/// Most clusters read of a deleted directory, whose end nothing marks.
+const DELETED_DIR_CLUSTERS: u64 = 128;
 
 fn fat32_next_cluster(fat: &[u8], current: u64, total_clusters: u64, deleted_chain: bool) -> u64 {
     if deleted_chain {
@@ -1188,18 +1214,18 @@ fn build_fat32_deleted_entry(
         )
     };
 
+    let shown = || {
+        let case = entry.get(12).copied().unwrap_or(0);
+        short_display_name(short, case, limits.max_name_bytes)
+    };
     let (name, mismatch, lfn_recovered) =
         if let Some((name, lfn_sum)) = decode_lfn(lfn_parts, limits.max_name_bytes) {
             match original_short_name(short, lfn_sum) {
                 Some(original) if lfn_checksum(&original) == lfn_sum => (Some(name), false, true),
-                _ => (short_display_name(short, limits.max_name_bytes), true, true),
+                _ => (shown(), true, true),
             }
         } else {
-            (
-                short_display_name(short, limits.max_name_bytes),
-                false,
-                false,
-            )
+            (shown(), false, false)
         };
 
     let mut entry_out = DeletedEntry::new("fat32_dir_entry");
@@ -1243,6 +1269,21 @@ fn build_fat32_deleted_entry(
     Ok(Some(entry_out))
 }
 
+/// D-827: note the clusters a deleted entry names: `size` bytes from cluster
+/// `start` on, taken as one run.
+fn claim_clusters(geom: &Fat32Geometry, start: u64, size: u64, claims: &mut Vec<Extent>) {
+    if start < 2 || start >= geom.total_clusters.saturating_add(2) {
+        return;
+    }
+    let offset = geom
+        .data_start_byte
+        .saturating_add((start - 2).saturating_mul(geom.cluster_size));
+    let len = size
+        .div_ceil(geom.cluster_size.max(1))
+        .saturating_mul(geom.cluster_size);
+    push_claim(claims, offset, len);
+}
+
 struct DirScan<'a, 'b> {
     ctx: &'a VolumeCtx<'b>,
     layout: &'a FatLayout,
@@ -1253,15 +1294,20 @@ struct DirScan<'a, 'b> {
     volume_end: u64,
 }
 
+#[derive(Default)]
 struct DirState {
     queue: VecDeque<(u64, usize, bool)>,
     out: Vec<DeletedEntry>,
+    /// D-827: clusters the deleted entries name, whatever they hold.
+    claims: Vec<Extent>,
     /// D-495: long-name slots read so far in the current directory. A
     /// directory is walked one cluster at a time and a long-name set may
     /// start in one cluster and end in the next, so the slots are kept
     /// across blocks (at most 32) and cleared
     /// when a new directory starts.
     lfn_parts: Vec<(u8, Vec<u16>, u8)>,
+    /// A limit or the deadline ended the scan of a block early.
+    cut: bool,
 }
 
 /// One block of directory entries: a cluster, or the fixed FAT12/16 root.
@@ -1269,6 +1315,10 @@ struct DirBlock<'a> {
     data: &'a [u8],
     phys: u64,
     depth: usize,
+    /// D-828: the block was found in free space, so the files its entries
+    /// name are gone whether they were deleted or not, and the directories
+    /// in it are found the same way.
+    orphan: bool,
 }
 
 fn scan_dir_block(
@@ -1288,6 +1338,7 @@ fn scan_dir_block(
     let mut lfn_parts = std::mem::take(&mut state.lfn_parts);
     for (entry_index, entry) in block.data.as_chunks::<32>().0.iter().enumerate() {
         if state.out.len() >= limits.max_entries || ctx.reads.stop.reached() {
+            state.cut = true;
             break;
         }
         let first = entry.first().copied().unwrap_or(0);
@@ -1310,7 +1361,13 @@ fn scan_dir_block(
         }
 
         let start = dir_start(entry, layout.width);
-        if first != 0xE5 {
+        if block.orphan {
+            // Neither a label nor a directory, and in use before the end.
+            if first == 0 || attr & 0x18 != 0 {
+                lfn_parts.clear();
+                continue;
+            }
+        } else if first != 0xE5 {
             // Live subdirectories are traversed too: deleted files are
             // often left inside a directory whose own entry is intact.
             if attr & 0x10 != 0 && start >= 2 && start < geom.total_clusters.saturating_add(2) {
@@ -1327,6 +1384,12 @@ fn scan_dir_block(
         let short: Vec<u8> = entry.iter().take(11).copied().collect();
         let is_dir = attr & 0x10 != 0;
         let size = u64::from(le32_at(entry, 0x1C));
+        claim_clusters(
+            geom,
+            start,
+            if is_dir { 1 } else { size },
+            &mut state.claims,
+        );
 
         if is_dir && start >= 2 && start < geom.total_clusters.saturating_add(2) {
             state
@@ -1366,27 +1429,34 @@ fn scan_dir_block(
     Ok(())
 }
 
+/// The FAT to read a volume with, and whether its copies disagree.
+///
+/// D-700: a kept table is one whose copies agreed; without one, every copy is
+/// read and compared again, and copies that disagree leave each entry's
+/// allocation unknown (the first usable copy still gives the directory
+/// chains).
+fn usable_fat<'a>(
+    ctx: &VolumeCtx<'a>,
+    layout: &FatLayout,
+) -> Result<(std::borrow::Cow<'a, [u8]>, bool)> {
+    if let Some(fat) = ctx.fat {
+        return Ok((std::borrow::Cow::Borrowed(fat), false));
+    }
+    let choice = choose_fat(ctx, layout)?;
+    let unknown = choice.disagree.is_some();
+    Ok((std::borrow::Cow::Owned(choice.table), unknown))
+}
+
 /// Recover deleted FAT directory entries (FAT12, FAT16 and FAT32). Bounded in
 /// depth, entries and bytes.
 pub fn deleted_entries(
     ctx: &VolumeCtx<'_>,
     boot: &[u8],
     limits: &MetadataLimits,
-) -> Result<Vec<DeletedEntry>> {
+) -> Result<DeletedEntries> {
     let layout = layout_for(boot, ctx.offset, ctx.max_len)?;
     let geom = &layout.geom;
-    // D-700: a kept table is one whose copies agreed; without one, every
-    // copy is read and compared again, and copies that disagree leave each
-    // entry's allocation unknown (the first usable copy still gives the
-    // directory chains).
-    let (fat, allocation_unknown) = match ctx.fat {
-        Some(fat) => (std::borrow::Cow::Borrowed(fat), false),
-        None => {
-            let choice = choose_fat(ctx, &layout)?;
-            let unknown = choice.disagree.is_some();
-            (std::borrow::Cow::Owned(choice.table), unknown)
-        }
-    };
+    let (fat, allocation_unknown) = usable_fat(ctx, &layout)?;
     let cluster_bytes = usize::try_from(geom.cluster_size).context("FAT32: cluster too large")?;
     let volume_end = ctx.offset.saturating_add(ctx.max_len);
     let scan = DirScan {
@@ -1397,11 +1467,9 @@ pub fn deleted_entries(
         limits,
         volume_end,
     };
-    let mut state = DirState {
-        queue: VecDeque::new(),
-        out: Vec::new(),
-        lfn_parts: Vec::new(),
-    };
+    let mut state = DirState::default();
+    // D-831: what the walk left unread is counted, so that the run says so.
+    let mut stats = MetadataScanStats::default();
     if layout.width == FatWidth::Fat32 {
         state.queue.push_back((geom.root_cluster, 0, false));
     } else {
@@ -1412,17 +1480,24 @@ pub fn deleted_entries(
             data: &root,
             phys: layout.root_dir_offset,
             depth: 0,
+            orphan: false,
         };
         scan_dir_block(&scan, &block, &mut state)?;
     }
     let mut visited = BTreeSet::new();
-    // D-247: directory reads are charged to max_work_bytes, as exFAT's are.
+    // D-247: the bytes read of directories are bounded, as exFAT's are.
     let mut work = 0u64;
 
+    let ended = |depth: usize, work: u64, state: &DirState| {
+        ctx.reads.stop.reached()
+            || depth > limits.max_depth
+            || work >= limits.max_mft_scan_bytes
+            || state.out.len() >= limits.max_entries
+            || state.queue.len() >= limits.max_entries
+    };
     while let Some((cluster, depth, deleted_chain)) = state.queue.pop_front() {
-        if ctx.reads.stop.reached()
-            || fat32_queue_done(depth, state.out.len(), state.queue.len(), limits)
-        {
+        if ended(depth, work, &state) {
+            stats.dirs_unread += state.queue.len() as u64 + 1;
             break;
         }
         if cluster < 2
@@ -1433,17 +1508,17 @@ pub fn deleted_entries(
         }
         state.lfn_parts.clear();
         let mut current = cluster;
-        let mut steps = 0usize;
-        loop {
+        let most = if deleted_chain {
+            DELETED_DIR_CLUSTERS
+        } else {
+            (MAX_DIR_BYTES / geom.cluster_size).max(1)
+        };
+        for _ in 0..most {
             // D-496: a long directory chain polls the deadline too.
-            if ctx.reads.stop.reached()
-                || steps >= limits.max_depth.saturating_mul(16).max(16)
-                || state.out.len() >= limits.max_entries
-                || work >= limits.max_work_bytes
-            {
+            if ended(depth, work, &state) {
+                stats.dirs_unread += 1;
                 break;
             }
-            steps = steps.saturating_add(1);
             let phys = geom
                 .data_start_byte
                 .checked_add(current.saturating_sub(2).saturating_mul(geom.cluster_size))
@@ -1451,14 +1526,26 @@ pub fn deleted_entries(
             if phys >= volume_end {
                 break;
             }
-            let data = ctx.read_vec(phys, cluster_bytes)?;
-            work = work.saturating_add(data.len() as u64);
-            let block = DirBlock {
-                data: &data,
-                phys,
-                depth,
+            work = work.saturating_add(geom.cluster_size);
+            // Without its root the volume names nothing, and the error says
+            // why; any other cluster costs only the entries in it.
+            let data = if current == geom.root_cluster {
+                Some(ctx.read_vec(phys, cluster_bytes)?)
+            } else {
+                ctx.read_or_unreadable(phys, cluster_bytes)?
             };
-            scan_dir_block(&scan, &block, &mut state)?;
+            if let Some(data) = data {
+                let block = DirBlock {
+                    data: &data,
+                    phys,
+                    depth,
+                    orphan: false,
+                };
+                scan_dir_block(&scan, &block, &mut state)?;
+            } else {
+                stats.dirs_skipped += 1;
+                state.lfn_parts.clear();
+            }
 
             // D-247: every cluster walked is visited, so a head queued into
             // a chain already read stops at once instead of re-reading it.
@@ -1469,7 +1556,15 @@ pub fn deleted_entries(
             current = next;
         }
     }
-    Ok(state.out)
+    if state.cut && stats.dirs_unread == 0 {
+        stats.dirs_unread = 1;
+    }
+    state.claims.sort_unstable_by_key(|claim| claim.offset);
+    Ok(DeletedEntries {
+        entries: state.out,
+        claims: state.claims,
+        scan: stats,
+    })
 }
 
 /// A read-only slice source used only by the fuzz harness (never by the CLI).
@@ -1514,7 +1609,9 @@ pub fn deleted_entries_fuzz(
         reads: Default::default(),
         fat: None,
     };
-    deleted_entries(&ctx, boot, limits).unwrap_or_default()
+    deleted_entries(&ctx, boot, limits)
+        .unwrap_or_default()
+        .entries
 }
 
 #[cfg(test)]
@@ -1540,6 +1637,32 @@ mod tests {
         b[510] = 0x55;
         b[511] = 0xAA;
         b
+    }
+
+    #[test]
+    fn d830_the_case_bits_of_a_short_name_are_shown() {
+        let shown = |raw: &[u8; 11], case| short_display_name(raw, case, 64).unwrap();
+        assert_eq!(shown(b"README  TXT", 0x00), "README.TXT");
+        assert_eq!(shown(b"README  TXT", 0x08), "readme.TXT");
+        assert_eq!(shown(b"README  TXT", 0x10), "README.txt");
+        assert_eq!(shown(b"\xE5EADME     ", 0x18), "_eadme");
+    }
+
+    /// Values from a volume that the Linux kernel wrote.
+    #[test]
+    fn d830_the_long_name_checksum_is_the_one_that_drivers_write() {
+        for (short, sum) in [
+            (b"CSDL       ", 0x0E),
+            (b"LUUTRU~1   ", 0xE0),
+            (b"TAILIE~1   ", 0xA8),
+            (b"NHAT_K~3DB ", 0xD1),
+        ] {
+            assert_eq!(lfn_checksum(short), sum, "{short:?}");
+            // Deleting the file wrote over the first byte.
+            let mut stored = short.to_vec();
+            stored[0] = 0xE5;
+            assert_eq!(original_short_name(&stored, sum).unwrap(), short);
+        }
     }
 
     #[test]
@@ -1714,7 +1837,11 @@ mod tests {
             interrupt: Some(&interrupt),
         };
         let found = deleted_entries(&ctx(watching), &boot(), &DEFAULT_METADATA_LIMITS).unwrap();
-        assert_eq!(found.len(), 1, "the deleted entry is found without a stop");
+        assert_eq!(
+            found.entries.len(),
+            1,
+            "the deleted entry is found without a stop"
+        );
         let expired = crate::fs::MetadataStop {
             deadline: Some(std::time::Instant::now()),
             interrupt: None,
@@ -1722,12 +1849,14 @@ mod tests {
         assert!(
             deleted_entries(&ctx(expired), &boot(), &DEFAULT_METADATA_LIMITS)
                 .unwrap()
+                .entries
                 .is_empty()
         );
         interrupt.request();
         assert!(
             deleted_entries(&ctx(watching), &boot(), &DEFAULT_METADATA_LIMITS)
                 .unwrap()
+                .entries
                 .is_empty()
         );
     }

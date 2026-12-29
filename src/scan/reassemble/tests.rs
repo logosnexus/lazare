@@ -299,3 +299,49 @@ fn d722_a_head_planned_against_a_cut_zip_index_marks_the_stage_timed_out() {
     assert!(matches!(cut.cut(), Some(Miss::Deadline)));
     assert_eq!(follow(Some(cut)), (false, true));
 }
+
+/// D-832: `--fragment-time-limit` ends the index stage as well. A stop at it
+/// depends on the machine and marks the run so.
+#[test]
+fn d832_the_index_stage_has_the_time_limit_of_the_option() {
+    use crate::image::fuzz_support::MemSource;
+
+    let file = fixture("d137_pydocx.docx");
+    let (mut image, head) = scatter(&file, 512, &[0, 14, 29, 45, 61], &[3, 0, 4, 1, 2], 3);
+    image.truncate(image.len() / 512 * 512);
+    let len = image.len() as u64;
+    let source = MemSource::new(image);
+    let fs = free_volume(len, 512);
+    let cand = Candidate {
+        offset: head,
+        extent_end: len,
+        extent_id: 0,
+        kind: FileType::Docx,
+    };
+    let budget = Arc::new(MemoryBudget::new(64 << 20));
+    let never = Stop::never();
+    let run = |frag_time_limit: Duration| {
+        let opts = ScanOptions {
+            types: FileType::all().to_vec(),
+            index_reassembly: true,
+            max_size: len,
+            frag_time_limit,
+            ..ScanOptions::default()
+        };
+        let ctx = ReassembleCtx {
+            source: &source,
+            candidates: std::slice::from_ref(&cand),
+            volumes: std::slice::from_ref(&fs),
+            opts: &opts,
+            budget: &budget,
+            stop: &never,
+        };
+        let mut warnings = Vec::new();
+        let (rows, timed_out) =
+            reassemble_by_index(&ctx, Vec::new(), &mut warnings, &mut Vec::new()).unwrap();
+        let text = warnings.pop().unwrap().message;
+        (rows.len(), timed_out, text.contains("time limit reached"))
+    };
+    assert_eq!(run(Duration::from_secs(60)), (1, false, false));
+    assert_eq!(run(Duration::ZERO), (0, true, true));
+}

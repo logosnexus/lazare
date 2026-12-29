@@ -217,12 +217,14 @@ pub struct ScanOptions {
     /// D-155 (experimental): reassemble JPEG and PNG files in any number of
     /// fragments by boundary continuity; needs `fragment_recovery`.
     pub image_reassembly: bool,
-    /// H-27: opt in to a second pass over one volume's free-space stream.
+    /// H-27: opt in to a second pass over the free-space stream of each volume.
     pub free_stream: bool,
     /// H-28/H-29: opt in to deleted filesystem metadata recovery.
     pub metadata: bool,
     /// D-153: NTFS history sources the metadata pass also reads.
     pub metadata_history: HistorySources,
+    /// D-828: the metadata pass also searches free space for old records.
+    pub metadata_orphans: bool,
     /// D-156: opt in to reassembly guided by a file's own index.
     pub index_reassembly: bool,
     /// D-410: user-defined signatures from `--signatures FILE`, carved by a
@@ -280,8 +282,8 @@ impl ScanOptions {
             max_frag_candidates: self
                 .fragment_recovery
                 .then_some(self.max_frag_candidates as u64),
-            frag_time_limit_ms: self
-                .fragment_recovery
+            // D-832: the index method has the same limit.
+            frag_time_limit_ms: (self.fragment_recovery || self.index_reassembly)
                 .then_some(self.frag_time_limit.as_millis() as u64),
             max_fragments: (self.fragment_recovery && self.max_fragments > DEFAULT_MAX_FRAGMENTS)
                 .then_some(self.max_fragments as u64),
@@ -290,6 +292,7 @@ impl ScanOptions {
             metadata: self.metadata.then_some(true),
             metadata_history: (self.metadata && self.metadata_history.any())
                 .then(|| self.metadata_history.names()),
+            metadata_orphans: (self.metadata && self.metadata_orphans).then_some(true),
             index_reassembly: self.index_reassembly.then_some(true),
             custom_signatures: self.custom_signatures.as_ref().map(|c| c.report()),
         }
@@ -347,6 +350,7 @@ impl Default for ScanOptions {
             free_stream: false,
             metadata: false,
             metadata_history: HistorySources::NONE,
+            metadata_orphans: false,
             index_reassembly: false,
             custom_signatures: None,
         }

@@ -12,6 +12,7 @@ mod btree;
 mod dir;
 mod inode;
 mod log;
+pub(super) mod orphans;
 mod recover;
 mod space;
 mod superblock;

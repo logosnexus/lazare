@@ -281,13 +281,15 @@ pub(super) enum RecoverMethod {
     Metadata,
     /// Also NTFS history: old MFT records in `$LogFile` and shadow copies, deletions in `$UsnJrnl` (implies metadata)
     NtfsHistory,
+    /// Also old records in free space, as a quick format leaves them: NTFS MFT records, FAT and exFAT directories, XFS inodes (implies metadata)
+    Orphans,
     /// Join a file split around a small gap of filler or another file's header
     Fragments,
     /// Experimental: JPEG and PNG in any number of fragments, by how each cluster continues the image (implies fragments)
     Images,
     /// Experimental: MP4, ZIP-based and SQLite files in any number of pieces, by the file's own index
     Index,
-    /// A second pass over one volume's free space read as one stream
+    /// A second pass over the free space of each volume, read as one stream
     FreeStream,
 }
 
@@ -297,6 +299,7 @@ impl RecoverMethod {
         match self {
             Self::Metadata => "metadata",
             Self::NtfsHistory => "ntfs-history",
+            Self::Orphans => "orphans",
             Self::Fragments => "fragments",
             Self::Images => "images",
             Self::Index => "index",
@@ -308,13 +311,16 @@ impl RecoverMethod {
     fn needs_filesystem(self) -> bool {
         matches!(
             self,
-            Self::Metadata | Self::NtfsHistory | Self::Index | Self::FreeStream
+            Self::Metadata | Self::NtfsHistory | Self::Orphans | Self::Index | Self::FreeStream
         )
     }
 
     /// Methods that work on free space and so cannot run with `--mode allocated`.
     fn needs_free_space(self) -> bool {
-        matches!(self, Self::Metadata | Self::NtfsHistory | Self::FreeStream)
+        matches!(
+            self,
+            Self::Metadata | Self::NtfsHistory | Self::Orphans | Self::FreeStream
+        )
     }
 }
 
@@ -525,7 +531,7 @@ pub(super) struct ScanArgs {
         default_value_t = DEFAULT_MAX_FRAG_CANDIDATES as u64
     )]
     pub(super) max_frag_candidates: u64,
-    /// Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments)
+    /// Wall-clock limit for joining fragments, 1ms to 10m (--recover fragments, images, index)
     #[arg(
         help_heading = "Recovery",
         display_order = 540,
@@ -555,6 +561,9 @@ pub(super) struct ScanArgs {
     /// Set from `--recover` and `--history-sources` by [`ScanArgs::finish`].
     #[arg(skip)]
     pub(super) metadata_history: Vec<HistoryArg>,
+    /// Set from `--recover` by [`ScanArgs::finish`].
+    #[arg(skip)]
+    pub(super) metadata_orphans: bool,
     /// Set from `--recover` by [`ScanArgs::finish`].
     #[arg(skip)]
     pub(super) fragment_recovery: bool,
@@ -743,7 +752,10 @@ impl ScanArgs {
         self.recover.dedup();
         let has = |method| self.recover.contains(&method);
 
-        self.metadata = has(RecoverMethod::Metadata) || has(RecoverMethod::NtfsHistory);
+        self.metadata_orphans = has(RecoverMethod::Orphans);
+        self.metadata = has(RecoverMethod::Metadata)
+            || has(RecoverMethod::NtfsHistory)
+            || self.metadata_orphans;
         self.metadata_history = if has(RecoverMethod::NtfsHistory) {
             self.history_sources.clone()
         } else {
@@ -767,10 +779,19 @@ impl ScanArgs {
             ("max_fragments", "--fragment-max-pieces"),
         ];
         for (id, flag) in fragment_options {
-            if given(id) && !self.fragment_recovery {
+            // D-832: the time limit is the index method's as well.
+            let (used, methods) = if id == "frag_time_limit" {
+                (
+                    self.fragment_recovery || self.index_reassembly,
+                    "fragments, images or index",
+                )
+            } else {
+                (self.fragment_recovery, "fragments (or images)")
+            };
+            if given(id) && !used {
                 return Err((
                     MissingRequiredArgument,
-                    format!("{flag} only applies to --recover fragments (or images)"),
+                    format!("{flag} only applies to --recover {methods}"),
                 ));
             }
         }

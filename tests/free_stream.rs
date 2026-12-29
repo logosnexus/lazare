@@ -452,17 +452,16 @@ fn d255_a_post_pass_without_a_volume_is_refused_before_output() {
 #[test]
 fn d806_a_pass_from_the_config_file_that_cannot_run_is_left_out() {
     let picture = corpus("jpeg/jpeg_04_grayscale_512x512.jpg");
-    let two_volumes = common::mbr_two_fat32(&picture, &picture);
-    for (image, method, code) in [
-        (&picture, "metadata", "METADATA_SKIPPED"),
-        (&picture, "ntfs-history", "METADATA_SKIPPED"),
-        (&picture, "free-stream", "FREE_STREAM_SKIPPED"),
-        (&two_volumes, "free-stream", "FREE_STREAM_SKIPPED"),
+    for (method, code) in [
+        ("metadata", "METADATA_SKIPPED"),
+        ("ntfs-history", "METADATA_SKIPPED"),
+        ("orphans", "METADATA_SKIPPED"),
+        ("free-stream", "FREE_STREAM_SKIPPED"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         let (img, config) = (path("card.img"), path("case.toml"));
-        fs::write(&img, image).unwrap();
+        fs::write(&img, &picture).unwrap();
         fs::write(&config, format!("[scan]\nrecover = [\"{method}\"]\n")).unwrap();
         let run = |out: &str, json: &str, extra: &[&str]| {
             let mut scan = Command::new(env!("CARGO_BIN_EXE_lazare"));
@@ -496,4 +495,125 @@ fn d806_a_pass_from_the_config_file_that_cannot_run_is_left_out() {
         assert!(!Path::new(&out).exists(), "{method}: -o was created");
         assert!(!Path::new(&json).exists(), "{method}: a report was written");
     }
+}
+
+/// An MBR disk with two FAT32 volumes, each with one deleted picture split
+/// around a file that is still there.
+fn two_volume_image() -> (Vec<u8>, [Vec<u8>; 2]) {
+    let pictures = [
+        corpus("jpeg/jpeg_01_baseline_640x480.jpg"),
+        corpus("jpeg/jpeg_02_large_1280x960.jpg"),
+    ];
+    let island = corpus("jpeg/jpeg_04_grayscale_512x512.jpg");
+    let volumes = pictures
+        .each_ref()
+        .map(|picture| image_with_island(picture, &island, true));
+    let second = 2048 + (volumes[0].len() / 512) as u64;
+    let image = common::mbr_image(&[(2048, 0x0C, &volumes[0]), (second, 0x0C, &volumes[1])]);
+    (image, pictures)
+}
+
+fn note<'a>(report: &'a Value, code: &str) -> Vec<&'a str> {
+    let warnings = report["warnings"].as_array().unwrap().iter();
+    warnings
+        .filter(|warning| warning["code"] == code)
+        .map(|warning| warning["message"].as_str().unwrap())
+        .collect()
+}
+
+/// D-833: every selected volume is read as a stream of its own.
+#[test]
+fn d833_the_pass_reads_every_selected_volume() {
+    let (image, pictures) = two_volume_image();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (code, report, out) = scan_free_stream(&image, dir.path(), &["--manifest"], tmp.path());
+    assert_eq!(code, 0, "{report}");
+    let found = free_stream_files(&report);
+    let hashes: Vec<_> = found.iter().map(|file| file["sha256"].clone()).collect();
+    assert_eq!(hashes, pictures.each_ref().map(|p| Value::from(sha256(p))));
+    for (file, folder) in found.iter().zip(["part1/", "part2/"]) {
+        let path = file["path"].as_str().unwrap();
+        assert!(path.starts_with(folder), "{path}");
+        assert_eq!(file["sha256"], sha256(&fs::read(out.join(path)).unwrap()));
+    }
+
+    let volumes = report["volumes"].as_array().unwrap();
+    for (index, file) in found.iter().enumerate() {
+        assert_eq!(file["partition_index"], volumes[index]["partition_index"]);
+        let start = volumes[index]["offset"].as_u64().unwrap();
+        let end = start + volumes[index]["length"].as_u64().unwrap();
+        let pieces = file["fragments"].as_array().unwrap();
+        assert_eq!(pieces.len(), 2, "{file}");
+        for piece in pieces {
+            let offset = piece["offset"].as_u64().unwrap();
+            assert!(offset >= start && offset + piece["len"].as_u64().unwrap() <= end);
+        }
+    }
+    let notes = note(&report, "FREE_STREAM");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("over 2 volumes added 2 file(s)"),
+        "{notes:?}"
+    );
+    let manifest = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+    assert!(paths(&report).iter().all(|name| manifest.contains(name)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, report, _) = scan_free_stream(&image, dir.path(), &["--partition=2"], tmp.path());
+    assert_eq!(code, 3, "the other volume was not scanned: {report}");
+    let found = free_stream_files(&report);
+    assert_eq!(found.len(), 1, "{report}");
+    assert_eq!(found[0]["sha256"], sha256(&pictures[1]));
+    let notes = note(&report, "FREE_STREAM");
+    assert!(notes[0].contains("pass added 1 file(s)"), "{notes:?}");
+}
+
+/// D-833: the volumes share `--max-output`, and the run names those it could
+/// not read.
+#[test]
+fn d833_the_volumes_share_the_output_limit() {
+    let (image, _) = two_volume_image();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, report, _) = scan_free_stream(&image, dir.path(), &[], tmp.path());
+    let last = free_stream_files(&report)[1]["size"].as_u64().unwrap();
+    let cap = report["stats"]["bytes_written"].as_u64().unwrap() - last;
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = format!("--max-output={cap}");
+    let (code, report, _) = scan_free_stream(&image, dir.path(), &[&limit], tmp.path());
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(free_stream_files(&report).len(), 1, "{report}");
+    assert_eq!(report["stats"]["bytes_written"], cap);
+    let limits = note(&report, "OUTPUT_LIMIT");
+    assert_eq!(limits.len(), 1, "{limits:?}");
+    assert!(
+        limits[0].contains("not run on 1 of 2 volumes"),
+        "{limits:?}"
+    );
+}
+
+/// D-833: the stream has offsets of its own. A warning of the scan over it
+/// gives the place in the image, and says so where its text cannot.
+#[test]
+fn d833_a_warning_of_the_stream_names_the_place_in_the_image() {
+    let mut picture = corpus("jpeg/jpeg_01_baseline_640x480.jpg");
+    picture.truncate(picture.len() - 2); // without its end marker
+    let island = corpus("jpeg/jpeg_04_grayscale_512x512.jpg");
+    let image = image_with_island(&picture, &island, true);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let limit = "--max-truncated-size=1K";
+    let (code, report, _) = scan_free_stream(&image, dir.path(), &[limit], tmp.path());
+    assert_eq!(code, 3, "{report}");
+    let warnings = report["warnings"].as_array().unwrap().iter();
+    let cut: Vec<_> = warnings
+        .filter(|warning| warning["code"] == "TRUNCATED_TOO_LARGE")
+        .collect();
+    assert_eq!(cut.len(), 2, "one of the scan, one of the stream: {report}");
+    assert_eq!(cut[0]["offset"], cut[1]["offset"], "{cut:?}");
+    let text = cut[1]["message"].as_str().unwrap();
+    let start = "in the free-space stream, whose offsets count free bytes only: ";
+    assert!(text.starts_with(start), "{text}");
 }

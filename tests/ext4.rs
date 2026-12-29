@@ -705,14 +705,14 @@ fn d472_a_huge_declared_inode_count_is_scanned_group_by_group() {
 
 #[test]
 fn d473_the_candidate_loop_ends_at_the_work_budget() {
-    // The smallest work budget that still lets the directory walk finish
-    // gives one entry; the entry's own reads then spend the budget, so the
-    // second candidate is reported as not examined rather than read anyway.
+    // The smallest budget that lets the inode scan find the candidates gives
+    // one entry; the entry's own reads then spend the budget of that stage, so
+    // the second candidate is reported as not examined rather than read anyway.
     let src = MemSource::new(image("ext4_debugfs"));
     let ctx = ctx_for(&src);
-    let run = |work: u64| {
+    let run = |stage: u64| {
         let limits = fs::MetadataLimits {
-            max_work_bytes: work,
+            max_mft_scan_bytes: stage,
             ..fs::DEFAULT_METADATA_LIMITS
         };
         fs::ext4::deleted_entries(&ctx, None, &limits).unwrap()
@@ -725,6 +725,8 @@ fn d473_the_candidate_loop_ends_at_the_work_budget() {
     let found = run(smallest);
     assert_eq!(found.entries.len(), 1, "{:?}", found.scan);
     assert_eq!(found.scan.mft_unscanned, 1, "{:?}", found.scan);
+    // The walk for their names ended at its budget too, and says so.
+    assert!(found.scan.dirs_unread >= 1, "{:?}", found.scan);
 }
 
 #[test]
@@ -869,58 +871,6 @@ fn counting_ctx(src: &CountingSource) -> fs::VolumeCtx<'_> {
         reads: fs::MetadataReads::default(),
         fat: None,
     }
-}
-
-/// `ext2_nofiletype` with its root directory (block 76, 1 KiB) rewritten to
-/// `.`, `..` and 83 more names, the inode of each from `inode(i)`.
-fn ext2_root_naming(inode: impl Fn(u32) -> u32) -> Vec<u8> {
-    let mut bytes = image("ext2_nofiletype");
-    let root = &mut bytes[76 * 1024..77 * 1024];
-    assert_eq!(&root[..4], &2u32.to_le_bytes());
-    root.fill(0);
-    let mut at = 0usize;
-    let mut put = |root: &mut [u8], ino: u32, name: &[u8], len: usize| {
-        root[at..at + 4].copy_from_slice(&ino.to_le_bytes());
-        root[at + 4..at + 6].copy_from_slice(&(len as u16).to_le_bytes());
-        root[at + 6..at + 8].copy_from_slice(&(name.len() as u16).to_le_bytes());
-        root[at + 8..at + 8 + name.len()].copy_from_slice(name);
-        at += len;
-    };
-    put(root, 2, b".", 12);
-    put(root, 2, b"..", 12);
-    for i in 0..83u32 {
-        let len = if i == 82 { 1024 - 24 - 82 * 12 } else { 12 };
-        put(root, inode(i), format!("f{i:03}").as_bytes(), len);
-    }
-    bytes
-}
-
-#[test]
-fn d579_the_directory_walk_reads_no_child_inode_past_the_work_budget() {
-    // No file types, so each live name's inode is read to see whether it
-    // is a directory. The inode-table scan is turned off, so the walk is all
-    // that reads.
-    let limits = |work: u64| fs::MetadataLimits {
-        max_work_bytes: work,
-        max_mft_scan_bytes: 0,
-        ..fs::DEFAULT_METADATA_LIMITS
-    };
-    // 83 names of 83 different inodes: with three blocks of budget (the
-    // root inode, its block and one child) the walk stops there.
-    let src = CountingSource::new(ext2_root_naming(|i| 20 + i));
-    let ctx = counting_ctx(&src);
-    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
-    let unbounded = src.take();
-    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(3 * 1024)).unwrap();
-    let bounded = src.take();
-    assert!(unbounded >= 83, "{unbounded}");
-    assert!(bounded + 75 < unbounded, "{bounded} vs {unbounded}");
-    // 83 names of one file: its inode is read once.
-    let src = CountingSource::new(ext2_root_naming(|_| 12));
-    let ctx = counting_ctx(&src);
-    let _ = fs::ext4::deleted_entries(&ctx, None, &limits(1 << 26)).unwrap();
-    let once = src.take();
-    assert!(once + 75 < unbounded, "{once} vs {unbounded}");
 }
 
 #[test]

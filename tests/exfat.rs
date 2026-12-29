@@ -470,7 +470,7 @@ fn deleted_no_fat_chain_files_are_recovered_byte_exact_with_names_and_times() {
     let c = w.add_file(FileSpec::new("report.pdf"), &pdf);
     let keep = w.add_file(FileSpec::new("kept.png"), &png);
     w.delete(&a, true, false);
-    w.delete(&b, false, false); // checksum left stale, as some drivers do
+    w.delete(&b, false, false); // checksum left as it was, as drivers do
     w.delete(&c, true, true);
     let _ = keep;
     let image = w.image();
@@ -496,14 +496,175 @@ fn deleted_no_fat_chain_files_are_recovered_byte_exact_with_names_and_times() {
         assert!(entry.notes.iter().any(|n| n == exfat::NOTE_NO_FAT_CHAIN));
         assert!(!entry.contiguity_assumed(), "NoFatChain proves contiguity");
     }
-    assert!(!by_name("holiday photo with a long name.png")
-        .notes
+    // D-827: deleting a file clears the in-use bits and leaves the checksum
+    // of the live set, which is no damage.
+    let mismatch = |entry: &lazare::fs::DeletedEntry| {
+        entry
+            .notes
+            .iter()
+            .any(|n| n == "entry_set_checksum_mismatch")
+    };
+    assert!(entries.iter().all(|entry| !mismatch(entry)), "{entries:?}");
+    let (dir, at) = b.set_at;
+    w.dirs[dir].1[at + 4 + 8] ^= 1; // one bit of the modified time
+    let entries = deleted(&w.image());
+    let damaged: Vec<_> = entries.iter().filter(|entry| mismatch(entry)).collect();
+    assert_eq!(damaged.len(), 1);
+    assert_eq!(damaged[0].name.as_deref(), Some("IMG_0001.JPG"));
+}
+
+/// D-827: exFAT drivers free the clusters of a split file in the allocation
+/// bitmap and leave its FAT chain alone.
+#[test]
+fn d827_a_deleted_file_is_read_through_its_own_fat_chain() {
+    let (png, ..) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let spec = FileSpec {
+        contiguous: false,
+        ..FileSpec::new("split.png")
+    };
+    let placed = w.add_file(spec, &png);
+    w.delete(&placed, false, false);
+    let image = w.image();
+    let entries = deleted(&image);
+    let entry = entries.first().expect("entry");
+    assert_eq!(read_back(&image, entry), png);
+    assert_eq!(entry.pieces.len(), placed.clusters.len());
+    assert_eq!(entry.notes, [exfat::NOTE_CHAIN_KEPT]);
+    assert!(!entry.contiguity_assumed());
+    assert_eq!(entry.overwritten_clusters, 0);
+
+    // A cluster that was given to a new file since then is counted.
+    w.mark(placed.clusters[1], true);
+    let entries = deleted(&w.image());
+    let entry = entries.first().expect("entry");
+    assert_eq!(entry.overwritten_clusters, 1);
+    assert!(entry.notes.iter().any(|n| n == exfat::NOTE_CHAIN_KEPT));
+}
+
+/// A later file that has a chain of its own writes over the entries of the
+/// clusters it takes. The old chain then leads elsewhere, and is not followed.
+#[test]
+fn d827_a_chain_that_does_not_fit_the_file_is_not_followed() {
+    let (png, ..) = sample_files();
+    type Damage = dyn Fn(&mut Writer, &[u32]);
+    let build = |damage: &Damage| {
+        let mut w = Writer::new("CARDVOL");
+        let spec = FileSpec {
+            contiguous: false,
+            ..FileSpec::new("split.png")
+        };
+        let placed = w.add_file(spec, &png);
+        assert!(placed.clusters.len() >= 3);
+        w.delete(&placed, false, false);
+        damage(&mut w, &placed.clusters);
+        deleted(&w.image()).first().expect("entry").clone()
+    };
+    let cases: [(&str, &Damage); 5] = [
+        ("ends early", &|w, c| w.fat[c[1] as usize] = 0xFFFF_FFFF),
+        ("loops", &|w, c| w.fat[c[1] as usize] = c[0]),
+        ("leaves the volume", &|w, c| {
+            w.fat[c[1] as usize] = u32_of(CLUSTERS + 2)
+        }),
+        ("goes on", &|w, c| {
+            let last = *c.last().unwrap();
+            w.fat[last as usize] = last + 1;
+        }),
+        ("was cleared", &|w, c| w.fat[c[0] as usize] = 0),
+    ];
+    for (what, damage) in cases {
+        let entry = build(damage);
+        assert!(entry.contiguity_assumed(), "{what}: {entry:?}");
+        assert_eq!(entry.pieces.len(), 1, "{what}");
+        assert!(
+            entry.notes.iter().any(|n| n == exfat::NOTE_CHAIN_ASSUMED),
+            "{what}"
+        );
+    }
+}
+
+/// The files of a deleted directory whose clusters are not adjacent.
+#[test]
+fn d827_a_deleted_directory_is_read_through_its_chain() {
+    let (png, jpeg, _) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let (dir, set) = w.add_dir_placed("DCIM", 0);
+    let a = w.add_file(
+        FileSpec {
+            dir,
+            ..FileSpec::new("a.png")
+        },
+        &png,
+    );
+    // The directory's second cluster lies behind the first file. Unused
+    // entries fill the first one, so the walk goes on into the second.
+    let second = w.alloc(1);
+    w.dirs.push((second, Vec::new()));
+    let tail = w.dirs.len() - 1;
+    let b = w.add_file(
+        FileSpec {
+            dir: tail,
+            ..FileSpec::new("b.jpg")
+        },
+        &jpeg,
+    );
+    let first = set.clusters[0];
+    w.fat[first as usize] = second;
+    w.fat[second as usize] = 0xFFFF_FFFF;
+    w.delete(&a, false, false);
+    w.delete(&b, false, false);
+    let mut unused = [0u8; 32];
+    unused[0] = 0x41;
+    while w.dirs[dir].1.len() < CLUSTER {
+        w.dirs[dir].1.extend_from_slice(&unused);
+    }
+    // Two clusters long, with a chain.
+    let (parent, at) = set.set_at;
+    let entries = &mut w.dirs[parent].1[at..at + set.set_len];
+    entries[33] &= !0x02;
+    for field in [40usize, 56] {
+        entries[field..field + 8].copy_from_slice(&(2 * CLUSTER as u64).to_le_bytes());
+    }
+    let checksum = set_checksum(entries);
+    entries[2..4].copy_from_slice(&checksum.to_le_bytes());
+    w.delete(&set, false, false);
+    let names: BTreeSet<_> = deleted(&w.image())
         .iter()
-        .any(|n| n == "entry_set_checksum_mismatch"));
-    assert!(by_name("IMG_0001.JPG")
-        .notes
+        .filter_map(|e| e.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["a.png".to_string(), "b.jpg".to_string()])
+    );
+}
+
+/// Without its chain, a split file is looked for around the clusters in use.
+#[test]
+fn d827_without_a_chain_a_split_file_goes_around_the_clusters_in_use() {
+    let (png, ..) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let spec = FileSpec {
+        contiguous: false,
+        ..FileSpec::new("split.png")
+    };
+    let placed = w.add_file(spec, &png);
+    w.delete(&placed, false, true);
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("card.img");
+    stdfs::write(&image, w.image()).unwrap();
+    let (report, stderr) = scan_report(&image, dir.path(), &["--recover", "metadata"]);
+    let hash = lazare::util::sha256_hex(&png);
+    let row = report["files"]
+        .as_array()
+        .unwrap()
         .iter()
-        .any(|n| n == "entry_set_checksum_mismatch"));
+        .find(|row| row["sha256"] == hash)
+        .unwrap_or_else(|| panic!("{report}\n{stderr}"));
+    assert_eq!(row["original_name"], "split.png");
+    assert_eq!(row["validity"], "structural");
+    let notes = row["metadata_notes"].as_array().unwrap();
+    assert!(notes.iter().any(|n| n == "layout_skips_allocated_clusters"));
+    assert!(!notes.iter().any(|n| n == exfat::NOTE_CHAIN_ASSUMED));
 }
 
 #[test]
@@ -1152,4 +1313,175 @@ fn d702_exfat_bitmap_and_root_runs_are_charged_together_against_max_memory() {
         let err = parse(6000).expect_err("the three runs do not fit together");
         assert!(format!("{err:#}").contains("--max-memory"), "{err:#}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// D-828: directories in free space.
+// ---------------------------------------------------------------------------
+
+/// The image of `w` after a quick format: a new bitmap and a new, empty root
+/// directory, everything else as it was.
+fn reformatted(w: &Writer) -> Vec<u8> {
+    let mut image = w.image();
+    let new = Writer::new("FORMATTED").image();
+    let system = heap_at(2)..heap_at(5);
+    image[system.clone()].copy_from_slice(&new[system]);
+    image
+}
+
+#[test]
+fn d828_files_from_before_a_format_come_back_from_their_old_directories() {
+    let (png, jpeg, pdf) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let dir = w.add_dir("DCIM", 0);
+    let in_dir = |name: &'static str, contiguous: bool| FileSpec {
+        dir,
+        contiguous,
+        ..FileSpec::new(name)
+    };
+    // Live, live and split, deleted before the format, and in the old root.
+    w.add_file(in_dir("trip.png", true), &png);
+    w.add_file(in_dir("IMG_0001.JPG", false), &jpeg);
+    let gone = w.add_file(in_dir("report.pdf", true), &pdf);
+    w.delete(&gone, false, false);
+    let rooted = png_with_cluster_split(CLUSTER);
+    w.add_file(FileSpec::new("in the root.png"), &rooted);
+    let image = reformatted(&w);
+    assert!(deleted(&image).is_empty(), "the new root is empty");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    stdfs::write(&path, &image).unwrap();
+    let args = ["--types", "png,jpeg,pdf", "--recover", "orphans"];
+    let (report, stderr) = scan_report(&path, dir.path(), &args);
+    assert_eq!(report["options"]["metadata"], true, "{stderr}");
+    assert_eq!(report["options"]["metadata_orphans"], true);
+    let files = report["files"].as_array().unwrap();
+    for (name, original) in [
+        ("trip.png", &png),
+        ("IMG_0001.JPG", &jpeg),
+        ("report.pdf", &pdf),
+    ] {
+        let row = files
+            .iter()
+            .find(|f| f["sha256"] == lazare::util::sha256_hex(original))
+            .unwrap_or_else(|| panic!("{name} not in {files:?}"));
+        assert_eq!(row["original_name"], name);
+        assert_eq!(row["validity"], "structural", "never verified: {row}");
+        assert_eq!(row["overwritten_clusters"], 0);
+        assert!(row["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "orphan_record" && check["ok"].is_null()));
+    }
+    // The entries of the old root are gone, and the file has no name.
+    let row = files
+        .iter()
+        .find(|f| f["sha256"] == lazare::util::sha256_hex(&rooted))
+        .expect("carved");
+    assert!(row["original_name"].is_null());
+    let note = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "METADATA")
+        .expect("summary");
+    let text = note["message"].as_str().unwrap();
+    assert!(text.contains("1 old record(s) in "), "{text}");
+    assert!(
+        text.contains("3 file(s) taken from them and 0 left out"),
+        "{text}"
+    );
+}
+
+/// Without the chain nothing says where the second cluster is, and what the
+/// clusters behind the first one hold is not the file.
+#[test]
+fn d828_an_old_entry_that_gives_no_whole_file_is_left_out() {
+    let (png, ..) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let dir = w.add_dir("DCIM", 0);
+    let spec = FileSpec {
+        dir,
+        contiguous: false,
+        ..FileSpec::new("split.png")
+    };
+    let placed = w.add_file(spec, &png);
+    for cluster in &placed.clusters {
+        w.fat[*cluster as usize] = 0;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    stdfs::write(&path, reformatted(&w)).unwrap();
+    let (report, stderr) = scan_report(&path, dir.path(), &["--recover", "orphans"]);
+    let files = report["files"].as_array().unwrap();
+    assert!(
+        files.iter().all(|f| f["metadata_notes"].is_null()),
+        "{stderr} {files:?}"
+    );
+    assert!(report["warnings"].as_array().unwrap().iter().any(|w| {
+        w["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("0 file(s) taken from them and 1 left out"))
+    }));
+}
+
+/// D-831: the walk ended eight directories below the root, and a directory
+/// that it could not read ended it as well.
+#[test]
+fn d831_exfat_directories_are_read_however_deep_they_lie() {
+    let (png, ..) = sample_files();
+    let mut w = Writer::new("CARDVOL");
+    let mut parent = 0;
+    let mut fourth = None;
+    for level in 0..20 {
+        let (dir, placed) = w.add_dir_placed(&format!("dir{level}"), parent);
+        let name = format!("{level}.png");
+        let file = w.add_file(
+            FileSpec {
+                dir,
+                ..FileSpec::new(&name)
+            },
+            &png,
+        );
+        w.delete(&file, true, false);
+        parent = dir;
+        if level == 4 {
+            fourth = Some(placed.clusters[0]);
+        }
+    }
+    let image = w.image();
+    let source = MemSource::new(image.clone());
+    let info = detect(&image);
+    let mut ctx = VolumeCtx {
+        source: &source,
+        offset: info.offset,
+        max_len: info.length,
+        partition_index: None,
+        partition_type: None,
+        reads: MetadataReads::default(),
+        fat: None,
+    };
+    let all = fs::deleted_entries(&ctx, &limits()).unwrap();
+    assert_eq!(all.entries.len(), 20);
+    assert_eq!(all.scan, lazare::fs::MetadataScanStats::default());
+    let short = lazare::fs::MetadataLimits {
+        max_mft_scan_bytes: 6 * CLUSTER as u64,
+        ..limits()
+    };
+    let some = fs::deleted_entries(&ctx, &short).unwrap();
+    assert!(some.entries.len() < 20, "{}", some.entries.len());
+    assert!(some.scan.dirs_unread >= 1, "{:?}", some.scan);
+
+    let lost = heap_at(fourth.unwrap() as usize) as u64;
+    let damaged = common::FailingSource {
+        data: image,
+        fail_start: lost,
+        fail_end: lost + 512,
+    };
+    ctx.source = &damaged;
+    let above = fs::deleted_entries(&ctx, &limits()).unwrap();
+    assert_eq!(above.entries.len(), 4);
+    assert_eq!(above.scan.dirs_skipped, 1, "{:?}", above.scan);
 }

@@ -12,8 +12,10 @@ pub mod exfat;
 pub mod ext4;
 /// FAT12/16/32 volume parsing and free-space extent enumeration.
 pub mod fat32;
+pub mod layout;
 /// NTFS volume parsing and free-space cluster run enumeration.
 pub mod ntfs;
+pub mod orphans;
 /// XFS volume parsing (D-384 to D-396).
 pub mod xfs;
 
@@ -116,10 +118,12 @@ impl DeletedEntry {
     }
 
     /// True when the contiguity of the clusters is an assumption, not a fact:
-    /// FAT deletes the chain, and an `exFAT` file without `NoFatChain` loses it too.
+    /// FAT deletes the chain, and an `exFAT` file without `NoFatChain` can
+    /// have lost its own to a later file.
     #[must_use]
     pub fn contiguity_assumed(&self) -> bool {
-        self.is_fat_source() || self.notes.iter().any(|n| n == exfat::NOTE_CHAIN_ASSUMED)
+        (self.is_fat_source() && !self.skips_clusters())
+            || self.notes.iter().any(|n| n == exfat::NOTE_CHAIN_ASSUMED)
     }
 
     /// True when the filesystem kept no size for the file, so the pieces run
@@ -186,6 +190,13 @@ impl DeletedEntry {
     }
 }
 
+/// D-605: what one kept [`MetadataPiece`] costs against a scan's piece budget.
+pub(crate) const PIECE_COST: u64 = std::mem::size_of::<MetadataPiece>() as u64;
+
+/// D-831: bytes one deleted entry is counted with: the entry, its name and
+/// its notes. The pieces are counted apart (D-605).
+pub(crate) const ENTRY_COST: u64 = 512;
+
 /// Bounds applied to metadata recovery so hostile inputs cannot exhaust resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataLimits {
@@ -204,10 +215,16 @@ pub struct MetadataLimits {
     pub max_runlist_entries: usize,
     /// Minimum plausible file size.
     pub min_size: u64,
-    /// Maximum working bytes for volume metadata.
+    /// Most bytes held at once in one list: entries, pieces, block copies of
+    /// a journal, places of old records.
     pub max_work_bytes: u64,
-    /// Maximum `$MFT` byte range to scan.
+    /// Most bytes that one stage reads: the `$MFT` or the inode tables, the
+    /// journal, the directories, the block maps (D-831). They are read one
+    /// piece at a time, so this bounds the time and not the memory.
     pub max_mft_scan_bytes: u64,
+    /// Most bytes of the allocation map of an NTFS volume, which is held
+    /// whole (D-831). A longer one leaves the state of every cluster unknown.
+    pub max_bitmap_bytes: u64,
     /// Maximum number of deleted candidates examined by one pass.
     pub max_candidates: u64,
     /// Effective `--max-output` cap (`u64::MAX` means unlimited).
@@ -275,14 +292,17 @@ impl HistorySources {
 
 /// Conservative defaults used by both production and fuzz harnesses.
 pub const DEFAULT_METADATA_LIMITS: MetadataLimits = MetadataLimits {
-    max_depth: 8,
-    max_entries: 4096,
+    // Every directory is read once and the bytes read are bounded; the depth
+    // is a second bound for a damaged tree (D-831).
+    max_depth: 1024,
+    max_entries: (64 * 1024 * 1024 / ENTRY_COST) as usize,
     max_entry_bytes: 64 * 1024 * 1024,
     max_name_bytes: 512,
     max_runlist_entries: 4096,
     min_size: 32,
     max_work_bytes: 64 * 1024 * 1024,
-    max_mft_scan_bytes: 256 * 1024 * 1024,
+    max_mft_scan_bytes: 4 * 1024 * 1024 * 1024,
+    max_bitmap_bytes: 64 * 1024 * 1024,
     max_candidates: 4096,
     max_output_bytes: u64::MAX,
     time_budget: Duration::ZERO,
@@ -305,19 +325,23 @@ pub(crate) fn sanitize_name(raw: &str, limit: usize) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Coverage counters for the NTFS `$MFT` scan (H-35).
-///
-/// FAT32 recovery leaves these at zero.  `mft_unscanned` counts records that
-/// exist in `$MFT` but fall beyond `max_mft_scan_bytes`; `mft_skipped` counts
-/// records that looked like real MFT records but could not be read or fixed up.
+/// What the search for deleted files covered (H-35, D-831). FAT and exFAT have
+/// no records apart from their directories.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataScanStats {
-    /// Records examined by the NTFS deleted-record scan.
+    /// `$MFT` records or inodes examined.
     pub mft_scanned: usize,
-    /// Records with a read error or update-sequence (fixup) mismatch.
+    /// Those with a read error, or a checksum or update-sequence (fixup)
+    /// mismatch.
     pub mft_skipped: usize,
-    /// Records beyond the `$MFT` scan bound.
+    /// Those that a limit left unread.
     pub mft_unscanned: u64,
+    /// Directory clusters of a FAT or exFAT volume that could not be read.
+    pub dirs_skipped: u64,
+    /// Directories that a limit left unread, whole or in part.
+    pub dirs_unread: u64,
+    /// The journal of an ext volume was read only in part.
+    pub journal_cut: bool,
     /// What the NTFS history sources found (D-153); zero without them.
     pub history: HistoryStats,
 }
@@ -360,6 +384,9 @@ pub struct DeletedEntries {
     pub entries: Vec<DeletedEntry>,
     /// NTFS `$MFT` coverage counters (zero for FAT32).
     pub scan: MetadataScanStats,
+    /// D-827: on FAT and exFAT, the clusters that the deleted directory
+    /// entries name, recoverable files or not, sorted by offset.
+    pub claims: Vec<Extent>,
 }
 
 /// Dispatch metadata recovery for a selected volume.
@@ -415,32 +442,32 @@ pub fn deleted_entries_for(
     deleted_entries_at(ctx, volume.boot_at, limits)
 }
 
-/// Metadata recovery reading the boot sector at `boot_at` (a backup copy), or
-/// the primary one at the volume offset when `boot_at` is `None`.
+/// The boot sector at `boot_at` (a backup copy), or the primary one at the
+/// volume offset when `boot_at` is `None`.
+fn read_boot(ctx: &VolumeCtx<'_>, boot_at: Option<u64>) -> Result<Vec<u8>> {
+    match boot_at {
+        None => ctx.read_vec(ctx.offset, 512),
+        // The NTFS copy may lie one sector past the declared volume length,
+        // so it is read from the source rather than through `ctx`.
+        Some(at) => read_vec_at(ctx.source, at, 512)
+            .with_context(|| format!("cannot read the backup boot sector at byte {at}")),
+    }
+}
+
+/// Metadata recovery reading the boot sector at `boot_at`, as [`read_boot`]
+/// does.
 fn deleted_entries_at(
     ctx: &VolumeCtx<'_>,
     boot_at: Option<u64>,
     limits: &MetadataLimits,
 ) -> Result<DeletedEntries> {
-    let boot = match boot_at {
-        None => ctx.read_vec(ctx.offset, 512)?,
-        // The NTFS copy may lie one sector past the declared volume length,
-        // so it is read from the source rather than through `ctx`.
-        Some(at) => read_vec_at(ctx.source, at, 512)
-            .with_context(|| format!("cannot read the backup boot sector at byte {at}"))?,
-    };
+    let boot = read_boot(ctx, boot_at)?;
     if boot.get(3..7) == Some(b"NTFS") {
         ntfs::deleted_entries(ctx, &boot, limits)
     } else if exfat::looks_like_exfat(&boot) {
-        exfat::deleted_entries(ctx, &boot, limits).map(|entries| DeletedEntries {
-            entries,
-            scan: MetadataScanStats::default(),
-        })
+        exfat::deleted_entries(ctx, &boot, limits)
     } else {
-        fat32::deleted_entries(ctx, &boot, limits).map(|entries| DeletedEntries {
-            entries,
-            scan: MetadataScanStats::default(),
-        })
+        fat32::deleted_entries(ctx, &boot, limits)
     }
 }
 
@@ -688,7 +715,7 @@ pub enum RegionKind {
     Free,
     /// Allocated space inside a supported volume.
     Allocated,
-    /// Image bytes outside every partition.
+    /// Image bytes outside every volume and every other partition.
     Gap,
     /// Partition bytes with no supported filesystem.
     Unsupported,
@@ -803,7 +830,8 @@ pub struct VolumeSet {
     /// Probe failures for `unsupported` entries, with their partition index,
     /// byte offset and underlying parser reason (one per partition; H-26).
     pub errors: Vec<VolumeParseError>,
-    /// Image byte ranges outside every partition (partitioned images only).
+    /// Image byte ranges outside every volume and every other partition,
+    /// the space behind the end of a volume included (D-826).
     pub gaps: Vec<Extent>,
     /// True when a volume was found directly at offset 0.
     pub superfloppy: bool,
@@ -1507,12 +1535,14 @@ pub fn detect_all_within(source: &dyn ImageSource, len: u64, max_memory: u64) ->
     if let Ok(Some(mut fs)) = at_zero {
         fs.partition_index = None;
         retained.admit(&mut fs)?;
+        let volumes = vec![fs];
+        let gaps = gap_regions(&volumes, &[], len);
         return Ok(VolumeSet {
-            volumes: vec![fs],
+            volumes,
             partitions: Vec::new(),
             unsupported: Vec::new(),
             errors: Vec::new(),
-            gaps: Vec::new(),
+            gaps,
             superfloppy: true,
             image_len: len,
         });
@@ -1595,7 +1625,7 @@ pub fn detect_all_within(source: &dyn ImageSource, len: u64, max_memory: u64) ->
             }
         }
     }
-    let gaps = gap_regions(&parts, len);
+    let gaps = gap_regions(&volumes, &unsupported, len);
     Ok(VolumeSet {
         volumes,
         partitions: parts,
@@ -1759,15 +1789,22 @@ fn no_volume_message(set: &VolumeSet) -> String {
     format!("filesystem metadata could not be parsed: {details}")
 }
 
-/// Image byte ranges that lie outside every partition (A-07 `regions[]`).
-fn gap_regions(parts: &[Partition], len: u64) -> Vec<Extent> {
-    let mut spans: Vec<(u64, u64)> = parts
+/// Image byte ranges that neither a supported volume nor another partition
+/// covers (A-07 `regions[]`): before, between and behind the partitions and,
+/// D-826, inside a partition behind the end of its file system. A file system
+/// can be smaller than its partition (it was shrunk, or made with a size of
+/// its own), and what lies behind it belonged to no region, so it was neither
+/// scanned nor named in a warning.
+fn gap_regions(volumes: &[FsInfo], unsupported: &[Partition], len: u64) -> Vec<Extent> {
+    let mut spans: Vec<(u64, u64)> = volumes
         .iter()
-        .filter_map(|p| {
-            let start = p.start_lba.saturating_mul(512);
-            let end = start.saturating_add(p.byte_len(512)).min(len).max(start);
-            (start < len && end > start).then_some((start, end))
-        })
+        .map(|v| (v.offset, v.offset.saturating_add(v.length)))
+        .chain(unsupported.iter().map(|p| {
+            let start = p.byte_offset(512);
+            (start, start.saturating_add(p.byte_len(512)))
+        }))
+        .map(|(start, end)| (start, end.min(len)))
+        .filter(|(start, end)| end > start)
         .collect();
     spans.sort_unstable();
     let mut gaps = Vec::new();
@@ -1787,7 +1824,6 @@ fn gap_regions(parts: &[Partition], len: u64) -> Vec<Extent> {
             len: len - cur,
         });
     }
-    gaps.retain(|g| g.len > 0);
     gaps
 }
 

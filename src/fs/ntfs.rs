@@ -2,7 +2,7 @@
 use super::{
     fat32::SliceSource, read_or_unreadable, sanitize_name, DeletedEntries, DeletedEntry, FsInfo,
     FsKind, MetadataLimits, MetadataPiece, MetadataPieceKind, MetadataReads, MetadataScanStats,
-    MetadataStop, VolumeCtx,
+    MetadataStop, VolumeCtx, PIECE_COST,
 };
 use crate::fs::push_free;
 use crate::io::{read_vec_at, ImageSource, OnReadError};
@@ -13,7 +13,12 @@ use std::collections::BTreeMap;
 
 mod history;
 pub use history::{LOGFILE_SOURCE, VSS_SOURCE};
+
+/// `metadata_source` of an entry read from an `$MFT` record.
+pub const MFT_SOURCE: &str = "ntfs_deleted_mft";
+
 mod logfile;
+pub(super) mod orphans;
 mod usn;
 mod vss;
 
@@ -38,7 +43,6 @@ struct NtfsCtx<'a> {
     volume_offset: u64,
     volume_len: u64,
     cluster_size: u64,
-    bytes_per_sector: u32,
     reads: MetadataReads<'a>,
 }
 
@@ -238,13 +242,12 @@ pub fn parse(ctx: &VolumeCtx<'_>, boot: &[u8]) -> Result<FsInfo> {
         volume_offset: ctx.offset,
         volume_len: geom.volume_len,
         cluster_size: u64::from(geom.bps) * u64::from(geom.spc),
-        bytes_per_sector: geom.bps,
         reads: ctx.reads,
     };
 
     let mut rec0 = read_vec_at(ctx.source, geom.mft_abs, geom.record_size as usize)
         .context("NTFS: cannot read $MFT record 0")?;
-    apply_fixup(&mut rec0, geom.bps)?;
+    apply_fixup(&mut rec0)?;
     if rec0.get(0..4) != Some(b"FILE") {
         bail!("NTFS: $MFT record 0 has bad signature");
     }
@@ -373,13 +376,19 @@ fn u64_at(buf: &[u8], off: usize) -> Result<u64> {
     ))
 }
 
-fn apply_fixup(rec: &mut [u8], sector_size: u32) -> Result<()> {
-    if rec.len() < 8 || sector_size == 0 {
+/// Distance between the update-sequence words of a record. D-829: it is 512
+/// bytes on every volume; a disk with 4096-byte sectors has eight of them in
+/// each sector.
+const FIXUP_STRIDE: usize = 512;
+
+/// Put back the words that the update sequence of a record replaced.
+fn apply_fixup(rec: &mut [u8]) -> Result<()> {
+    if rec.len() < 8 {
         bail!("NTFS: record too short");
     }
     let usa_off = u16_at(rec, 4)? as usize;
     let usa_cnt = u16_at(rec, 6)? as usize;
-    let sectors = rec.len() / sector_size as usize;
+    let sectors = rec.len() / FIXUP_STRIDE;
     if sectors == 0 || usa_cnt < sectors + 1 {
         bail!("NTFS: invalid update sequence array");
     }
@@ -398,7 +407,7 @@ fn apply_fixup(rec: &mut [u8], sector_size: u32) -> Result<()> {
         u8_at(rec, usa_off.checked_add(1).context("NTFS: USN overflow")?)?,
     ];
     for i in 0..sectors {
-        let end = (i + 1) * sector_size as usize;
+        let end = (i + 1) * FIXUP_STRIDE;
         if end > rec.len() {
             break;
         }
@@ -741,7 +750,7 @@ impl NtfsCtx<'_> {
 
     fn read_record(&self, mft_runs: &[Run], record_no: u64, record_size: u64) -> Result<Vec<u8>> {
         let mut rec = self.read_record_raw(mft_runs, record_no, record_size)?;
-        apply_fixup(&mut rec, self.bytes_per_sector)?;
+        apply_fixup(&mut rec)?;
         Ok(rec)
     }
 
@@ -818,6 +827,9 @@ struct DeletedAttr {
     runs: Vec<Run>,
     data_size: u64,
     initialized_size: u64,
+    /// Bytes that the clusters of the first extent take (zero for a resident
+    /// attribute).
+    allocated_size: u64,
     /// The starting VCN of this extent (offset 0x10; zero for a resident one).
     start_vcn: u64,
 }
@@ -872,11 +884,13 @@ fn parse_deleted_attrs(rec: &[u8], limits: &MetadataLimits) -> Result<Vec<Delete
             sanitize_name(&String::from_utf16_lossy(&units), limits.max_name_bytes)
         };
 
+        let mut allocated_size = 0;
         let (resident, runs, data_size, initialized_size, start_vcn) = if non_resident {
             // D-494: every field below lies inside the 0x40-byte header.
             if len < NONRESIDENT_HEADER {
                 bail!("NTFS: non-resident attribute shorter than its header");
             }
+            allocated_size = u64_at(rec, pos.saturating_add(0x28))?;
             let data_size = u64_at(rec, pos.saturating_add(0x30))?;
             let initialized_size = u64_at(rec, pos.saturating_add(0x38))?;
             let run_off = u16_at(rec, pos.saturating_add(0x20))? as usize;
@@ -928,6 +942,7 @@ fn parse_deleted_attrs(rec: &[u8], limits: &MetadataLimits) -> Result<Vec<Delete
             runs,
             data_size,
             initialized_size,
+            allocated_size,
             start_vcn,
         });
         pos = attr_end;
@@ -993,7 +1008,7 @@ fn read_volume_bitmap(
     let Ok(needed) = usize::try_from(geom.total_clusters.div_ceil(8)) else {
         return Ok(None);
     };
-    if needed as u64 > limits.max_work_bytes {
+    if needed as u64 > limits.max_bitmap_bytes {
         return Ok(None);
     }
     let bitmap = match &attr.resident {
@@ -1391,9 +1406,6 @@ struct MftScan<'a, 'b> {
     pieces_left: std::cell::Cell<u64>,
 }
 
-/// D-605: what one kept [`MetadataPiece`] costs against the piece budget.
-const PIECE_COST: u64 = std::mem::size_of::<MetadataPiece>() as u64;
-
 /// D-703: what `pieces` cost against the piece budget, in pieces: one each,
 /// plus the inline bytes of a resident piece counted in piece sizes, since
 /// a resident value (up to the record size) is held as well.
@@ -1635,7 +1647,7 @@ fn scan_mft_record(scan: &MftScan<'_, '_>, index: u64) -> Result<RecordOutcome> 
         // Unused/zeroed MFT slots are not damaged records.
         return Ok(RecordOutcome::Nothing);
     }
-    if apply_fixup(&mut rec, geom.bps).is_err() {
+    if apply_fixup(&mut rec).is_err() {
         return Ok(RecordOutcome::Damaged);
     }
     let seq = u16_at(&rec, 0x10).unwrap_or(0);
@@ -1779,7 +1791,7 @@ pub fn deleted_entries(
     boot: &[u8],
     limits: &MetadataLimits,
 ) -> Result<DeletedEntries> {
-    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, "ntfs_deleted_mft", true)?;
+    let (record_scan, scan_records) = open_mft_scan(ctx, boot, limits, MFT_SOURCE, true)?;
     // H-35: `max_entries` bounds emitted entries only.  The scan itself is
     // bounded by the size of `$MFT` and the byte budget, and every record left
     // unscanned is reported instead of disappearing silently.
@@ -1819,7 +1831,11 @@ pub fn deleted_entries(
         let found = history::history_entries(&record_scan, &out, room, &mut scan.history)?;
         out.extend(found);
     }
-    Ok(DeletedEntries { entries: out, scan })
+    Ok(DeletedEntries {
+        entries: out,
+        scan,
+        ..DeletedEntries::default()
+    })
 }
 
 /// Read the geometry, `$MFT` runlist and `$Bitmap` of the volume `ctx`
@@ -1837,12 +1853,11 @@ fn open_mft_scan<'a, 'b>(
         volume_offset: ctx.offset,
         volume_len: geom.volume_len,
         cluster_size: u64::from(geom.bps) * u64::from(geom.spc),
-        bytes_per_sector: geom.bps,
         reads: ctx.reads,
     };
     let mut rec0 = read_vec_at(ctx.source, geom.mft_abs, geom.record_size as usize)
         .context("NTFS: cannot read $MFT record 0")?;
-    apply_fixup(&mut rec0, geom.bps)?;
+    apply_fixup(&mut rec0)?;
     if rec0.get(0..4) != Some(b"FILE") {
         bail!("NTFS: $MFT record 0 has bad signature");
     }
@@ -2165,7 +2180,6 @@ mod tests {
             volume_offset: 0,
             volume_len: 1 << 20,
             cluster_size: 4096,
-            bytes_per_sector: 512,
             reads: MetadataReads::default(),
         };
         let runs = [Run {
@@ -2217,7 +2231,6 @@ mod tests {
             volume_offset: 0,
             volume_len: 32 << 20,
             cluster_size: 4096,
-            bytes_per_sector: 512,
             reads: MetadataReads {
                 stop: crate::fs::MetadataStop {
                     deadline: None,
