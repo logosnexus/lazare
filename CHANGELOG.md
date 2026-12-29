@@ -205,7 +205,7 @@ First public version, *Lazare, veni foras*.
   hold one whole file; the rows carry the note `orphan_record` and are never
   `verified` through the record. On test volumes with 140 files each, all 140
   come back after a quick format on NTFS and exFAT, and after NTFS was formatted
-  as exFAT, 124 on XFS and 119 on FAT32; carving alone gives 98 or 99. The
+  as exFAT, 128 on XFS and 119 on FAT32; carving alone gives 98 or 99. The
   report's `options` gains
   `metadata_orphans`; `METADATA_ORPHAN_LIMIT` (exit 3) says when a limit ended
   the search. New fuzz target `orphan_records`.
@@ -1007,6 +1007,13 @@ First public version, *Lazare, veni foras*.
   out. An unreadable directory cluster costs only the files in it.
 - **NTFS volumes over 2 TiB.** Their cluster map was longer than a limit, so it
   was unknown for every deleted file whether its clusters had been used again.
+- **Deleted XFS files in many pieces or in an inode used before.** The kernel
+  clears the number of pieces when it deletes a file. If other data followed the
+  list of pieces directly, the list was called incomplete, and `--recover
+  orphans` left the file out. That is the case with 12 pieces on a volume with
+  parent pointers, or when the inode had belonged to another file. The list now
+  ends where the next record no longer fits it. XFS version 4 inodes have no
+  checksum that would confirm this, so there the note stays.
 
 #### Removed
 

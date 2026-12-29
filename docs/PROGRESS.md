@@ -5603,3 +5603,16 @@ differs.
 Tests: work_budgets time_budget_reports_only_finished_scan_bytes; test_tooling
 d824_*.
 ```
+
+### Extent lists of freed XFS inodes — D-835 (2026-12-29, branch `fix/xfs-full-data-fork`)
+
+```text
+Task: owner: fix the XFS files in 12 pieces that --recover orphans left out.
+Done: the list of a freed inode ends at the first record that does not go on
+with it, and on version 5 it is complete then. The defect was wider than the 12
+pieces: any inode that had belonged to another file could show it, and
+--recover metadata put a wrong note on such files.
+Measured on ten XFS volumes and eight of other file systems, old and new binary
+side by side, row by row (docs/DECISIONS.md, D-835).
+Tests: xfs d835_*.
+```

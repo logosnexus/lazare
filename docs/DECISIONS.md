@@ -10946,3 +10946,51 @@ The owner decided that Lazare provides no binaries for macOS.
   `docs/LIMITATIONS.md` says that macOS is not tested.
 
 Tests: `scripts/test_install.sh`, case `macos`.
+
+## D-835. What ends the extent list of a freed XFS inode (2026-12-29)
+
+Deleting a file on XFS clears the mode, the size, the number of extents and the
+fork offset in its inode. The extent records stay, and nothing else says how
+many of them there were. Lazare read them up to the first empty record. If other
+bytes came first, it took the list for damaged: `--recover metadata` rebuilt the
+file, but with the note `xfs_block_map_incomplete` and a failed `block_map`
+check, and `--recover orphans` left the file out.
+
+On an intact volume a list often ends without an empty record:
+
+* **The data fork is full.** An inode of 512 bytes has 336 bytes for both forks.
+  The attribute fork begins at byte 192, which leaves room for 12 records in
+  front of it. `mkfs.xfs` 7.2 turns parent pointers on by default, and they give
+  every file such a fork. Behind the twelfth record come the attributes.
+* **The inode was used before.** The kernel does not clear the forks when it
+  gives a freed inode to a new file. Behind the list of the new file lies what is
+  left of the one before: a longer list, the target of a symbolic link, the
+  entries of a small directory.
+
+Now a record that cannot go on with the list ends it: one that names blocks
+outside the volume, or that starts in front of the end of the record before it.
+On version 5 the list then counts as complete, because the checksum of the inode
+proves that these bytes are the ones the kernel wrote. Version 4 inodes have no
+checksum, so there the doubt stays, and so does the note. A list that is longer
+than the limit on pieces stays incomplete as well.
+
+What cannot be told apart is a record of an earlier file that happens to go on
+with the list. It is read as one more piece, as before. The size of the file is
+gone too, so the end of the content decides in both cases.
+
+Measured with volumes that the Linux 6.19 kernel wrote:
+
+| Volume | Measured | Before | Now |
+|---|---|---:|---:|
+| the volume of D-828 after the format, 140 files | whole files with `orphans` | 124 | 128 |
+| three more volumes of this kind, 420 files | whole files with `orphans` | 372 | 375 |
+| the first four volumes before the format | lists wrongly called incomplete | 10 | 0 |
+| 70 deleted files in inodes used before | lists wrongly called incomplete | 29 | 0 |
+| 70 small files in inodes of files with 4 to 20 pieces | lists wrongly called incomplete | 20 | 0 |
+| the last two volumes after a format, 44 old inodes left | files taken from their inode | 26 | 44 |
+
+Every file counted here is byte for byte the one that was deleted. Apart from the
+sequence numbers no other row of the reports changed, and nothing changed on
+FAT32, exFAT, NTFS and ext4.
+
+Tests: `xfs::d835_*`.
