@@ -195,14 +195,14 @@ that `--on-read-error abort` stops prints the lines of its partial report:
   and the other emulators set `TERM_PROGRAM`, so they get the window banner;
   `LC_ALL=C` (or `LANG=C` over ssh) gets the ASCII one.
 * **What was exercised.** CI runs clippy with `-D warnings`, the unit tests and
-  the non-terminal integration tests natively on Windows and macOS. The Windows
+  the non-terminal integration tests natively on Windows. The Windows
   binary was also run under Wine inside a terminal emulator: it chose the
   banner each rule says and wrote every glyph. Wine's console breaks and
   repaints rows on its own, short ASCII ones included, and the previous build
   does the same, so that run says nothing about wrapping on a real Windows
   console; that rests on the width rules above (no banner row reaches the last
   column), not on a run. Nothing was run on macOS. The pseudo-terminal tests
-  are Linux-only (`script` from util-linux), and CI's Windows and macOS jobs
+  are Linux-only (`script` from util-linux), and CI's Windows jobs
   have no terminal: they cover compilation, the policy and banner unit tests and
   the pipe tests, not banner selection or rendering in a real console.
 * **Known limits.** East Asian *ambiguous-width* terminals draw box characters

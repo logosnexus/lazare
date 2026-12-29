@@ -14,7 +14,7 @@ documentation.
 
 | I want to… | Read |
 |---|---|
-| Install Lazare on Linux, macOS or Windows | [Installation](INSTALL.md) |
+| Install Lazare on Linux or Windows | [Installation](INSTALL.md) |
 | Recover deleted files for the first time | [Quick start](QUICKSTART.md) |
 | Look up a command, option or exit code | [User guide](USAGE.md) |
 | Understand a report, `validity` or exit code 3 | [Reports and evidence](REPORTS.md) |

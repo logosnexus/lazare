@@ -35,8 +35,8 @@ First public version, *Lazare, veni foras*.
 - **Operations:** parallel extent scanning, memory, output and time budgets,
   cooperative Ctrl-C with a partial report, exit codes 0/1/2/3/4/130, and a
   terminal UI that keeps stdout for machine output.
-- **Release tooling:** release archives for Linux (glibc, musl, ARM64), macOS
-  and Windows, a Debian package, `install.sh`, SHA-256 checksums and build
+- **Release tooling:** release archives for Linux (glibc, musl, ARM64) and
+  Windows, a Debian package, `install.sh`, SHA-256 checksums and build
   provenance attestations.
 - **Documentation:** README with banner and terminal recording; user guide,
   reports reference, how it works, benchmark, limitations and FAQ under
@@ -72,8 +72,7 @@ First public version, *Lazare, veni foras*.
   `lazare-<version>.spdx.json`, the SPDX bill of materials of the build,
   listed in `SHA256SUMS` and attested with the binaries.
 - **Release checks.** A tag is published only when the `ci`
-  workflow passed on that commit, and the x86_64 macOS binary is run under
-  Rosetta 2 before it is packaged.
+  workflow passed on that commit.
 - **`--config FILE`**: options read from a TOML file. Keys are the long
   option names without dashes, in one table per command (`[scan]`, `[info]`,
   `[image]`) and optionally in a table per help section (`[scan.recovery]`);

@@ -83,6 +83,13 @@ if note pinned; then echo "FAIL: note printed with a pinned checksum"; fails=$((
 run pinned-wrong 1 signed-out LAZARE_SHA256="$(printf '0%.0s' $(seq 64))"
 run pinned-malformed 1 signed-out LAZARE_SHA256=xyz
 
+# D-834: there is no archive for macOS, and the installer says what to do.
+stub macos 1 0
+printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; *) echo arm64 ;; esac\n' > "$work/macos/uname"
+chmod +x "$work/macos/uname"
+run macos 1 macos
+grep -q "build Lazare from source" "$work/macos.err" || { echo "FAIL: no hint about the source build on macOS"; fails=$((fails + 1)); }
+
 printf '%s  %s\n' "$(printf 'a%.0s' $(seq 64))" "$archive" > "$release/SHA256SUMS"
 run sums-mismatch 1 signed-in
 

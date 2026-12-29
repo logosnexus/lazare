@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install a prebuilt Lazare archive for the current Linux or macOS host.
+# Install a prebuilt Lazare archive for the current Linux host.
 #
 # Usage:
 #   ./install.sh
@@ -64,7 +64,7 @@ machine="$(uname -m)"
 
 case "$os" in
     Linux) os=linux ;;
-    Darwin) os=darwin ;;
+    Darwin) die "there is no archive for macOS; build Lazare from source (docs/INSTALL.md, section 5)" ;;
     *) die "unsupported operating system: $os (use the release .zip on Windows)" ;;
 esac
 
@@ -85,12 +85,6 @@ case "$os-$arch" in
         ;;
     linux-aarch64)
         target=aarch64-unknown-linux-musl
-        ;;
-    darwin-x86_64)
-        target=x86_64-apple-darwin
-        ;;
-    darwin-aarch64)
-        target=aarch64-apple-darwin
         ;;
     *)
         die "no Lazare release archive for $os-$arch"

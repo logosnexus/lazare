@@ -10,7 +10,7 @@
   <a href="CHANGELOG.md"><img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-3fb950.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <a href="https://www.rust-lang.org/"><img alt="MSRV: Rust 1.88" src="https://img.shields.io/badge/MSRV-1.88-orange.svg?logo=rust"></a>
-  <a href="docs/INSTALL.md"><img alt="Platforms: Linux, macOS, Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg"></a>
+  <a href="docs/INSTALL.md"><img alt="Platforms: Linux, Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg"></a>
 </p>
 
 <p align="center">
@@ -80,11 +80,11 @@ carved, how it was validated and what was not scanned.
 
 ## Installation
 
-Prebuilt binaries are published for Linux (x86_64, ARM64), macOS (Apple
-silicon, Intel) and Windows (x86_64), plus Debian and RPM packages. Every
-archive is listed in `SHA256SUMS` and carries a GitHub build attestation.
+Prebuilt binaries are published for Linux (x86_64, ARM64) and Windows
+(x86_64), plus Debian and RPM packages. Every archive is listed in
+`SHA256SUMS` and carries a GitHub build attestation.
 
-**Linux and macOS** (installer verifies the checksum before installing):
+**Linux** (installer verifies the checksum before installing):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/logosnexus/lazare/v0.1.0/install.sh

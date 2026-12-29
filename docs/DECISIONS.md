@@ -10928,3 +10928,21 @@ An image without a volume is still refused, or the pass is left out when a
 configuration file asked for it (D-806).
 
 Tests: `free_stream::d833_*`, `metadata::d833_*`, `region_coverage::d833_*`.
+
+## D-834. CI and releases cover Linux and Windows (2026-12-29)
+
+The owner decided that Lazare provides no binaries for macOS.
+
+- `release.yml` builds four targets: x86_64 Linux with glibc and with musl, ARM64
+  Linux with musl, and x86_64 Windows. The publish job expects four archives. The
+  step that ran the x86_64 macOS binary under Rosetta 2 (point 4 of D-147) is
+  gone with the build.
+- The test matrix of `ci.yml` is Ubuntu and Windows.
+- `install.sh` stops on macOS before it downloads anything, and names the build
+  from source.
+- The code for macOS stays in the source: the path of an open device, the rename
+  that does not replace a file, the terminal rules. It is small and separate, and
+  a build from source needs it. But no job compiles or runs it, so
+  `docs/LIMITATIONS.md` says that macOS is not tested.
+
+Tests: `scripts/test_install.sh`, case `macos`.

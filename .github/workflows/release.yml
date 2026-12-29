@@ -131,16 +131,8 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             build: cargo
-          - target: aarch64-apple-darwin
-            os: macos-26
-            build: cargo
-          - target: x86_64-apple-darwin
-            os: macos-26
-            build: cargo
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,27 +217,17 @@ jobs:
                 || { echo "::error::minimum GLIBC $max_glibc exceeds 2.28"; exit 1; }
               ;;
           esac
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            # D-147: the x86_64 binary is cross-built on an arm64 runner, so
-            # run it under Rosetta 2.  CI's macOS job only tests arm64.
-            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-              echo "::error::Rosetta 2 is not available on this runner; cannot run the x86_64 binary"
-              exit 1
-            fi
-            arch -x86_64 "$bin" --version
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user
+            # now ships the static emulators. Older images name the binary
+            # qemu-aarch64-static, newer ones qemu-aarch64.
+            sudo apt-get update
+            sudo apt-get install -y qemu-user
+            qemu="$(command -v qemu-aarch64-static || command -v qemu-aarch64)"
+            echo "QEMU_AARCH64=$qemu" >> "$GITHUB_ENV"
+            "$qemu" "$bin" --version
           else
-            if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-              # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user
-              # now ships the static emulators. Older images name the binary
-              # qemu-aarch64-static, newer ones qemu-aarch64.
-              sudo apt-get update
-              sudo apt-get install -y qemu-user
-              qemu="$(command -v qemu-aarch64-static || command -v qemu-aarch64)"
-              echo "QEMU_AARCH64=$qemu" >> "$GITHUB_ENV"
-              "$qemu" "$bin" --version
-            else
-              "$bin" --version
-            fi
+            "$bin" --version
           fi
       - name: Check the allocator settings of the static builds
         if: endsWith(matrix.target, '-linux-musl')
@@ -265,8 +247,8 @@ jobs:
         if: startsWith(matrix.target, 'x86_64-unknown-linux-')
         shell: bash
         run: python3 scripts/long_file_memory.py "${{ steps.binary.outputs.path }}"
-      - name: Smoke scan (Unix)
-        if: runner.os != 'Windows'
+      - name: Smoke scan (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -278,11 +260,8 @@ jobs:
           runner=()
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
             runner=("$QEMU_AARCH64")
-          elif [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            runner=(arch -x86_64)
           fi
-          # macOS runs bash 3.2, where an empty "${runner[@]}" trips set -u.
-          ${runner[@]+"${runner[@]}"} "$bin" scan "$img" -o "$out" --mode raw --no-fs \
+          "${runner[@]}" "$bin" scan "$img" -o "$out" --mode raw --no-fs \
             --quiet --json-report "$out/report.json"
           test -f "$out/report.json"
       - name: Smoke scan (Windows)
@@ -429,8 +408,8 @@ jobs:
           set -euo pipefail
           archives="$(find dist -maxdepth 1 -type f \
             \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l | tr -d ' ')"
-          [ "$archives" -eq 6 ] || {
-            echo "::error::expected 6 release archives, found $archives"
+          [ "$archives" -eq 4 ] || {
+            echo "::error::expected 4 release archives, found $archives"
             find dist -maxdepth 1 -type f -print
             exit 1
           }

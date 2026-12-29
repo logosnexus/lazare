@@ -12,8 +12,8 @@ download, and builds from source when a prebuilt archive is not suitable.
 
 ## 1. Choose a package
 
-Each release publishes six archives, a Debian package, an RPM package, an SPDX
-SBOM (`lazare-<version>.spdx.json`), `SHA256SUMS` and `install.sh`. Unix
+Each release publishes four archives, a Debian package, an RPM package, an SPDX
+SBOM (`lazare-<version>.spdx.json`), `SHA256SUMS` and `install.sh`. Linux
 archives contain `lazare`, `README.md`, `LICENSE` and `CHANGELOG.md`; the Windows archive contains `lazare.exe` and the same
 documents.
 
@@ -23,8 +23,6 @@ documents.
 | `x86_64-unknown-linux-musl` | static, no libc requirement | `lazare-0.1.0-x86_64-unknown-linux-musl.tar.gz` |
 | `aarch64-unknown-linux-musl` | static, ARM64 Linux | `lazare-0.1.0-aarch64-unknown-linux-musl.tar.gz` |
 | `x86_64-pc-windows-msvc` | 64-bit Windows | `lazare-0.1.0-x86_64-pc-windows-msvc.zip` |
-| `aarch64-apple-darwin` | macOS 11+ on Apple silicon | `lazare-0.1.0-aarch64-apple-darwin.tar.gz` |
-| `x86_64-apple-darwin` | macOS 11+ on Intel | `lazare-0.1.0-x86_64-apple-darwin.tar.gz` |
 | Debian `amd64` | Debian/Ubuntu, no runtime dependencies | `lazare_0.1.0-1_amd64.deb` |
 | RPM `x86_64` | Fedora, RHEL and its rebuilds; no runtime dependencies | `lazare-0.1.0-1.x86_64.rpm` |
 
@@ -40,13 +38,14 @@ than it uses ([limits](LIMITATIONS.md#resources)).
 
 Both Linux packages carry the static x86_64 musl binary. The repository does
 not commit prebuilt binaries; the release assets are the only
-binaries the project publishes.
+binaries the project publishes. There is none for macOS
+([limits](LIMITATIONS.md#platforms)).
 
-## 2. Install with the release installer (Linux and macOS)
+## 2. Install with the release installer (Linux)
 
-The installer detects the operating system and architecture, downloads the
-matching archive, verifies it against the release `SHA256SUMS`, checks
-`lazare --version`, and installs to `$HOME/.local/bin`.
+The installer detects the architecture, downloads the matching archive,
+verifies it against the release `SHA256SUMS`, checks `lazare --version`, and
+installs to `$HOME/.local/bin`.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/logosnexus/lazare/v0.1.0/install.sh
@@ -82,7 +81,7 @@ manual `install` commands below.
 
 ## 3. Install manually
 
-### Linux and macOS
+### Linux
 
 Set the archive name for the host, then download the archive and checksums from
 the release:
@@ -100,12 +99,6 @@ Verify the one archive against the checksum file:
 
 ```bash
 grep "  $archive\$" SHA256SUMS | sha256sum -c -
-```
-
-On macOS `sha256sum` is usually absent; use `shasum` instead:
-
-```bash
-grep "  $archive\$" SHA256SUMS | shasum -a 256 -c -
 ```
 
 Optionally verify the build provenance with an authenticated GitHub CLI:
@@ -314,7 +307,6 @@ bash scripts/gate.sh
 | `GLIBC_2.28 not found` (or newer) | Use the static `x86_64-unknown-linux-musl` archive, or build from source on the older system. |
 | `Permission denied` | Make the binary executable with `chmod +x lazare`, or install it with `install -m 0755`. |
 | `lazare: command not found` | Add the install directory (`$HOME/.local/bin` by default) to `PATH`. |
-| macOS refuses to open a browser-downloaded binary | Remove the quarantine attribute with `xattr -d com.apple.quarantine lazare`, or install with `curl` and `install.sh`. |
 | SmartScreen warning on Windows | The executable is unsigned. Verify `SHA256SUMS` and the source before running it. |
 | Checksum mismatch | Delete the download and retry from the release URL. Do not run a mismatched archive. |
 | `cannot open image` | Check the path and read permissions. Lazare opens images read-only; it never repairs a missing permission by writing. |

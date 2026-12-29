@@ -370,9 +370,9 @@ behind it where one exists.
   very device named as the source, not on a partition of a whole-disk source.
   On Windows a volume mounted in a folder rather than at a drive letter is not
   recognised. When the layout cannot be worked out the run is not refused.
-- **macOS and Windows signing.** Release binaries are not code-signed or
-  notarized. macOS may need `xattr -d com.apple.quarantine lazare` after a
-  browser download, and Windows SmartScreen may warn.
+- **macOS.** There is no macOS binary, and Lazare is not built or tested on
+  macOS. The source holds the code for it, so a build from source may work.
+- **Signing.** The Windows binary is not code-signed, so SmartScreen may warn.
 - **Performance** depends on storage, cache and CPU count. Published times come
   from small images on a 4-CPU machine with a warm cache.
 
