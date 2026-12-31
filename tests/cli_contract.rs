@@ -1446,3 +1446,22 @@ fn d653_mode_auto_help_matches_what_it_scans() {
     );
     assert!(!text.contains("scan all regions"), "{text}");
 }
+
+/// D-844: `--version` names the commit the binary was built from, as the
+/// reports do, unless the build did not know it.
+#[test]
+fn d844_version_names_the_commit() {
+    let out = std::process::Command::new(bin())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = String::from_utf8(out.stdout).unwrap();
+    let commit = env!("LAZARE_GIT_COMMIT");
+    let want = if commit == "unknown" {
+        format!("lazare {}\n", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("lazare {} ({commit})\n", env!("CARGO_PKG_VERSION"))
+    };
+    assert_eq!(line, want);
+}

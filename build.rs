@@ -19,6 +19,15 @@ fn main() {
         .or_else(git_commit)
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=LAZARE_GIT_COMMIT={commit}");
+    // D-844: `--version` names the commit too, so a binary can be matched
+    // to its source without a scan report.
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let line = if commit == "unknown" {
+        version
+    } else {
+        format!("{version} ({commit})")
+    };
+    println!("cargo:rustc-env=LAZARE_VERSION_LINE={line}");
     println!("cargo:rustc-env=LAZARE_RUSTC={}", rustc_version());
     println!(
         "cargo:rustc-env=LAZARE_FLATE2_VERSION={}",

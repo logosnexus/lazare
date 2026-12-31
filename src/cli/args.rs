@@ -45,7 +45,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "lazare",
-    version,
+    version = env!("LAZARE_VERSION_LINE"),
     about = "Multi-format header/footer file carver for JPEG, PNG, PDF, DOCX, XLSX, PPTX, SQLite, MP4, ZIP and RAR with FAT, exFAT, NTFS, ext2/3/4 and XFS awareness",
     long_about = "Lazare recovers deleted JPEG, PNG, PDF, Word DOCX, Excel XLSX,\n\
 PowerPoint PPTX, SQLite, MP4, ZIP and RAR files from disk images (raw, E01,\n\
