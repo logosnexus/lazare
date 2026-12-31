@@ -24,6 +24,7 @@ mod repair_image;
 pub mod sqlite;
 pub(crate) mod zip;
 
+pub(crate) use pdf_validate::junction_checks as pdf_junction_checks;
 pub(crate) use zip::plausible_header as zip_plausible_header;
 
 pub(crate) use repair::{

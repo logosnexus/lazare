@@ -61,6 +61,11 @@ pub(in crate::scan) struct JoinProfile {
     /// Whether a second stitch with other bytes that also passes makes the
     /// first one `suspect`. PNG has its own rule (H-30).
     pub(in crate::scan) ambiguity: Option<Ambiguity>,
+    /// D-840: the head of a file that can be updated by appending to it (PDF)
+    /// may be followed by several footers that each end a revision. Behind
+    /// one junction the last footer that passes is the file; the earlier ones
+    /// end an older revision of it, which is no second solution.
+    pub(in crate::scan) latest_footer: bool,
 }
 
 const LEGACY: JoinProfile = JoinProfile {
@@ -69,6 +74,20 @@ const LEGACY: JoinProfile = JoinProfile {
     legacy: true,
     proof: Proof::Verified,
     ambiguity: None,
+    latest_footer: false,
+};
+
+/// D-839: the cross-reference walk of a PDF does not read every byte of the
+/// file, and a stream across the junction is checked only when it is
+/// Flate-compressed, so two stitches with other bytes can both pass.
+const PDF: JoinProfile = JoinProfile {
+    ambiguity: Some(Ambiguity {
+        method: "pdf_xref_walk",
+        check: "pdf_join_ambiguous",
+        format: "PDF",
+    }),
+    latest_footer: true,
+    ..LEGACY
 };
 
 /// A footer and a CRC on every entry or block make a second solution with
@@ -90,6 +109,7 @@ const SQLITE: JoinProfile = JoinProfile {
         check: "sqlite_join_ambiguous",
         format: "SQLite",
     }),
+    latest_footer: false,
 };
 
 const MP4: JoinProfile = JoinProfile {
@@ -102,11 +122,13 @@ const MP4: JoinProfile = JoinProfile {
         check: "mp4_join_ambiguous",
         format: "MP4",
     }),
+    latest_footer: false,
 };
 
 pub(in crate::scan) fn join_profile(kind: FileType) -> JoinProfile {
     match kind {
-        FileType::Jpeg | FileType::Png | FileType::Pdf => LEGACY,
+        FileType::Jpeg | FileType::Png => LEGACY,
+        FileType::Pdf => PDF,
         FileType::Docx | FileType::Xlsx | FileType::Pptx | FileType::Zip | FileType::Rar => FOOTER,
         FileType::Sqlite => SQLITE,
         FileType::Mp4 => MP4,

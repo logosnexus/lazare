@@ -255,6 +255,15 @@ pub(in crate::scan) fn head_signs(
             forced: true,
         };
     }
+    // D-842: a split PDF is carved from its header to the `%%EOF` behind the
+    // gap, so it looks complete; the full check that failed on it says that
+    // it is not.
+    if kind == FileType::Pdf && file.validation == Validation::Partial {
+        return HeadSigns {
+            needs_probe: true,
+            forced: false,
+        };
+    }
     let cluster_size = volume_at(volumes, offset).map_or(0, |fs| fs.cluster_size);
     let suspicious = contiguous_range_has_gap(
         source,
@@ -703,6 +712,15 @@ struct JoinAttemptState {
     solutions: Vec<(FragmentJoin, JoinAlternative)>,
     solution_hashes: HashSet<String>,
     best_unexplained: Option<u64>,
+    /// D-840: the last footer, behind the junction of `first_join`, whose
+    /// stitch did not pass.
+    failed_later_footer: Option<u64>,
+}
+
+/// D-840: two stitches that cut the head at the same byte and take the same
+/// tail, which may still end at different footers.
+fn same_junction(a: &FragmentJoin, b: &FragmentJoin) -> bool {
+    a.cut == b.cut && a.tail_start == b.tail_start && a.gap_clusters == b.gap_clusters
 }
 
 impl JoinAttemptState {
@@ -726,12 +744,24 @@ impl JoinAttemptState {
     /// solution. A stitch whose gap is worse explained than the best one
     /// cannot make the best one ambiguous, and a stitch with the bytes of one
     /// already noted is the same solution.
-    fn note_solution(&mut self, join: &FragmentJoin, data: &CarvedData) {
+    fn note_solution(&mut self, join: &FragmentJoin, data: &CarvedData, latest_footer: bool) {
         let unexplained = join.unexplained_gap();
         if self.best_unexplained.is_some_and(|best| unexplained > best) {
             return;
         }
         self.best_unexplained = Some(unexplained);
+        // D-840: a later revision behind the same junction replaces the
+        // earlier one; it is the same solution, read further.
+        if latest_footer {
+            let solution_hashes = &mut self.solution_hashes;
+            self.solutions.retain(|(noted, row)| {
+                let older = same_junction(noted, join) && noted.footer_end < join.footer_end;
+                if older {
+                    solution_hashes.remove(&row.sha256);
+                }
+                !older
+            });
+        }
         if self.solution_hashes.insert(data.sha256.clone())
             && self.solutions.len() < MAX_FRAG_ALTERNATIVES as usize
         {
@@ -842,23 +872,58 @@ fn run_join_attempt(
             ),
         ));
     }
+    let profile = join_profile(cand.kind);
+    // D-840: whether this stitch reads the result of the head further, to a
+    // later footer behind the same junction.
+    let later = profile.latest_footer
+        && attempt
+            .first_join
+            .is_some_and(|first| same_junction(&first, join) && join.footer_end > first.footer_end);
     let Some(mut data) = outcome.data else {
+        if later {
+            attempt.failed_later_footer = attempt.failed_later_footer.max(Some(join.footer_end));
+        }
         return Ok(());
     };
     attempt.alternatives = attempt.alternatives.saturating_add(1);
     if join.png_oracle && data.validity == Validity::Verified {
         attempt.note_oracle(join, &data);
     }
-    if join_profile(cand.kind).ambiguity.is_some() {
-        attempt.note_solution(join, &data);
+    if profile.ambiguity.is_some() {
+        attempt.note_solution(join, &data, profile.latest_footer);
     }
     if !state.seen_hashes.insert(data.sha256.clone()) {
         return Ok(());
     }
     data.checks = Some(attempt.checks);
     data.alternatives = Some(attempt.alternatives);
+    if later {
+        if let Some(older) = attempt.first_success.take() {
+            state.seen_hashes.remove(&older.sha256);
+        }
+        attempt.first_join = Some(*join);
+        attempt.first_success = Some(data);
+        return Ok(());
+    }
     attempt.note_success(join, data);
     Ok(())
+}
+
+/// D-840: a later footer behind the junction of the result did not pass, so
+/// the file may end at an older revision. That is said, and the result is not
+/// `verified`.
+fn note_older_revision(data: &mut CarvedData, kept_footer: Option<u64>, failed: Option<u64>) {
+    if failed <= kept_footer || failed.is_none() {
+        return;
+    }
+    data.validation_checks.push(ValidationCheck::new(
+        "later_revision",
+        None,
+        "a later %%EOF behind the same junction did not pass, so a later update of the document may be missing",
+    ));
+    if data.validity == Validity::Verified {
+        data.validity = Validity::Structural;
+    }
 }
 
 fn attempt_head_joins(
@@ -920,7 +985,13 @@ fn attempt_head_joins(
         return Ok(finish_oracle_join(attempt));
     }
     if let Some(rule) = join_profile(cand.kind).ambiguity {
-        return Ok(finish_ambiguous_join(rule, attempt));
+        let kept_footer = attempt.first_join.map(|join| join.footer_end);
+        let failed = attempt.failed_later_footer;
+        let mut data = finish_ambiguous_join(rule, attempt);
+        if let Some(data) = data.as_mut() {
+            note_older_revision(data, kept_footer, failed);
+        }
+        return Ok(data);
     }
     match attempt.first_success {
         Some(mut data) => {
@@ -1110,12 +1181,34 @@ fn finalize_fragment_files(
     verified_only: bool,
 ) -> FragmentResult {
     let mut successes = std::mem::take(&mut state.successes);
+    // D-841: a PDF carved without a join that passes the full check is a
+    // whole file. A stitch from its head is a second reading of the image,
+    // not a better one of the same file: it is kept beside the whole file as
+    // `suspect`, and the whole file stays.
+    let whole: HashMap<(u64, FileType), String> = kept
+        .iter()
+        .filter(|f| is_whole_pdf(f, &state))
+        .map(|f| ((f.candidate.offset, f.candidate.kind), f.sha256.clone()))
+        .collect();
+    let mut beside: HashSet<(u64, FileType)> = HashSet::new();
+    successes.retain_mut(|f| {
+        let key = (f.candidate.offset, f.candidate.kind);
+        // A stitch with the bytes of the whole file takes its place, as any
+        // join does, and says how the pieces lie.
+        if whole.get(&key).is_none_or(|hash| *hash == f.sha256) {
+            return true;
+        }
+        mark_beside_whole_file(f);
+        beside.insert(key);
+        !verified_only
+    });
     if verified_only {
         super::filter::drop_unverified_replacements(&kept, &mut successes, |a, b| a == b);
     }
     let replaced: HashSet<(u64, FileType)> = successes
         .iter()
         .map(|f| (f.candidate.offset, f.candidate.kind))
+        .filter(|key| !beside.contains(key))
         .collect();
     kept.retain(|f| !replaced.contains(&(f.candidate.offset, f.candidate.kind)));
     kept.extend(successes);
@@ -1124,6 +1217,31 @@ fn finalize_fragment_files(
         files: kept,
         nondeterministic_stop: state.time_limit || state.image_time_limit,
     }
+}
+
+/// D-841: a PDF carved in one piece whose full check passed, here or when
+/// the fragment pass probed its head.
+fn is_whole_pdf(file: &CarvedData, state: &FragmentScanState) -> bool {
+    file.candidate.kind == FileType::Pdf
+        && file.fragments.is_empty()
+        && !file.repaired
+        && (file.validation == Validation::Decoded
+            || state
+                .validated_heads
+                .get(&(FileType::Pdf, file.sha256.clone()))
+                .copied()
+                .unwrap_or(false))
+}
+
+fn mark_beside_whole_file(file: &mut CarvedData) {
+    file.validity = Validity::Suspect;
+    file.validation = Validation::Structure;
+    file.validation_checks.push(ValidationCheck::new(
+        "pdf_join_beside_whole_file",
+        Some(false),
+        "the carve from the same start without a join is a whole PDF that passes the full check; \
+         this join is a second reading of the image",
+    ));
 }
 
 /// Shared inputs for the whole B-06 pass. The owned `kept` vector and mutable

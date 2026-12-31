@@ -495,12 +495,12 @@ impl VolumeSummary {
 }
 
 /// H-30, D-152: provenance for a two-fragment join whose geometry was proven
-/// by more than a footer: the PNG chunk CRCs, the SQLite page walk or the MP4
-/// NAL walk.
+/// by more than a footer: the PNG chunk CRCs, the SQLite page walk, the MP4
+/// NAL walk or the PDF cross-reference walk.
 #[derive(Debug, Clone, Serialize)]
 pub struct JoinEvidence {
-    /// What proved the stitch: `png_chunk_crc`, `sqlite_page_walk` or
-    /// `mp4_nal_walk`.
+    /// What proved the stitch: `png_chunk_crc`, `sqlite_page_walk`,
+    /// `mp4_nal_walk` or `pdf_xref_walk`.
     pub method: String,
     /// Physical cluster boundary where the head fragment ends.
     pub cut: u64,
