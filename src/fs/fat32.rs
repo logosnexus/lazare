@@ -1067,6 +1067,31 @@ fn short_display_name(raw: &[u8], case: u8, limit: usize) -> Option<String> {
     sanitize_name(&text, limit)
 }
 
+/// D-838: Windows clears the high 16 bits of the first cluster of a FAT32
+/// entry when it deletes the file. The low half then names one of the
+/// clusters 65,536 apart, and the note marks such an entry.
+pub const NOTE_HIGH_WORD_LOST: &str = "fat32_cluster_high_word_lost";
+/// Clusters between two first clusters with the same low half.
+const HIGH_STEP: u64 = 0x1_0000;
+/// Most first clusters tried for one entry: a volume of 2^24 clusters, or 64
+/// GiB with 4 KiB clusters.
+const MAX_HIGH_GUESSES: u64 = 256;
+
+/// The first clusters a deleted FAT32 entry may have meant. Only one when the
+/// high half is set or the volume has too few clusters to need one.
+fn start_candidates(entry: &[u8], start: u64, deleted: bool, total_clusters: u64) -> Vec<u64> {
+    let end = total_clusters.saturating_add(2);
+    let cleared = deleted && le16_at(entry, 0x14) == 0 && end > HIGH_STEP;
+    if !cleared {
+        return vec![start];
+    }
+    (0..MAX_HIGH_GUESSES)
+        .map(|k| start.saturating_add(k.saturating_mul(HIGH_STEP)))
+        .take_while(|&s| s < end)
+        .filter(|&s| s >= 2)
+        .collect()
+}
+
 fn fat32_start(entry: &[u8]) -> u64 {
     let start_high = u64::from(le16_at(entry, 0x14));
     let start_low = u64::from(le16_at(entry, 0x1A));
@@ -1384,12 +1409,20 @@ fn scan_dir_block(
         let short: Vec<u8> = entry.iter().take(11).copied().collect();
         let is_dir = attr & 0x10 != 0;
         let size = u64::from(le32_at(entry, 0x1C));
-        claim_clusters(
-            geom,
-            start,
-            if is_dir { 1 } else { size },
-            &mut state.claims,
-        );
+        let starts = match layout.width {
+            FatWidth::Fat32 => start_candidates(entry, start, first == 0xE5, geom.total_clusters),
+            _ => vec![start],
+        };
+        let guessed = starts.len() > 1 || starts.first() != Some(&start);
+        // D-838: a first cluster that is only a guess claims nothing.
+        if !guessed {
+            claim_clusters(
+                geom,
+                start,
+                if is_dir { 1 } else { size },
+                &mut state.claims,
+            );
+        }
 
         if is_dir && start >= 2 && start < geom.total_clusters.saturating_add(2) {
             state
@@ -1402,7 +1435,7 @@ fn scan_dir_block(
             lfn_parts.clear();
             continue;
         }
-        if start < 2 || start >= geom.total_clusters.saturating_add(2) {
+        if !guessed && (start < 2 || start >= geom.total_clusters.saturating_add(2)) {
             lfn_parts.clear();
             continue;
         }
@@ -1417,10 +1450,21 @@ fn scan_dir_block(
             phys: block.phys,
             entry_index,
         };
-        if let Some(mut entry_out) =
-            build_fat32_deleted_entry(&spec, entry, &short, &lfn_parts, start, size)?
-        {
-            entry_out.metadata_source = layout.width.source();
+        let mut found = Vec::new();
+        for start in starts {
+            if let Some(mut entry_out) =
+                build_fat32_deleted_entry(&spec, entry, &short, &lfn_parts, start, size)?
+            {
+                entry_out.metadata_source = layout.width.source();
+                if guessed {
+                    entry_out.notes.push(NOTE_HIGH_WORD_LOST.to_string());
+                }
+                found.push(entry_out);
+            }
+        }
+        if !found.is_empty() {
+            let mut entry_out = found.remove(0);
+            entry_out.start_guesses = found;
             state.out.push(entry_out);
         }
         lfn_parts.clear();

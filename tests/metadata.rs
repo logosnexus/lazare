@@ -810,6 +810,17 @@ fn ntfs_resident_deleted_record_recovers_exact_bytes() {
     assert_eq!(row["sparse_bytes"], 0);
     assert!(row["mtime"].as_str().is_some());
     assert!(scan.files.iter().any(|f| sha256(f) == sha256(&payload)));
+    // D-836: a value inside the record has no run list to compare with the
+    // size, so the record is neither "unsupported" nor short of runs.
+    assert_ne!(row["validity_reason"], "unsupported", "{row}");
+    assert_ne!(row["validity"], "partial", "{row}");
+    let notes = row["metadata_notes"].to_string();
+    assert!(!notes.contains("runlist_short"), "{row}");
+    assert!(
+        !scan.report.to_string().contains("METADATA_UNSUPPORTED"),
+        "{}",
+        scan.report
+    );
 }
 
 #[test]
@@ -3229,6 +3240,7 @@ fn d809_entries_without_content_are_counted_by_reason() {
         unsupported: 1,
         unreadable: 1,
         damaged: 1,
+        start_unknown: 0,
     };
     assert_eq!(stats.lost, lost, "{results:?}");
     assert_eq!(stats.parse_failed, 0);
@@ -3726,6 +3738,124 @@ fn d828_an_old_mft_record_in_front_of_the_first_cluster_is_read() {
     assert_eq!(row["original_name"], "holiday.png", "{row}");
     let text = metadata_message(&scan.report);
     assert!(text.contains("1 old record(s) in "), "{text}");
+}
+
+/// LZ-06 (D-836): a small file kept inside its old record has no clusters to
+/// lose, so a quick format leaves it whole and its record gives it back.
+#[test]
+fn d836_an_old_record_with_the_file_inside_gives_it_back() {
+    let payload = png_1x1();
+    let mut record = mft_record(
+        7,
+        &[
+            resident_attr(0x10, &standard_info()),
+            resident_attr(0x30, &file_name_value("small.png")),
+            resident_attr(0x80, &payload),
+        ],
+        false,
+    );
+    record[0x16] = 1;
+    le32_mut(&mut record, 0x2C, 40);
+    let mut image = fat32_volume_sectors_spc(16384, 8);
+    image[OLD_RECORD..OLD_RECORD + record.len()].copy_from_slice(&record);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), false, &ORPHANS);
+    assert_eq!(scan.exit, 0, "{}", scan.report);
+    let row = row_by_hash(&scan.report, &sha256(&payload));
+    assert_eq!(row["original_name"], "small.png", "{row}");
+    assert_ne!(row["validity_reason"], "unsupported", "{row}");
+    assert!(
+        !row_notes(row).iter().any(|n| n == "runlist_short"),
+        "{row}"
+    );
+    let text = metadata_message(&scan.report);
+    assert!(text.contains("1 file(s) taken from them"), "{text}");
+}
+
+/// LZ-03 (D-838): Windows clears the high half of a deleted FAT32 entry's
+/// first cluster. On a volume of more than 65,536 clusters the low half names
+/// a place 65,536 clusters (or a multiple) too early, which may hold another
+/// file. The name goes only to content that fits the recorded size and name.
+#[test]
+fn d838_a_fat32_entry_without_the_high_half_of_its_cluster_finds_its_file() {
+    const SECTORS: u32 = 70_000;
+    let mut image = fat32_volume_sectors_spc(SECTORS, 1);
+    let fat_sectors = (u64::from(SECTORS) * 4 + 1024).div_ceil(512) as usize;
+    let data_start = (1 + fat_sectors) * 512;
+    let at = |cluster: usize| data_start + (cluster - 2) * 512;
+    let png = corpus("png/png_07_small_200x150.png");
+    let jpeg = corpus("jpeg/jpeg_01_baseline_640x480.jpg");
+    let other = corpus("jpeg/jpeg_04_grayscale_512x512.jpg");
+    image[at(300)..at(300) + png.len()].copy_from_slice(&png);
+    image[at(300 + 0x1_0000)..at(300 + 0x1_0000) + jpeg.len()].copy_from_slice(&jpeg);
+    // Nothing at the low place of the second picture.
+    image[at(900 + 0x1_0000)..at(900 + 0x1_0000) + other.len()].copy_from_slice(&other);
+    let entry = |name: &[u8; 11], cluster: u32, size: usize| {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(name);
+        entry[0] = 0xE5;
+        entry[11] = 0x20;
+        let low = u16::try_from(cluster & 0xFFFF).unwrap();
+        entry[0x1A..0x1C].copy_from_slice(&low.to_le_bytes());
+        entry[0x1C..0x20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        entry
+    };
+    let root = [
+        entry(b"HOLIDAY PNG", 300, png.len()),
+        entry(b"EARTH   JPG", 300 + 0x1_0000, jpeg.len()),
+        entry(b"MOON    JPG", 900 + 0x1_0000, other.len()),
+    ]
+    .concat();
+    image[at(2)..at(2) + root.len()].copy_from_slice(&root);
+
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), true, &["--types", "png,jpeg"]);
+    for (payload, name) in [
+        (&png, "_OLIDAY.PNG"),
+        (&jpeg, "_ARTH.JPG"),
+        (&other, "_OON.JPG"),
+    ] {
+        let row = row_by_hash(&scan.report, &sha256(payload));
+        assert_eq!(row["original_name"], name, "{row}");
+        let notes = row_notes(row);
+        let guessed = notes.iter().any(|n| n == "fat32_cluster_high_word_lost");
+        assert!(guessed, "{row}");
+    }
+    // No name lands on content of another type or size.
+    for row in scan.report["files"].as_array().unwrap() {
+        if let Some(name) = row["original_name"].as_str() {
+            let ext = name.rsplit('.').next().unwrap().to_ascii_lowercase();
+            let kind = row["type"].as_str().unwrap();
+            let named = if ext == "jpg" { "jpeg" } else { ext.as_str() };
+            assert_eq!(kind, named, "{name}: {row}");
+        }
+    }
+}
+
+/// LZ-03 (D-838): a name whose extension names another type than the content
+/// is no proof against the row, but it is no longer called structural.
+#[test]
+fn d838_a_name_of_another_type_makes_the_row_suspect() {
+    const SECTORS: u32 = 16_384;
+    let mut image = fat32_volume_sectors_spc(SECTORS, 8);
+    let fat_sectors = (u64::from(SECTORS) * 4 + 1024).div_ceil(512) as usize;
+    let data_start = (1 + fat_sectors) * 512;
+    let at = |cluster: usize| data_start + (cluster - 2) * CLUSTER;
+    let png = corpus("png/png_07_small_200x150.png");
+    image[at(40)..at(40) + png.len()].copy_from_slice(&png);
+    let mut entry = [0u8; 32];
+    entry[..11].copy_from_slice(b"\xE5HOTO   JPG");
+    entry[11] = 0x20;
+    entry[0x1A..0x1C].copy_from_slice(&40u16.to_le_bytes());
+    entry[0x1C..0x20].copy_from_slice(&u32::try_from(png.len()).unwrap().to_le_bytes());
+    image[at(2)..at(2) + 32].copy_from_slice(&entry);
+    let dir = tempfile::tempdir().unwrap();
+    let scan = scan_with(&image, dir.path(), true, &["--types", "png"]);
+    let row = row_by_hash(&scan.report, &sha256(&png));
+    assert_eq!(row["original_name"], "_HOTO.JPG", "{row}");
+    // The carved row keeps its own label, and the note tells of the name.
+    assert_eq!(row["source"], "carve", "{row}");
+    assert!(row.to_string().contains("name_extension_differs"), "{row}");
 }
 
 /// An old record is no proof that its clusters still hold the file.

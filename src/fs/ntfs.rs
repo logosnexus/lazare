@@ -1178,17 +1178,23 @@ fn ntfs_record_meta(ctx: &NtfsRecordMetaCtx<'_>) -> NtfsRecordMeta {
         }
     }
 
-    let covered: u64 = ctx.data.runs.iter().fold(0u64, |acc, run| {
-        let offset = run.vcn.saturating_mul(ctx.ntfs_cluster_size());
-        if offset >= ctx.data.data_size {
-            return acc;
-        }
-        let length = run
-            .clusters
-            .saturating_mul(ctx.ntfs_cluster_size())
-            .min(ctx.data.data_size.saturating_sub(offset));
-        acc.saturating_add(length)
-    });
+    // D-836: a resident value lies inside the record and has no run list,
+    // so the runs are compared with the size only for a non-resident value.
+    let covered: u64 = if !ctx.data.non_resident {
+        ctx.data.data_size
+    } else {
+        ctx.data.runs.iter().fold(0u64, |acc, run| {
+            let offset = run.vcn.saturating_mul(ctx.ntfs_cluster_size());
+            if offset >= ctx.data.data_size {
+                return acc;
+            }
+            let length = run
+                .clusters
+                .saturating_mul(ctx.ntfs_cluster_size())
+                .min(ctx.data.data_size.saturating_sub(offset));
+            acc.saturating_add(length)
+        })
+    };
     if covered < ctx.data.data_size {
         notes.push("runlist_short".to_string());
         if ctx.data.initialized_size >= ctx.data.data_size {

@@ -76,6 +76,9 @@ pub struct LostEntries {
     pub unreadable: usize,
     /// None of these, and the content is damaged.
     pub damaged: usize,
+    /// D-838: no place its first cluster may have been holds a file that fits
+    /// the recorded size and name.
+    pub start_unknown: usize,
 }
 
 impl LostEntries {
@@ -101,6 +104,7 @@ impl std::fmt::Display for LostEntries {
             (self.unsupported, "with unsupported features"),
             (self.unreadable, "with unreadable content"),
             (self.damaged, "with damaged content"),
+            (self.start_unknown, "whose first cluster is not known"),
         ];
         let mut lead = "; no file is left of ";
         for (count, reason) in reasons.into_iter().filter(|(count, _)| *count > 0) {
@@ -855,6 +859,57 @@ impl<'a> Reading<'a> {
         !self.content.read_failed
             && matches!(&self.examined, Examined::File(checked) if checked.is_whole())
     }
+
+    /// D-838: a whole file that ends at the size the entry records, of a type
+    /// its name does not contradict.
+    fn fits_record(&self) -> bool {
+        self.is_whole()
+            && matches!(&self.examined, Examined::File(checked)
+                if checked.fills_entry && name_fits_type(self.entry.name.as_deref(), checked.kind))
+    }
+
+    fn into_owned(self) -> Reading<'static> {
+        Reading {
+            entry: std::borrow::Cow::Owned(self.entry.into_owned()),
+            content: self.content,
+            examined: self.examined,
+        }
+    }
+}
+
+/// D-838: the type a file name's extension stands for, when it names one of
+/// the carved types.
+fn type_of_name(name: &str) -> Option<FileType> {
+    let (_, ext) = name.rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "jpe" | "jfif" => FileType::Jpeg,
+        "png" => FileType::Png,
+        "pdf" => FileType::Pdf,
+        "docx" | "docm" | "dotx" | "dotm" => FileType::Docx,
+        "xlsx" | "xlsm" | "xltx" | "xltm" => FileType::Xlsx,
+        "pptx" | "pptm" | "ppsx" | "potx" => FileType::Pptx,
+        "mp4" | "m4v" | "m4a" | "mov" => FileType::Mp4,
+        "zip" => FileType::Zip,
+        "rar" => FileType::Rar,
+        "sqlite" | "sqlite3" | "db3" => FileType::Sqlite,
+        _ => return None,
+    })
+}
+
+/// D-838: whether a name agrees with the type found in the content. A name
+/// without a known extension agrees with everything, and the ZIP-based types
+/// agree with one another.
+fn name_fits_type(name: Option<&str>, kind: FileType) -> bool {
+    let zip_family = |t: FileType| {
+        matches!(
+            t,
+            FileType::Zip | FileType::Docx | FileType::Xlsx | FileType::Pptx
+        )
+    };
+    match name.and_then(type_of_name) {
+        None => true,
+        Some(named) => named == kind || (zip_family(named) && zip_family(kind)),
+    }
 }
 
 /// D-827: read a deleted entry from the place where its bytes check out.
@@ -872,6 +927,24 @@ fn read_best_layout<'a>(
     entry: &'a fsx::DeletedEntry,
 ) -> Reading<'a> {
     use std::borrow::Cow;
+    // D-838: an entry that lost the high half of its first cluster is read at
+    // each place it may have meant; the first reading whose content fits the
+    // recorded size and name is taken.
+    if !entry.start_guesses.is_empty() {
+        let mut main = entry.clone();
+        let guesses = std::mem::take(&mut main.start_guesses);
+        let mut first = None;
+        for guess in std::iter::once(main).chain(guesses) {
+            let reading = read_best_layout(ctx, volume, claims, &guess).into_owned();
+            if reading.fits_record() {
+                return reading;
+            }
+            first.get_or_insert(reading);
+        }
+        if let Some(reading) = first {
+            return reading;
+        }
+    }
     let run = || Reading::new(ctx, Cow::Borrowed(entry));
     if !entry.contiguity_assumed() {
         return run();
@@ -1046,6 +1119,7 @@ fn account(
 
 fn metadata_labels(
     entry: &fsx::DeletedEntry,
+    kind: FileType,
     detail: &ValidationDetail,
     analysis: &Analysis,
     read_failed: bool,
@@ -1057,7 +1131,7 @@ fn metadata_labels(
         || entry.lfn_checksum_mismatch
         || read_failed
         || budget_limited
-        || entry.has_nonphysical_pieces()
+        || entry.has_filled_in_pieces()
         || entry.notes.iter().any(|n| {
             matches!(
                 n.as_str(),
@@ -1102,6 +1176,16 @@ fn metadata_labels(
 
     let mut notes = entry.notes.clone();
     notes.extend(detail.notes.iter().cloned());
+    // D-838: a name whose extension names another type than the content is a
+    // sign that the name belongs to another file.
+    let mut reason = reason;
+    if !name_fits_type(entry.name.as_deref(), kind) {
+        notes.push("name_extension_differs".to_string());
+        if matches!(validity, Validity::Verified | Validity::Structural) {
+            validity = Validity::Suspect;
+            reason = "name_type_mismatch".to_string();
+        }
+    }
     if budget_limited && !notes.iter().any(|n| n == "truncated_by_limits") {
         notes.push("truncated_by_limits".to_string());
     }
@@ -1397,6 +1481,22 @@ fn place_metadata_row(
     placement
 }
 
+/// The carved row of a file whose bytes lie inside its `$MFT` record: the same
+/// bytes, carved from a place inside that record.
+fn resident_row(existing: &[CarvedFile], entry: &fsx::DeletedEntry, hash: &str) -> Option<usize> {
+    /// Longest `$MFT` record.
+    const RECORD: u64 = 4096;
+    let resident = entry.pieces.len() == 1
+        && entry
+            .pieces
+            .iter()
+            .all(|p| p.kind == fsx::MetadataPieceKind::Resident);
+    let at = entry.record_offset.filter(|_| resident)?;
+    existing
+        .iter()
+        .position(|row| row.sha256 == hash && (at..at.saturating_add(RECORD)).contains(&row.offset))
+}
+
 /// Whether a row with these bytes was already recovered. A clipped entry is
 /// only the front of a larger file, so it repeats another clipped entry that
 /// declares the same size and starts the same way, and nothing else: a long
@@ -1429,11 +1529,24 @@ fn read_checked<'a>(
     if entry.unsupported {
         state.stats.unsupported = state.stats.unsupported.saturating_add(1);
     }
+    let reading = read_best_layout(ctx, volume, claims, entry);
+    // D-838: where the first cluster was a guess, only content that proves
+    // the place is kept; the carver reads the same clusters without the name.
+    if entry.start_guessed()
+        && !reading.fits_record()
+        && !matches!(
+            &reading.examined,
+            Examined::WorkLimited | Examined::Panicked(_)
+        )
+    {
+        state.stats.lost.start_unknown = state.stats.lost.start_unknown.saturating_add(1);
+        return None;
+    }
     let Reading {
         mut entry,
         mut content,
         examined,
-    } = read_best_layout(ctx, volume, claims, entry);
+    } = reading;
     if entry.is_orphan() && !matches!(&examined, Examined::File(_)) {
         // D-828: an old record says little about a cluster that has been
         // free since. What is not a file there is no loss to report.
@@ -1502,7 +1615,7 @@ fn process_metadata_entry(
         .or(entry.record_offset)
         .unwrap_or(0);
     let (validation, status, validity, reason, mut notes) =
-        metadata_labels(entry, &detail, &analysis, read_failed, budget_limited);
+        metadata_labels(entry, kind, &detail, &analysis, read_failed, budget_limited);
     let recovered = Recovered {
         entry,
         data: &data,
@@ -1512,9 +1625,14 @@ fn process_metadata_entry(
     };
     let Placement {
         size,
-        attach_to,
+        mut attach_to,
         related,
     } = place_metadata_row(ctx.existing, &recovered, attachable);
+    // D-836: a value kept inside its record was carved from the record's own
+    // bytes; that row, with the same bytes, gets the name.
+    if attach_to.is_none() {
+        attach_to = resident_row(ctx.existing, entry, &hash);
+    }
     let duplicate = already_recovered(state, entry, &hash);
     // D-828: what the volume itself says about a row comes before what an old
     // record says about it.
@@ -1880,4 +1998,23 @@ pub fn run_metadata_pass(
     }
     append_metadata_pass_warnings(&mut state, limits.max_candidates, effective_max_work(opts));
     take_metadata_pass(&mut state)
+}
+
+#[cfg(test)]
+mod name_type_tests {
+    use super::{name_fits_type, FileType};
+
+    /// D-838: a name agrees with its content unless its extension names
+    /// another carved type; the ZIP-based types agree with one another.
+    #[test]
+    fn d838_a_name_agrees_unless_its_extension_names_another_type() {
+        assert!(name_fits_type(Some("EARTH.JPG"), FileType::Jpeg));
+        assert!(name_fits_type(Some("a.jpeg"), FileType::Jpeg));
+        assert!(!name_fits_type(Some("EARTH.JPG"), FileType::Docx));
+        assert!(!name_fits_type(Some("report.pdf"), FileType::Png));
+        assert!(name_fits_type(Some("pack.zip"), FileType::Docx));
+        assert!(name_fits_type(Some("notes.txt"), FileType::Pdf));
+        assert!(name_fits_type(Some("no extension"), FileType::Pdf));
+        assert!(name_fits_type(None, FileType::Pdf));
+    }
 }
