@@ -87,6 +87,10 @@ pub struct DeletedEntry {
     pub clipped_from: Option<u64>,
     /// NTFS `$MFT` record number, when the source has one (D-151).
     pub record_number: Option<u64>,
+    /// D-838: the same entry read from other first clusters, when the entry
+    /// lost part of its cluster number. Only a reading whose content fits the
+    /// recorded size and name is taken.
+    pub start_guesses: Vec<DeletedEntry>,
 }
 
 impl DeletedEntry {
@@ -105,7 +109,15 @@ impl DeletedEntry {
             allocation_unknown: false,
             clipped_from: None,
             record_number: None,
+            start_guesses: Vec::new(),
         }
+    }
+
+    /// D-838: true when the first cluster of the entry is not known for
+    /// certain, so its content must prove the place it was read from.
+    #[must_use]
+    pub fn start_guessed(&self) -> bool {
+        self.notes.iter().any(|n| n == fat32::NOTE_HIGH_WORD_LOST)
     }
 
     /// True for the FAT-family directory-entry sources (FAT12, FAT16, FAT32).
@@ -187,6 +199,17 @@ impl DeletedEntry {
         self.pieces
             .iter()
             .any(|p| p.kind != MetadataPieceKind::Physical || p.physical_start.is_none())
+    }
+
+    /// D-836: whether a piece of the file was not read from the image but
+    /// filled in: a sparse run, or a physical piece without a place. A
+    /// resident value is read from the record itself, so it counts as read.
+    pub fn has_filled_in_pieces(&self) -> bool {
+        self.pieces.iter().any(|p| match p.kind {
+            MetadataPieceKind::Physical => p.physical_start.is_none(),
+            MetadataPieceKind::Sparse => true,
+            MetadataPieceKind::Resident => p.resident_bytes.is_none(),
+        })
     }
 }
 

@@ -344,6 +344,14 @@ pub(in crate::scan) fn join_none() -> JoinAttempt {
     }
 }
 
+/// A stitch that a deep check looked at and refused.
+fn join_refused() -> JoinAttempt {
+    JoinAttempt {
+        deep_checked: true,
+        ..join_none()
+    }
+}
+
 pub(in crate::scan) fn join_skipped_budget(offset: u64, total: u64) -> JoinAttempt {
     JoinAttempt {
         data: None,
@@ -495,6 +503,22 @@ fn reserve_stitch<'a>(
     Ok(Ok(guard))
 }
 
+/// D-839: the cross-reference walk of a PDF does not look inside streams, so
+/// the junction itself is checked; `None` is a stitch whose tail the document
+/// never reads, or whose stream across the junction does not inflate.
+fn pdf_junction(
+    bytes: &[u8],
+    head_len: u64,
+    limits: ValidationLimits,
+    work: &mut WorkCounter,
+) -> Result<Option<Vec<crate::signatures::ValidationCheck>>, crate::signatures::WorkExhausted> {
+    let meter = work.meter();
+    let head = usize::try_from(head_len).unwrap_or(usize::MAX);
+    let junction = crate::signatures::pdf_junction_checks(bytes, head, limits, Some(&meter));
+    work.absorb(&meter);
+    junction
+}
+
 pub(in crate::scan) fn try_fragment_join(
     source: &dyn ImageSource,
     cand: &Candidate,
@@ -594,14 +618,17 @@ pub(in crate::scan) fn try_fragment_join(
     match accepted {
         Ok(true) => {}
         Ok(false) => {
-            return Ok(JoinAttempt {
-                data: None,
-                deep_checked: true,
-                skipped_budget: None,
-                work_limit: None,
-            });
+            return Ok(join_refused());
         }
         Err(_) => return Ok(join_work_limit(cand, work.used(), work_limit, true)),
+    }
+    let mut detail = detail;
+    if cand.kind == FileType::Pdf {
+        match pdf_junction(&bytes, head_len, limits, &mut work) {
+            Ok(Some(checks)) => detail.checks.extend(checks),
+            Ok(None) => return Ok(join_refused()),
+            Err(_) => return Ok(join_work_limit(cand, work.used(), work_limit, true)),
+        }
     }
     // D-798: a part that was not checked lowers the label, not the proof that
     // the pieces belong together.

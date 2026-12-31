@@ -1287,7 +1287,7 @@ fn analyze_inner(
         height: None,
         notes: vec![
             format!(
-                "truncated {} ({reason}); {} complete entr{}; {detail}",
+                "truncated {} ({reason}); {} entr{} found, content not checked; {detail}",
                 kind.label(),
                 entries.len(),
                 plural(entries.len())
@@ -1905,6 +1905,23 @@ mod tests {
         ));
         let a = analysis(analyze(FileType::Docx, &data[..cut], true, None));
         assert!(!a.complete);
+    }
+
+    /// LZ-08 (D-837): an entry whose header and size fit is only found; its
+    /// content was not read, so the note of a cut archive does not call it
+    /// complete.
+    #[test]
+    fn d837_a_cut_archive_counts_entries_found_not_complete() {
+        let data = docx(false);
+        let cut = data.len() - 30;
+        let a = analysis(analyze(FileType::Docx, &data[..cut], true, None));
+        assert!(!a.complete);
+        let note = &a.notes[0];
+        assert!(!note.contains("complete"), "{note}");
+        assert!(
+            note.contains("entries found, content not checked"),
+            "{note}"
+        );
     }
 
     #[test]

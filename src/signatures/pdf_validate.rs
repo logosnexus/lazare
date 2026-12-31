@@ -2081,6 +2081,166 @@ fn array_refs(data: &[u8], dict: std::ops::Range<usize>, key: &[u8]) -> Option<V
     }
 }
 
+/// D-839: what a joined PDF shows at its junction, the byte where the head
+/// ends and the tail begins. `None` when the selected revision never reads a
+/// byte of the tail, or when the compressed stream that crosses the junction
+/// does not inflate to its checksum: either way the pieces are not shown to
+/// belong together. Otherwise the checks to add to the stitch's validation.
+///
+/// The cross-reference walk of [`validate_meter`] does not decompress content
+/// streams, so a cluster of another file inside one passes it. A Flate stream
+/// ends with an Adler-32 checksum of its data, which a foreign cluster cannot
+/// match. A stream of another filter, or none, is left open, which keeps the
+/// stitch from `verified`. A linearized head whose `/L` is not the length of
+/// the stitch is open too: the whole file that it describes is not the one
+/// that was put together.
+pub(crate) fn junction_checks(
+    data: &[u8],
+    head_len: usize,
+    limits: ValidationLimits,
+    work: Option<&WorkMeter>,
+) -> Result<Option<Vec<ValidationCheck>>, WorkExhausted> {
+    let Some(startxref) = find_startxref(data) else {
+        return Ok(None);
+    };
+    let mut ignored = Collector::default();
+    let sections = collect_xref_sections(data, limits, &mut ignored, startxref, work)?;
+    let mut tail_read = startxref >= head_len as u64;
+    let mut seen: HashSet<u64> = HashSet::new();
+    // The direct object that starts last in front of the junction.
+    let mut before: Option<(u64, u64, u16)> = None;
+    for section in &sections {
+        tail_read |= section.prev.is_some_and(|at| at >= head_len as u64)
+            || section.xref_stm.is_some_and(|at| at >= head_len as u64);
+        for (number, entry) in &section.entries {
+            charge(work, 16)?;
+            if !seen.insert(*number) {
+                continue;
+            }
+            if let Some(ObjEntry::Uncompressed { offset, generation }) = entry {
+                if *offset >= head_len as u64 {
+                    tail_read = true;
+                } else if before.is_none_or(|(at, _, _)| *offset > at) {
+                    before = Some((*offset, *number, *generation));
+                }
+            }
+        }
+        for number in &section.free {
+            seen.insert(*number);
+        }
+    }
+    let mut checks = Vec::new();
+    if let Some((offset, number, generation)) = before {
+        match junction_stream(data, offset, number, generation, head_len, limits, work)? {
+            Crossing::Inside => tail_read = true,
+            Crossing::None => {}
+            Crossing::Failed => return Ok(None),
+            Crossing::Checked(check) => {
+                tail_read = true;
+                checks.push(check);
+            }
+        }
+    }
+    if !tail_read {
+        return Ok(None);
+    }
+    let head = data.get(..LINEARIZED_HEAD).unwrap_or(data);
+    let end = head.len();
+    let declared = find_code(head, 0, end, b"<<", |_, _, _| true).and_then(|dict| {
+        find_key(head, dict, end, b"/Linearized")?;
+        direct_int(head, dict..end, b"/L")
+    });
+    if let Some(declared) = declared.filter(|&length| length != data.len() as u64) {
+        checks.push(ValidationCheck::new(
+            "linearization",
+            None,
+            format!(
+                "the joined file is {} bytes long, but its linearization dictionary declares {declared}",
+                data.len()
+            ),
+        ));
+    }
+    Ok(Some(checks))
+}
+
+/// How the object in front of a junction meets it.
+enum Crossing {
+    /// The object ends before the junction.
+    None,
+    /// The object's dictionary or value runs past the junction.
+    Inside,
+    /// Its stream crosses the junction and does not inflate to its checksum.
+    Failed,
+    /// Its stream crosses the junction; the check says what was shown.
+    Checked(ValidationCheck),
+}
+
+fn junction_stream(
+    data: &[u8],
+    offset: u64,
+    number: u64,
+    generation: u16,
+    head_len: usize,
+    limits: ValidationLimits,
+    work: Option<&WorkMeter>,
+) -> Result<Crossing, WorkExhausted> {
+    const CHECK: &str = "junction_stream";
+    let Ok(offset) = usize::try_from(offset) else {
+        return Ok(Crossing::None);
+    };
+    let Ok((body, read)) = object_body_scan(data, offset, number, generation) else {
+        return Ok(Crossing::None);
+    };
+    charge(work, read)?;
+    let is_stream = body
+        .end
+        .checked_sub(b"stream".len())
+        .and_then(|start| data.get(start..body.end))
+        == Some(b"stream".as_slice());
+    if !is_stream {
+        return Ok(if body.end > head_len {
+            Crossing::Inside
+        } else {
+            Crossing::None
+        });
+    }
+    let start = skip_eol(data, body.end);
+    let input = data.get(start..).unwrap_or_default();
+    let stream_end = memchr::memmem::find(input, b"endstream").map_or(data.len(), |at| start + at);
+    if stream_end <= head_len {
+        return Ok(Crossing::None);
+    }
+    let dict = body.start..body.end.saturating_sub(b"stream".len());
+    let Ok(Filter::Flate) = stream_filter(data, dict) else {
+        return Ok(Crossing::Checked(ValidationCheck::new(
+            CHECK,
+            None,
+            format!(
+                "object {number} crosses the junction in a stream that is not Flate-compressed, so its bytes were not checked"
+            ),
+        )));
+    };
+    charge(work, stream_end.saturating_sub(start) as u64)?;
+    let input = data.get(start..stream_end).unwrap_or_default();
+    Ok(
+        match inflate_bounded(input, Filter::Flate, max_inflate(limits), CHECK) {
+            Ok(_) => Crossing::Checked(ValidationCheck::new(
+                CHECK,
+                Some(true),
+                format!(
+                    "the compressed stream of object {number} crosses the junction and inflates to its checksum"
+                ),
+            )),
+            Err(Issue::Fail(..)) => Crossing::Failed,
+            Err(Issue::Unsupported(_, reason)) => Crossing::Checked(ValidationCheck::new(
+                CHECK,
+                None,
+                format!("the stream of object {number} crosses the junction: {reason}"),
+            )),
+        },
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
@@ -2517,5 +2677,95 @@ mod tests {
         let charged = |limit| parse_classic(&data, xref, Some(&WorkMeter::new(limit)), 1000);
         assert!(charged(6_000_000).is_ok());
         assert!(matches!(charged(4_000_000), Err(ValidatorAbort::Work(_))));
+    }
+
+    /// D-839: a document of a catalog, a page tree and one stream of `noise`
+    /// bytes that do not compress, so it is long enough to cross a junction,
+    /// under `filter`; `linearized` puts a linearization dictionary with that
+    /// `/L` first. The stream's data starts at the second value.
+    fn with_stream(noise: usize, filter: &str, linearized: Option<u64>) -> (Vec<u8>, usize) {
+        let mut state = 0x2545_f491_u32;
+        let raw: Vec<u8> = (0..noise)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut packed, &raw).unwrap();
+        let packed = packed.finish().unwrap();
+        let mut b = Builder::new();
+        let mut entries = vec![(1, Some(0)), (2, Some(0)), (3, Some(0))];
+        if let Some(length) = linearized {
+            b.obj(4, 0, format!("<< /Linearized 1 /L {length} >>").as_bytes());
+            entries.push((4, Some(0)));
+        }
+        b.obj(1, 0, b"<< /Type /Catalog /Pages 2 0 R >>");
+        b.obj(2, 0, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        let mut body =
+            format!("<< /Length {} /Filter {filter} >>\nstream\n", packed.len()).into_bytes();
+        let start = b.data.len() + "3 0 obj\n".len() + body.len();
+        body.extend_from_slice(&packed);
+        body.extend_from_slice(b"\nendstream");
+        b.obj(3, 0, &body);
+        let xref = b.classic(&entries, "/Size 5 /Root 1 0 R");
+        b.footer(xref);
+        (b.data, start)
+    }
+
+    fn junction(data: &[u8], head_len: usize) -> Option<Vec<ValidationCheck>> {
+        junction_checks(data, head_len, ValidationLimits::new(1 << 26), None).unwrap()
+    }
+
+    #[test]
+    fn d839_a_stream_across_the_junction_has_to_inflate_to_its_checksum() {
+        let (data, start) = with_stream(12_000, "/FlateDecode", None);
+        let head_len = start + 6_000;
+        // An intact stream passes.
+        let checks = junction(&data, head_len).unwrap();
+        assert!(checks
+            .iter()
+            .any(|check| check.name == "junction_stream" && check.ok == Some(true)));
+        // A cluster of another file behind the junction.
+        let mut foreign = data;
+        for byte in &mut foreign[head_len..head_len + 4096] {
+            *byte = byte.wrapping_mul(31).wrapping_add(7);
+        }
+        assert!(junction(&foreign, head_len).is_none());
+    }
+
+    #[test]
+    fn d839_a_stream_of_another_filter_across_the_junction_is_left_open() {
+        let (data, start) = with_stream(12_000, "/DCTDecode", None);
+        let checks = junction(&data, start + 100).unwrap();
+        assert!(checks
+            .iter()
+            .any(|check| check.name == "junction_stream" && check.ok.is_none()));
+    }
+
+    #[test]
+    fn d839_a_tail_that_the_document_never_reads_is_no_join() {
+        let (mut data, _) = with_stream(200, "/FlateDecode", None);
+        // Everything the revision reads lies in front of the junction; the
+        // tail holds only another file's end.
+        let head_len = data.len() - 30;
+        let xref = find_startxref(&data).unwrap();
+        data.truncate(head_len);
+        data.extend_from_slice(format!("junk\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        assert!(junction(&data, head_len).is_none());
+        // An object behind the junction is read.
+        let (data, _) = with_stream(200, "/FlateDecode", None);
+        assert!(junction(&data, 20).is_some());
+    }
+
+    #[test]
+    fn d839_a_linearized_head_of_another_length_is_left_open() {
+        let (data, _) = with_stream(200, "/FlateDecode", Some(99_999));
+        let checks = junction(&data, 20).unwrap();
+        assert!(checks
+            .iter()
+            .any(|check| check.name == "linearization" && check.ok.is_none()));
     }
 }

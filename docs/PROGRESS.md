@@ -5616,3 +5616,28 @@ Measured on ten XFS volumes and eight of other file systems, old and new binary
 side by side, row by row (docs/DECISIONS.md, D-835).
 Tests: xfs d835_*.
 ```
+
+### Findings of 2026-12-31, HTML report and `--version` — D-836..D-844 (2027-01-01, branch `fix/findings-2026-12-31`)
+
+```text
+Task: owner: check and fix the findings of the essay experiments (build
+1bc5949) on a new branch, and give the HTML report a professional look with
+logo and banner.
+Done: PDF joins read their tail, inflate a Flate stream across the junction,
+end at the last revision, report a second solution as suspect, never replace a
+whole PDF, and probe a PDF that failed its full check under --validate decode
+(D-839..D-842). FAT32 entries with a cleared upper cluster half are searched
+for, and a name of another type makes a row suspect (D-838). Resident NTFS
+files in old records are read (D-836). The cut-ZIP note no longer says
+complete (D-837). The HTML page opens with a banner, counts, a label bar,
+evidence, files by type, volumes and warnings (D-843). --version names the
+commit (D-844). Documentation: the gap limit of fragment joins, the PDF join
+proof, FTK Imager and Windows-written volumes tested, a raw-device run in a
+virtual machine, 33 fuzz targets.
+Evidence: each finding's scenario was rebuilt as a test that fails on the old
+code (pdf_joins: no join, wrong revision, whole file replaced; metadata:
+resident file and FAT32 high word) and passes now.
+Tests: pdf_validate d839_*; pdf_joins d839_*, d840_*, d841_*; ambiguity_tests
+d840_*; metadata d836_*, d838_*; zip d837_*; html_report d843_*; cli_contract
+d844_*.
+```

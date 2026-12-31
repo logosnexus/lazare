@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.1.0] — 2026-12-29
+## [0.1.0] — 2027-01-01
 
 First public version, *Lazare, veni foras*.
 
@@ -211,6 +211,13 @@ First public version, *Lazare, veni foras*.
   the search. New fuzz target `orphan_records`.
 
 #### Changed
+
+- **HTML report.** The page opens with the Lazare banner and logo, how the run
+  ended, a row of counts, a bar of the labels, the evidence, the files by type
+  and by how they were found, the volumes and the warnings, and then the
+  previews. It follows the light or dark setting and prints cleanly. It still
+  runs no script and loads nothing; the JSON report is unchanged.
+- `lazare --version` names the commit the binary was built from.
 
 - **The default `--types` now also covers `pptx`, `mp4`, `zip` and `rar`**
   (every supported type is now the default). `--types` narrows the set
@@ -427,6 +434,25 @@ First public version, *Lazare, veni foras*.
   the option out instead.
 
 #### Fixed
+
+- **PDF fragment joins.** A join is written only when the revision it selects
+  reads its tail, and a Flate stream that crosses the junction inflates to its
+  checksum; a stream of another filter leaves it `structural`. A second stitch
+  that also passes makes the result `suspect` (`pdf_join_ambiguous`,
+  `join.method: pdf_xref_walk`). An updated PDF ends at its last revision that
+  passes, and the check `later_revision` names a later one that does not. A PDF
+  carved whole that passes the full check is no longer replaced by a join from
+  its head; such a join is written beside it as `suspect`. With
+  `--validate decode` a PDF that failed its full check is probed for a tail.
+- **FAT32 entries deleted by Windows.** The cleared upper half of the first
+  cluster number is searched for, and a found file carries the note
+  `fat32_cluster_high_word_lost`; entries without one are counted as having no
+  known first cluster. A name whose extension names another type than the
+  content makes the row `suspect` (`name_extension_differs`).
+- **Small NTFS files in old records.** A file kept inside its MFT record is
+  read by `--recover orphans` and gives its name to the carved copy.
+- The note of a truncated ZIP counts the entries found and says that their
+  content was not checked, instead of calling them complete.
 
 - A VHD block allocation table, a VMDK embedded descriptor and VMDK grain
   directories are charged to `--max-memory` before they are read; crafted

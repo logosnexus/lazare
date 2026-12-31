@@ -52,8 +52,14 @@ fn d152_every_type_is_joined_by_a_footer_or_a_declared_length() {
         let legacy = matches!(kind, FileType::Jpeg | FileType::Png | FileType::Pdf);
         assert_eq!(profile.legacy, legacy, "{kind:?}");
         // The types whose analyzers cannot tell a spliced file from a whole
-        // one are the ones checked for a second stitch.
-        assert_eq!(profile.ambiguity.is_some(), profile.declared, "{kind:?}");
+        // one are the ones checked for a second stitch, and PDF (D-839),
+        // whose check does not read every byte.
+        assert_eq!(
+            profile.ambiguity.is_some(),
+            profile.declared || kind == FileType::Pdf,
+            "{kind:?}"
+        );
+        assert_eq!(profile.latest_footer, kind == FileType::Pdf, "{kind:?}");
     }
     assert_eq!(join_profile(FileType::Sqlite).proof, Proof::JunctionPages);
     assert_eq!(join_profile(FileType::Mp4).proof, Proof::NalAfterJunction);

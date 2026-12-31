@@ -116,6 +116,17 @@ fn attr_values<'a>(page: &'a str, attr: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The previews, without the page's own brand images.
+fn previews(page: &str) -> Vec<&str> {
+    attr_values(page, "src")
+        .into_iter()
+        .filter(|src| !src.starts_with(BRAND))
+        .collect()
+}
+
+/// D-843: the logo and the banner are the page's own `data:` SVG images.
+const BRAND: &str = "data:image/svg+xml;base64,";
+
 #[test]
 fn photos_are_grouped_by_camera_and_day_with_previews_and_working_links() {
     let dir = tempfile::tempdir().unwrap();
@@ -148,7 +159,7 @@ fn photos_are_grouped_by_camera_and_day_with_previews_and_working_links() {
     assert!(page.contains("taken</dt><dd>2023-07-04 15:30:00</dd>"));
 
     // Every card embeds a real PNG preview.
-    let previews = attr_values(&page, "src");
+    let previews = previews(&page);
     assert_eq!(previews.len(), 5);
     for src in previews {
         let data = src
@@ -197,9 +208,18 @@ fn the_page_has_no_active_content_and_no_external_loads() {
     ] {
         assert!(!lower.contains(forbidden), "page contains {forbidden}");
     }
-    assert!(attr_values(&lower, "src")
+    assert!(attr_values(&page, "src")
         .iter()
-        .all(|s| s.starts_with("data:image/png;base64,")));
+        .all(|s| s.starts_with("data:image/png;base64,") || s.starts_with(BRAND)));
+    // The brand images are the three the renderer draws: banner, logo and
+    // the logo again in the footer.
+    assert_eq!(
+        attr_values(&page, "src")
+            .iter()
+            .filter(|s| s.starts_with(BRAND))
+            .count(),
+        3
+    );
 }
 
 /// Every text the page shows from the image is attacker-controlled; put
@@ -252,6 +272,16 @@ fn hostile_text_from_the_image_is_inert_in_every_field() {
         "title",
         "style",
         "body",
+        "header",
+        "main",
+        "section",
+        "footer",
+        "table",
+        "thead",
+        "tbody",
+        "tr",
+        "th",
+        "td",
         "h1",
         "h2",
         "h3",
@@ -283,6 +313,8 @@ fn hostile_text_from_the_image_is_inert_in_every_field() {
         "height",
         "class",
         "id",
+        "style",
+        "title",
     ];
     let style_free: String = {
         let start = page.find("<style>").unwrap();
@@ -355,7 +387,7 @@ fn the_preview_budget_is_enforced_and_reported() {
     };
     let (page, summary) = html::render(&report, dir.path(), &few);
     assert_eq!((summary.thumbnails, summary.budget_skipped), (1, 3));
-    assert_eq!(attr_values(&page, "src").len(), 1);
+    assert_eq!(previews(&page).len(), 1);
     // D-192: the message names the limits, not the number of previews made.
     assert!(page.contains(&format!(
         "3 image(s) have no preview because a preview limit was reached (at most 1 previews, {} bytes per file, {} bytes in total)",
@@ -490,4 +522,52 @@ fn d537_examiner_alone_is_shown_and_exif_reads_are_bounded() {
     )));
     assert!(page.contains("Canon EOS 5D"));
     assert!(!page.contains("NIKON D850"));
+}
+
+/// D-843: the page opens with the brand banner and the counts a reader looks
+/// for first, and the counts agree with the files listed below them.
+#[test]
+fn d843_the_page_opens_with_the_banner_and_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut report = scan(&raw_image(&photo_set()), dir.path());
+    let (page, summary) = html::render(&report, dir.path(), &HtmlOptions::default());
+    let banner = page.find("<header class=\"banner\">").expect("banner");
+    let first_card = page.find("<figure>").expect("cards");
+    assert!(banner < page.find("<div class=\"kpis\">").unwrap());
+    assert!(page.find("<div class=\"kpis\">").unwrap() < first_card);
+    assert!(page.contains("alt=\"Lazare\""));
+    assert!(page.contains("<p class=\"kicker\">Lazare &middot; recovery report</p>"));
+    assert!(page.contains("Scan complete"));
+    let verified = report
+        .files
+        .iter()
+        .filter(|f| f.validity == lazare::signatures::Validity::Verified)
+        .count();
+    assert!(page.contains(&format!(
+        "<div class=\"kpi brand\"><strong>{}</strong><span>files recovered</span></div>",
+        summary.cards
+    )));
+    assert!(page.contains(&format!(
+        "<div class=\"kpi verified\"><strong>{verified}</strong>"
+    )));
+    // Each bar adds up to at most the whole.
+    for bar in page.split("<div class=\"bar").skip(1) {
+        let bar = bar.split("</div>").next().unwrap();
+        let tenths: u32 = bar
+            .split("style=\"width:")
+            .skip(1)
+            .map(|w| {
+                let (whole, frac) = w.split_once('%').unwrap().0.split_once('.').unwrap();
+                whole.parse::<u32>().unwrap() * 10 + frac.parse::<u32>().unwrap()
+            })
+            .sum();
+        assert!((990..=1000).contains(&tenths), "{bar}");
+    }
+    assert!(page.contains("<h2>Files by type</h2>"));
+    assert!(page.contains("<footer>"));
+    assert!(page.contains(&format!("Made by Lazare {}", report.tool_info.version)));
+
+    report.interrupted = true;
+    let (page, _) = html::render(&report, dir.path(), &HtmlOptions::default());
+    assert!(page.contains("<span class=\"state stopped\">Interrupted, results are partial</span>"));
 }

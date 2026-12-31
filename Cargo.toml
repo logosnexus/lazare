@@ -15,6 +15,7 @@ keywords = ["forensics", "carving", "fat32", "ntfs", "recovery"]
 # crates.io limit is 10 MB and CI checks the package size.
 include = [
   "/src/**/*.rs",
+  "/src/html/assets/*.svg",
   "/build.rs",
   "/Cargo.toml",
   "/Cargo.lock",

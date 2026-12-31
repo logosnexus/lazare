@@ -182,18 +182,30 @@ for the common two-fragment case inside a detected volume (FAT, exFAT, NTFS,
 ext2/3/4 or XFS), whose cluster or block size gives the boundaries a tail can
 start on:
 
-- A truncated carve, a carve with filler inside it, or a PDF with more than one
-  footer is probed for a later, cluster-aligned tail fragment.
+- A truncated carve, a carve with filler inside it, a PDF with more than one
+  footer, and with `--validate decode` a PDF whose full check failed, is
+  probed for a later, cluster-aligned tail fragment.
 - Supported gaps are **filler** (zeroes, at most eight distinct byte values, or
   a repeated pattern with a period of at most 32 bytes) and a gap that starts
   with **another file's header**. Random, high-entropy gaps are deliberately
-  not joined.
+  not joined. Of a gap that holds another file, only the cluster with its
+  header counts as explained; such a gap of three clusters or more often
+  ranks behind the 32 joins a file gets, so it is joined only when it is
+  shorter.
 - A stitch is written only with a proof that depends on the type. This
   favours precision over recall: a random gap can leave a file unrecovered, but
-  no stitch is accepted without it:
-  - JPEG, PNG and PDF end at their footer and must decode: `verified`. A
-    linearized PDF is joined on the same proof but labelled `structural`,
-    because its hint tables are not checked.
+  no stitch is written as `verified` without it:
+  - JPEG and PNG end at their footer and must decode: `verified`.
+  - A PDF ends at its footer and its cross-reference walk must pass. The
+    revision it selects must read something behind the junction, and a Flate
+    stream that crosses the junction must inflate to its Adler-32 checksum,
+    which a cluster of another file cannot match: `verified`. A stream of
+    another filter across the junction, or a linearized PDF, is joined on the
+    rest of that proof but labelled `structural`. Behind one junction the last
+    `%%EOF` that passes ends the file, so a later update is kept; when a later
+    one does not pass, the `later_revision` check says so and the result is
+    `structural`. A PDF carved in one piece that passes the full check is never
+    replaced: a stitch from its head is written beside it as `suspect`.
   - ZIP, DOCX, XLSX and PPTX end at the end-of-central-directory record, RAR at
     its end-of-archive block, and the CRC-32 of every entry must match:
     `verified`. Entries that cannot be checked (bzip2, compressed RAR data)
@@ -208,8 +220,8 @@ start on:
     its head reads ends. Nothing decodes the video, so the stitch is
     `structural`, and only when the NAL units of the video samples behind the
     junction check out and every gap cluster is explained.
-  - When a second stitch of a SQLite or MP4 head also passes, with other bytes,
-    the first is written as `suspect` and the alternatives are listed.
+  - When a second stitch of a SQLite, MP4 or PDF head also passes, with other
+    bytes, the first is written as `suspect` and the alternatives are listed.
 - With `--validate decode`, a PNG split inside a chunk can also be joined when
   the chunk CRC-32 matches a candidate tail. `--fragment-max-pieces N` (2 to 8)
   chains up to eight PNG pieces this way. An ambiguous join is written once as
@@ -253,6 +265,16 @@ three layouts from that cluster on: one run, the clusters that are free, and
 the free clusters that no other deleted entry names. The analyzer of the file
 type decides: a layout with gaps is used only when the bytes check out as one
 whole file. An exFAT chain that is still complete is followed instead.
+
+Windows clears the upper half of the first cluster number when it deletes a
+file on FAT32, so on a volume of more than 65,536 clusters the number left can
+name another file's cluster. Lazare then tries every cluster that ends in the
+same lower half, and takes the first one whose bytes check out as one whole
+file of the type the name's extension gives; the row carries the note
+`fat32_cluster_high_word_lost`. When none does, the entry is counted among
+those whose first cluster is not known. A name whose extension names another
+type than the bytes is never `verified`: such a row is `suspect` with the note
+`name_extension_differs`.
 
 `--recover orphans` adds records that nothing leads to. It reads the free space
 of the volume once, on FAT and exFAT also what lies in front of the first

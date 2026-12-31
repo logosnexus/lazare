@@ -59,7 +59,7 @@ whether you have already disclosed it publicly.
   tables kept from volume detection for the metadata pass count against
   `--max-memory` too, and also have a cap of their own of 1 GiB across all
   volumes. Decode working memory is bounded by `--max-validator-memory`.
-- Fuzzing: every parser has a cargo-fuzz target (32 targets, the `[[bin]]`
+- Fuzzing: every parser has a cargo-fuzz target (33 targets, the `[[bin]]`
   entries of `fuzz/Cargo.toml`). CI fuzzes each
   for 60 s on every push and pull request and for 10 minutes nightly, keeping
   the corpus it grows (`.github/workflows/fuzz.yml`). This is not exhaustive

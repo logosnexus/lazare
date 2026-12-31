@@ -72,7 +72,7 @@ fn attempt(stitches: &[(FragmentJoin, &str)]) -> JoinAttemptState {
     let mut state = JoinAttemptState::new(100);
     for (join, sha256) in stitches {
         let data = stitch(sha256);
-        state.note_solution(join, &data);
+        state.note_solution(join, &data, false);
         state.alternatives += 1;
         state.checks += 1;
         state.note_success(join, data);
@@ -174,10 +174,10 @@ fn a_head_without_a_stitch_has_no_row() {
 fn a_result_missing_from_the_solutions_keeps_its_own_evidence() {
     let mut state = JoinAttemptState::new(100);
     let emitted_elsewhere = join(8192, 2, 2);
-    state.note_solution(&emitted_elsewhere, &stitch("aa"));
+    state.note_solution(&emitted_elsewhere, &stitch("aa"), false);
     let result = join(8704, 3, 1);
     let data = stitch("bb");
-    state.note_solution(&result, &data);
+    state.note_solution(&result, &data, false);
     state.note_success(&result, data);
     assert_eq!(state.solutions.len(), 1, "the worse gap is not a solution");
     let row = finish_ambiguous_join(RULE, state).unwrap();
@@ -284,4 +284,44 @@ fn d178_verified_stitch_still_replaces_the_carve() {
     let result = finalize_fragment_files(vec![stitch("carve")], state, true);
     let hashes: Vec<&str> = result.files.iter().map(|f| f.sha256.as_str()).collect();
     assert_eq!(hashes, ["stitch"]);
+}
+
+/// D-840: two stitches behind one junction that end at different footers are
+/// one solution, read to its later revision.
+#[test]
+fn d840_a_later_revision_behind_one_junction_is_no_second_solution() {
+    let mut state = JoinAttemptState::new(100);
+    let older = FragmentJoin {
+        footer_end: 20_000,
+        ..join(8192, 2, 2)
+    };
+    let newer = FragmentJoin {
+        footer_end: 30_000,
+        ..join(8192, 2, 2)
+    };
+    state.note_solution(&older, &stitch("aa"), true);
+    state.note_solution(&newer, &stitch("bb"), true);
+    assert_eq!(state.solutions.len(), 1);
+    assert_eq!(state.solutions[0].1.sha256, "bb");
+    // Another junction is still a second solution.
+    state.note_solution(&join(8704, 2, 2), &stitch("cc"), true);
+    assert_eq!(state.solutions.len(), 2);
+}
+
+/// D-840: a later footer that did not pass is said, and the result is not
+/// `verified`; one that passed and was kept is not.
+#[test]
+fn d840_a_later_footer_that_failed_is_named() {
+    let mut row = stitch("aa");
+    note_older_revision(&mut row, Some(20_000), Some(30_000));
+    assert_eq!(row.validity, Validity::Structural);
+    assert!(row
+        .validation_checks
+        .iter()
+        .any(|check| check.name == "later_revision" && check.ok.is_none()));
+    let mut row = stitch("aa");
+    note_older_revision(&mut row, Some(30_000), Some(20_000));
+    note_older_revision(&mut row, Some(30_000), None);
+    assert_eq!(row.validity, Validity::Verified);
+    assert!(row.validation_checks.is_empty());
 }

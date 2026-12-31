@@ -328,38 +328,389 @@ fn test_panic_probe() {
 #[inline(always)]
 fn test_panic_probe() {}
 
-const STYLE: &str = "\
-:root{color-scheme:light dark;--bg:#fff;--fg:#1d2330;--mut:#5b6475;--line:#d8dce5;--card:#f6f7fa}\
-@media(prefers-color-scheme:dark){:root{--bg:#14171f;--fg:#e6e9f0;--mut:#9aa3b5;--line:#2c3242;--card:#1b1f2a}}\
-body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}\
-h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 4px}h3{font-size:14px;margin:14px 0 6px;color:var(--mut)}\
-.meta,.note{color:var(--mut)}.warn{border-left:3px solid #c77d00;padding:2px 10px;margin:6px 0}\
-div.note{border-left:3px solid var(--line);padding:2px 10px;margin:6px 0}\
-nav ul{columns:3 260px;padding-left:18px}\
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}\
-figure{margin:0;background:var(--card);border:1px solid var(--line);border-radius:6px;overflow:hidden}\
-figure a.pic{display:flex;align-items:center;justify-content:center;height:140px;background:var(--line)}\
-figure img{max-width:100%;max-height:140px}.ph{font-weight:600;color:var(--mut)}\
-figcaption{padding:8px 10px;word-break:break-word}figcaption strong{display:block}\
-dl{margin:6px 0 0;display:grid;grid-template-columns:auto 1fr;gap:1px 8px;font-size:12px}\
-dt{color:var(--mut)}dd{margin:0}\
-.badge{display:inline-block;padding:0 7px;border-radius:9px;font-size:12px;border:1px solid var(--line)}\
-.verified{border-color:#2e9e5b}.structural{border-color:#3b82c4}.repaired{border-color:#3b82c4}\
-.suspect{border-color:#c77d00}.partial{border-color:#c77d00}";
+/// D-843: the brand marks of the page, drawn for it and kept small. They are
+/// embedded as `data:` images, so the page still loads nothing.
+const LOGO_SVG: &str = include_str!("html/assets/logo.svg");
+const BANNER_SVG: &str = include_str!("html/assets/banner.svg");
 
-fn write_head(out: &mut String, report: &ScanReport) {
-    let name = Path::new(&report.image).file_name().map_or_else(
+const STYLE: &str = "\
+:root{color-scheme:light dark;--bg:#f6f8fa;--fg:#1f2328;--mut:#59636e;--line:#d1d9e0;--card:#fff;--soft:#eef1f4;\
+--ok:#1a7f37;--info:#0969da;--fix:#8250df;--warn:#9a6700;--bad:#bc4c00;--brand:#3fb950}\
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--line:#30363d;--card:#151b23;--soft:#1c232c;\
+--ok:#3fb950;--info:#58a6ff;--fix:#a371f7;--warn:#d29922;--bad:#f0883e}}\
+*{box-sizing:border-box}\
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",system-ui,sans-serif}\
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}\
+header.banner{position:relative;overflow:hidden;background:#0d1117;color:#e6edf3;border-bottom:3px solid var(--brand)}\
+header.banner img.art{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:right center}\
+header.banner div.head{position:relative;display:flex;gap:20px;align-items:center;max-width:1180px;margin:0 auto;padding:34px 40px 30px}\
+header.banner img.logo{flex:none;width:64px;height:64px}\
+header.banner p.kicker{margin:0;color:#3fb950;font:700 12px/1.4 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.14em;text-transform:uppercase}\
+header.banner h1{margin:2px 0 4px;font-size:28px;line-height:1.2;word-break:break-all}\
+header.banner p.tag{margin:0;color:#9198a1}\
+header.banner span.state{display:inline-block;margin-top:10px;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;border:1px solid #3fb950;color:#3fb950}\
+header.banner span.state.stopped{border-color:#d29922;color:#d29922}\
+main{max-width:1180px;margin:0 auto;padding:24px 40px 8px}\
+section.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:0 0 18px}\
+section.panel>h2,main>h2{font-size:16px;margin:0 0 12px}\
+.meta,.note{color:var(--mut)}\
+div.kpis{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 18px}\
+div.kpi{flex:1 1 140px;background:var(--card);border:1px solid var(--line);border-top:3px solid var(--line);border-radius:10px;padding:12px 14px}\
+div.kpi strong{display:block;font-size:26px;line-height:1.2}\
+div.kpi span{color:var(--mut);font-size:12px}\
+div.kpi.verified{border-top-color:var(--ok)}div.kpi.structural{border-top-color:var(--info)}\
+div.kpi.review{border-top-color:var(--warn)}div.kpi.repaired{border-top-color:var(--fix)}div.kpi.brand{border-top-color:var(--brand)}\
+div.bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--soft)}\
+div.bar.small{height:8px;min-width:90px}\
+div.bar span{display:block;height:100%}\
+div.bar span.verified,ul.legend span.verified{background:var(--ok)}div.bar span.structural,ul.legend span.structural{background:var(--info)}\
+div.bar span.repaired,ul.legend span.repaired{background:var(--fix)}div.bar span.suspect,ul.legend span.suspect{background:var(--warn)}\
+div.bar span.partial,ul.legend span.partial{background:var(--bad)}\
+ul.legend{display:flex;flex-wrap:wrap;gap:6px 18px;list-style:none;padding:0;margin:10px 0 0;font-size:12px;color:var(--mut)}\
+ul.legend span{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}\
+div.cols{display:flex;flex-wrap:wrap;gap:18px;margin:0 0 18px}\
+div.cols section.panel{flex:1 1 340px;margin:0;min-width:0}\
+div.scroll{overflow-x:auto}\
+table{width:100%;border-collapse:collapse;font-size:13px}\
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}\
+th{color:var(--mut);font-weight:600;font-size:12px}\
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}\
+tr:last-child td{border-bottom:0}\
+table.facts th{width:34%;font-weight:500}\
+table.facts td{word-break:break-all}\
+.warn,div.note{border-left:3px solid var(--warn);background:var(--soft);border-radius:0 6px 6px 0;padding:6px 12px;margin:6px 0}\
+div.note{border-left-color:var(--line)}\
+.warn strong,div.note strong{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;margin-right:6px}\
+nav ul{display:flex;flex-wrap:wrap;gap:8px;list-style:none;padding:0;margin:0}\
+nav li{border:1px solid var(--line);border-radius:14px;padding:2px 10px;background:var(--soft);font-size:13px}\
+nav a{color:inherit;text-decoration:none;font-weight:600}\
+h2[id]{font-size:17px;margin:26px 0 6px;padding-bottom:6px;border-bottom:1px solid var(--line)}\
+h3{font-size:13px;margin:14px 0 8px;color:var(--mut);font-weight:600}\
+.grid{display:flex;flex-wrap:wrap;gap:14px}\
+figure{flex:0 0 calc(25% - 11px);min-width:0;margin:0;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}\
+figure a.pic{display:flex;align-items:center;justify-content:center;height:150px;background:var(--soft);border-bottom:1px solid var(--line)}\
+figure img{max-width:100%;max-height:150px}.ph{font:700 13px/1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.08em;color:var(--mut)}\
+figcaption{padding:10px 12px;overflow-wrap:anywhere}figcaption strong{display:block;margin-bottom:4px}\
+dl{margin:8px 0 0;display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px}\
+dt{color:var(--mut)}dd{margin:0;word-break:break-all}\
+.badge{display:inline-block;padding:0 8px;border-radius:10px;font-size:11.5px;font-weight:600;border:1px solid var(--line);margin-right:4px}\
+.badge.verified{border-color:var(--ok);color:var(--ok)}.badge.structural{border-color:var(--info);color:var(--info)}\
+.badge.repaired{border-color:var(--fix);color:var(--fix)}.badge.suspect{border-color:var(--warn);color:var(--warn)}\
+.badge.partial{border-color:var(--bad);color:var(--bad)}\
+footer{max-width:1180px;margin:0 auto;padding:18px 40px 32px;color:var(--mut);font-size:12px;display:flex;gap:12px;align-items:center}\
+footer img{width:22px;height:22px}\
+@media(max-width:1000px){figure{flex-basis:calc(33.3% - 9.4px)}}@media(max-width:760px){figure{flex-basis:calc(50% - 7px)}}\
+@media(max-width:640px){header.banner div.head,main,footer{padding-left:16px;padding-right:16px}header.banner h1{font-size:22px}}\
+@media(max-width:440px){figure{flex-basis:100%}}\
+@media print{body{background:#fff}section.panel,div.kpi,figure{break-inside:avoid}nav{display:none}}";
+
+/// The order and names of the labels in the charts and tables.
+const VALIDITIES: [Validity; 5] = [
+    Validity::Verified,
+    Validity::Structural,
+    Validity::Repaired,
+    Validity::Suspect,
+    Validity::Partial,
+];
+
+fn data_svg(svg: &str) -> String {
+    format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()))
+}
+
+fn image_name(report: &ScanReport) -> String {
+    Path::new(&report.image).file_name().map_or_else(
         || report.image.clone(),
         |n| n.to_string_lossy().into_owned(),
-    );
+    )
+}
+
+fn write_head(out: &mut String, report: &ScanReport) {
     let _ = write!(
         out,
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"generator\" content=\"Lazare {}\">\
 <title>Lazare report: {}</title><style>{STYLE}</style></head><body>\n",
-        escape(&name)
+        escape(&report.tool_info.version),
+        escape(&image_name(report))
     );
+}
+
+/// The words for how the run ended, and whether that was early.
+fn run_state(report: &ScanReport) -> (&'static str, bool) {
+    if report.interrupted {
+        ("Interrupted, results are partial", true)
+    } else if report.nondeterministic_stop {
+        ("Stopped by the time limit", true)
+    } else if report.warnings.iter().any(crate::scan::Warning::incomplete) {
+        ("Finished, some evidence was not scanned", true)
+    } else {
+        ("Scan complete", false)
+    }
+}
+
+fn write_banner(out: &mut String, report: &ScanReport) {
+    let (state, early) = run_state(report);
+    let _ = writeln!(
+        out,
+        "<header class=\"banner\"><img class=\"art\" alt=\"\" src=\"{}\"><div class=\"head\">\
+<img class=\"logo\" alt=\"Lazare\" width=\"64\" height=\"64\" src=\"{}\"><div>\
+<p class=\"kicker\">Lazare &middot; recovery report</p><h1>{}</h1>\
+<p class=\"tag\">File carving with validation &middot; {} &middot; {}</p>\
+<span class=\"state{}\">{state}</span></div></div></header>",
+        data_svg(BANNER_SVG),
+        data_svg(LOGO_SVG),
+        escape(&image_name(report)),
+        human_size(report.image_size),
+        escape(&report.started_at),
+        if early { " stopped" } else { "" },
+    );
+}
+
+fn duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    match secs {
+        0 => format!("{ms} ms"),
+        1..=59 => format!("{}.{} s", secs, (ms % 1000) / 100),
+        60..=3599 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3600, (secs % 3600) / 60),
+    }
+}
+
+fn percent(part: usize, whole: usize) -> String {
+    if whole == 0 {
+        return "0%".to_string();
+    }
+    let tenths = part.saturating_mul(1000) / whole;
+    if tenths.is_multiple_of(10) {
+        format!("{}%", tenths / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    }
+}
+
+/// Counts of each label, in the order of [`VALIDITIES`].
+fn tally<'a>(files: impl Iterator<Item = &'a CarvedFile>) -> [usize; 5] {
+    let mut counts = [0usize; 5];
+    for file in files {
+        if let Some(slot) = VALIDITIES
+            .iter()
+            .position(|v| *v == file.validity)
+            .and_then(|i| counts.get_mut(i))
+        {
+            *slot += 1;
+        }
+    }
+    counts
+}
+
+/// A bar split by label, widths in per mille so the markup stays exact.
+fn write_bar(out: &mut String, counts: &[usize; 5], class: &str) {
+    let total: usize = counts.iter().sum();
+    let _ = write!(out, "<div class=\"{class}\">");
+    for (validity, count) in VALIDITIES.iter().zip(counts) {
+        let Some(width) = count.saturating_mul(1000).checked_div(total) else {
+            break;
+        };
+        if *count == 0 {
+            continue;
+        }
+        let name = validity_class(*validity);
+        let _ = write!(
+            out,
+            "<span class=\"{name}\" style=\"width:{}.{}%\" title=\"{name}: {count}\"></span>",
+            width / 10,
+            width % 10
+        );
+    }
+    out.push_str("</div>");
+}
+
+fn write_overview(out: &mut String, report: &ScanReport, summary: &HtmlSummary) {
+    let counts = tally(report.files.iter());
+    let total = summary.cards;
+    let [verified, structural, repaired, suspect, partial] = counts;
+    let recovered: u64 = report.files.iter().map(|f| f.size).sum();
+    out.push_str("<div class=\"kpis\">");
+    let mut kpi = |class: &str, value: String, label: String| {
+        let _ = write!(
+            out,
+            "<div class=\"kpi {class}\"><strong>{}</strong><span>{}</span></div>",
+            escape(&value),
+            escape(&label)
+        );
+    };
+    kpi("brand", total.to_string(), "files recovered".to_string());
+    kpi(
+        "verified",
+        verified.to_string(),
+        format!("verified ({})", percent(verified, total)),
+    );
+    kpi(
+        "structural",
+        structural.to_string(),
+        format!("structural ({})", percent(structural, total)),
+    );
+    kpi("repaired", repaired.to_string(), "repaired".to_string());
+    kpi(
+        "review",
+        (suspect + partial).to_string(),
+        "to review (suspect or partial)".to_string(),
+    );
+    kpi(
+        "",
+        human_size(recovered),
+        format!(
+            "written of {} scanned in {}",
+            human_size(report.bytes_scanned),
+            duration(report.duration_ms)
+        ),
+    );
+    out.push_str("</div>\n<section class=\"panel\"><h2>How sure each result is</h2>");
+    write_bar(out, &counts, "bar");
+    out.push_str("<ul class=\"legend\">");
+    for (validity, count) in VALIDITIES.iter().zip(&counts) {
+        let name = validity_class(*validity);
+        let _ = write!(out, "<li><span class=\"{name}\"></span>{name} {count}</li>");
+    }
+    out.push_str(
+        "</ul><p class=\"note\">Verified files passed the full check of their format; \
+structural files have a sound layout but content that could not be checked; \
+suspect and partial files need a look before they are used.</p></section>\n",
+    );
+}
+
+fn write_facts(out: &mut String, report: &ScanReport) {
+    out.push_str("<div class=\"cols\"><section class=\"panel\"><h2>Evidence</h2><table class=\"facts\"><tbody>");
+    let mut fact = |key: &str, value: String| {
+        let _ = write!(out, "<tr><th>{key}</th><td>{}</td></tr>", escape(&value));
+    };
+    fact("image", report.image.clone());
+    if !report.input.format.is_empty() {
+        fact("format", report.input.format.clone());
+    }
+    fact(
+        "size",
+        format!(
+            "{} ({} bytes)",
+            human_size(report.image_size),
+            report.image_size
+        ),
+    );
+    fact(
+        "filesystem",
+        report
+            .filesystem
+            .as_ref()
+            .map_or_else(|| "none detected".to_string(), |f| f.kind.to_string()),
+    );
+    fact("mode", report.mode.clone());
+    if let Some(case) = &report.case_id {
+        fact("case", case.clone());
+    }
+    if let Some(examiner) = &report.examiner {
+        fact("examiner", examiner.clone());
+    }
+    fact("started", report.started_at.clone());
+    fact(
+        "scanned",
+        format!(
+            "{} in {} ({:.1} MiB/s)",
+            human_size(report.bytes_scanned),
+            duration(report.duration_ms),
+            report.throughput_mib_s
+        ),
+    );
+    if !report.unreadable_regions.is_empty() {
+        fact(
+            "unreadable",
+            format!("{} range(s) of the source", report.unreadable_regions.len()),
+        );
+    }
+    let commit = &report.tool_info.commit;
+    fact(
+        "tool",
+        if commit.is_empty() || commit == "unknown" {
+            format!("Lazare {}", report.tool_info.version)
+        } else {
+            format!("Lazare {} ({commit})", report.tool_info.version)
+        },
+    );
+    out.push_str("</tbody></table></section>\n");
+
+    // By type.
+    let mut types: BTreeMap<&'static str, Vec<&CarvedFile>> = BTreeMap::new();
+    for file in &report.files {
+        types.entry(file.file_type.label()).or_default().push(file);
+    }
+    out.push_str("<section class=\"panel\"><h2>Files by type</h2>");
+    if types.is_empty() {
+        out.push_str("<p class=\"note\">None.</p>");
+    } else {
+        out.push_str(
+            "<div class=\"scroll\"><table><thead><tr><th>type</th><th class=\"num\">files</th>\
+<th class=\"num\">verified</th><th class=\"num\">size</th><th>labels</th></tr></thead><tbody>",
+        );
+        for (label, files) in &types {
+            let counts = tally(files.iter().copied());
+            let size: u64 = files.iter().map(|f| f.size).sum();
+            let _ = write!(
+                out,
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>",
+                escape(label),
+                files.len(),
+                counts[0],
+                human_size(size)
+            );
+            write_bar(out, &counts, "bar small");
+            out.push_str("</td></tr>");
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    // How the files were found.
+    let mut sources: BTreeMap<&str, usize> = BTreeMap::new();
+    for file in &report.files {
+        *sources.entry(file.source.as_str()).or_default() += 1;
+    }
+    if !sources.is_empty() {
+        out.push_str("<h3>How they were found</h3><table><tbody>");
+        for (source, count) in &sources {
+            let _ = write!(
+                out,
+                "<tr><td>{}</td><td class=\"num\">{count}</td></tr>",
+                escape(source)
+            );
+        }
+        out.push_str("</tbody></table>");
+    }
+    out.push_str("</section></div>\n");
+}
+
+fn write_volumes(out: &mut String, report: &ScanReport) {
+    if report.volumes.is_empty() {
+        return;
+    }
+    out.push_str(
+        "<section class=\"panel\"><h2>Volumes</h2><div class=\"scroll\"><table><thead><tr>\
+<th>#</th><th>file system</th><th class=\"num\">offset</th><th class=\"num\">length</th>\
+<th class=\"num\">cluster</th><th class=\"num\">free</th><th>scanned</th></tr></thead><tbody>",
+    );
+    for volume in &report.volumes {
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td class=\"num mono\">{:#x}</td><td class=\"num\">{}</td>\
+<td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            volume.index,
+            escape(&volume.fs),
+            volume.offset,
+            human_size(volume.length),
+            human_size(volume.cluster_size),
+            human_size(volume.free_bytes),
+            if volume.scanned { "yes" } else { "no" }
+        );
+    }
+    out.push_str("</tbody></table></div></section>\n");
 }
 
 fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, opts: &HtmlOptions) {
@@ -369,7 +720,7 @@ fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, o
         .map_or_else(|| "none detected".to_string(), |f| f.kind.to_string());
     let _ = writeln!(
         out,
-        "<h1>Lazare report</h1><p class=\"meta\">{} &middot; {} &middot; mode {} &middot; filesystem {} &middot; started {} &middot; {} file(s)</p>",
+        "<p class=\"meta\">{} &middot; {} &middot; mode {} &middot; filesystem {} &middot; started {} &middot; {} file(s)</p>",
         escape(&report.image),
         human_size(report.image_size),
         escape(&report.mode),
@@ -398,6 +749,14 @@ fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, o
             case_line.join(" &middot; ")
         );
     }
+    write_overview(out, report, summary);
+    write_facts(out, report);
+    write_volumes(out, report);
+    let limits = summary.budget_skipped > 0 || summary.exif_skipped > 0;
+    if report.warnings.is_empty() && !limits {
+        return;
+    }
+    out.push_str("<section class=\"panel\"><h2>Warnings and notes</h2>");
     for warning in &report.warnings {
         let _ = writeln!(
             out,
@@ -425,6 +784,7 @@ fn write_summary(out: &mut String, report: &ScanReport, summary: &HtmlSummary, o
             summary.exif_skipped, opts.max_exif_bytes
         );
     }
+    out.push_str("</section>\n");
 }
 
 fn write_card(out: &mut String, card: &Card<'_>, page_dir: &Path) {
@@ -485,12 +845,24 @@ fn write_card(out: &mut String, card: &Card<'_>, page_dir: &Path) {
     if let Some(mtime) = &file.mtime {
         row("modified", mtime.clone());
     }
+    row("found", file.source.clone());
     row("offset", format!("{:#x}", file.offset));
     row("sha-256", file.sha256.chars().take(16).collect());
     if let Some(notes) = file.metadata_notes.as_ref().filter(|n| !n.is_empty()) {
         row("metadata", notes.join(", "));
     }
     out.push_str("</dl></figcaption></figure>\n");
+}
+
+fn write_footer(out: &mut String, report: &ScanReport) {
+    let _ = writeln!(
+        out,
+        "<footer><img alt=\"\" width=\"22\" height=\"22\" src=\"{}\"><span>Made by Lazare {} on {}. \
+This page is self-contained: it runs no script and loads nothing; the links open the carved files beside it.</span></footer>",
+        data_svg(LOGO_SVG),
+        escape(&report.tool_info.version),
+        escape(&report.started_at)
+    );
 }
 
 /// Render the report page.  `page_dir` is the directory the page will live
@@ -517,6 +889,8 @@ pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (Stri
     };
     let mut out = String::new();
     write_head(&mut out, report);
+    write_banner(&mut out, report);
+    out.push_str("<main>\n");
     write_summary(&mut out, report, &summary, opts);
     // Contents.
     let mut titles: Vec<(u8, &str, usize)> = Vec::new();
@@ -526,7 +900,9 @@ pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (Stri
             _ => titles.push((key.class, key.title.as_str(), list.len())),
         }
     }
-    out.push_str("<nav><ul>");
+    if !cards.is_empty() {
+        out.push_str("<section class=\"panel\"><h2>Recovered files</h2><nav><ul>");
+    }
     for (position, (_, title, count)) in titles.iter().enumerate() {
         let _ = write!(
             out,
@@ -534,7 +910,9 @@ pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (Stri
             escape(title)
         );
     }
-    out.push_str("</ul></nav>\n");
+    if !cards.is_empty() {
+        out.push_str("</ul></nav></section>\n");
+    }
     let mut position = None::<usize>;
     let mut current: Option<(u8, &str)> = None;
     for (key, list) in &sections {
@@ -556,6 +934,8 @@ pub fn render(report: &ScanReport, page_dir: &Path, opts: &HtmlOptions) -> (Stri
     if cards.is_empty() {
         out.push_str("<p class=\"note\">No files were recovered.</p>\n");
     }
+    out.push_str("</main>\n");
+    write_footer(&mut out, report);
     out.push_str("</body></html>\n");
     (out, summary)
 }

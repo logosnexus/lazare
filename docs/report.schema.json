@@ -350,7 +350,7 @@
       "required": ["method", "cut", "tail_start", "gap_clusters", "unique"],
       "additionalProperties": false,
       "properties": {
-        "method": { "enum": ["png_chunk_crc", "sqlite_page_walk", "mp4_nal_walk", "jpeg_boundary_match", "png_boundary_match", "index_mp4_sample_table", "index_zip_central_directory", "index_sqlite_btree"], "description": "What proved or chose the stitch: PNG chunk CRCs, the SQLite page walk or the MP4 NAL walk; jpeg_boundary_match and png_boundary_match are image reassemblies chosen by boundary continuity (a JPEG one is always suspect); the index_* methods name the index that placed every piece" },
+        "method": { "enum": ["png_chunk_crc", "sqlite_page_walk", "mp4_nal_walk", "pdf_xref_walk", "jpeg_boundary_match", "png_boundary_match", "index_mp4_sample_table", "index_zip_central_directory", "index_sqlite_btree"], "description": "What proved or chose the stitch: PNG chunk CRCs, the SQLite page walk, the MP4 NAL walk or the PDF cross-reference walk; jpeg_boundary_match and png_boundary_match are image reassemblies chosen by boundary continuity (a JPEG one is always suspect); the index_* methods name the index that placed every piece" },
         "cut": { "type": "integer", "minimum": 0 },
         "tail_start": { "type": "integer", "minimum": 0 },
         "gap_clusters": { "type": "integer", "minimum": 1 },
