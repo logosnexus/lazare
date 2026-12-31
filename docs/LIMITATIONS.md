@@ -66,8 +66,8 @@ behind it where one exists.
   kernel, with `xfs_db freesp` as the free-space oracle.
 - **Tested writers.** The FAT12/16 and exFAT readers were verified against
   `mkfs.fat`, `fsck.exfat`, `dump.exfat` and Lazare's own fixture writers, and
-  NTFS against ntfs-3g volumes; volumes written by other implementations have
-  not been tested.
+  NTFS against ntfs-3g volumes. NTFS, FAT32 and exFAT volumes written by
+  Windows were tested as well; volumes of other writers have not been.
 - **Containers.** VHDX, QCOW and QCOW2, VDI, EWF2/Ex01, Lx01, LVF/L01,
   encrypted E01, differencing VHD, a VHD without an intact footer, ESX/COWD and
   compressed streamOptimized VMDK are refused with an error, and so is any
@@ -85,7 +85,8 @@ behind it where one exists.
 - **E01 output.** `lazare image` writes one segment file with MD5 and SHA-1
   (`hash` and `digest` sections), without EWF2 or passwords. libewf's
   `ewfverify` accepts these files and matches both hashes, including after a
-  `--resume`. They have not been opened in EnCase or FTK Imager.
+  `--resume`. FTK Imager 8.3.0.27 opens and verifies them, with the same MD5
+  and SHA-1. They have not been opened in EnCase.
 - **E01 input hashes.** `lazare image` (and `--hash-only`) checks the MD5 and
   SHA-1 an E01 stores in its `hash` and `digest` sections against the data it
   reads. The XML `xhash` section of EnCase 7 and later is not read, so an image
@@ -255,7 +256,8 @@ behind it where one exists.
   On FAT and exFAT the format clears the first cluster of the root directory, so
   the entries of files that lay directly in it are lost; such files can still be
   carved. A record counts only if all its clusters are free and hold one whole
-  file that ends where the record says; the `METADATA` note gives the number of
+  file that ends where the record says, or, for a small NTFS file, if the file
+  inside the record is whole; the `METADATA` note gives the number of
   files left out for that reason. Not read are NTFS files whose runs fill more
   than one record (`$ATTRIBUTE_LIST`), XFS version 4 inodes, which do not carry
   their own number, and ext2/3/4: `mke2fs` clears the journal, and the old inode
@@ -362,8 +364,10 @@ behind it where one exists.
 ## Platforms
 
 - **Windows.** The Windows binary is built and tested in CI, and raw devices
-  were tested against a simulated device; device paths and console behaviour
-  on real Windows hardware have not been validated by the authors.
+  were tested against a simulated device. `lazare image` of a partition of a
+  running Windows system in a virtual machine gave the MD5 and SHA-1 that FTK
+  Imager gives; device paths and console behaviour on physical hardware have
+  not been validated.
 - **Same-device check.** The refusal to write outputs onto the source device
   follows partitions and stacked volumes on Linux and volume extents on
   Windows. On macOS and other Unix systems it recognises only an output on the

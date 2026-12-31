@@ -24,7 +24,7 @@ did not finish.
 | `OUT/SHA256SUMS` | `--manifest` | Hash and validity of every carved file. |
 | JSON report | `--json-report FILE` | The primary record: options, coverage, warnings and per-file validation. |
 | CSV report | `--csv-report FILE` | One row per file for spreadsheets and case tools. |
-| HTML page | `--html-report FILE` | A self-contained visual review of the carved images. |
+| HTML page | `--html-report FILE` | A self-contained, printable summary of the run and visual review of the carved files. |
 | NDJSON lines | `--json` | One JSON object per file and a summary on stdout, built from the final (or, on an abort, the partial) report and printed after the scan. |
 | Log file | `--log-file PATH` | A plain-text copy of the terminal output. |
 
@@ -107,7 +107,7 @@ The JSON report (schema 2, the default) is described by the published
 | `unreadable_regions[]` | `{offset, len, reason}` for every source range that could not be read. The list holds at most 1,048,577 entries; past that, further ranges are folded into the last entry, whose reason becomes `many_unreadable_ranges`, which spans them all (and may take in readable bytes between them) and whose detail counts them. |
 | `internal_errors[]` | A contained panic in one candidate's analysis, with its offset and type. |
 | `interrupted`, `nondeterministic_stop` | Whether Ctrl-C or a wall-clock limit ended the run. |
-| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. `nested_in` is the `seq` of the innermost complete file around a file that was kept inside a larger one. A fragment join has `source: joined`, its `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is one of `png_chunk_crc`, `sqlite_page_walk`, `mp4_nal_walk` (fragment recovery), `jpeg_boundary_match`, `png_boundary_match` (image reassembly) or `index_mp4_sample_table`, `index_zip_central_directory`, `index_sqlite_btree` (index-guided reassembly). A custom-signature carve has `type: custom` and the definition's name in `signature`; `options.custom_signatures` records the definition file, its SHA-256 and every definition. |
+| `files[]` | One entry per carved file: `seq`, `type`, `offset`, `size`, `sha256`, `status`, `validity`, `score`, `width`, `height`, `checks[]`, `notes`, `path`, the volume, cluster and LBA, and repair or join provenance where present. `nested_in` is the `seq` of the innermost complete file around a file that was kept inside a larger one. A fragment join has `source: joined`, its `fragments[]` and, when a method proved its geometry, a `join` block whose `method` is one of `png_chunk_crc`, `sqlite_page_walk`, `mp4_nal_walk`, `pdf_xref_walk` (fragment recovery), `jpeg_boundary_match`, `png_boundary_match` (image reassembly) or `index_mp4_sample_table`, `index_zip_central_directory`, `index_sqlite_btree` (index-guided reassembly). A custom-signature carve has `type: custom` and the definition's name in `signature`; `options.custom_signatures` records the definition file, its SHA-256 and every definition. |
 
 `--report-schema 1` writes the older schema-1 shape and omits every schema-2
 field. Published fields are never renamed or retyped; new information is only
@@ -158,7 +158,15 @@ with `--report report.json` also compares the report's hashes; see
 
 `--html-report FILE` writes one self-contained page after the other reports:
 no script, no network access, previews embedded, and all text taken from the
-image escaped. Photos are grouped by EXIF camera and capture day. JPEG and PNG
+image escaped. It opens with the Lazare banner and logo, the name of the image
+and how the run ended, then a row of counts (files recovered, verified,
+structural, repaired, to review, bytes written), a bar of the labels, the
+evidence (image, size, file system, mode, case, examiner, tool version and
+commit), the files by type and by how they were found, the volumes, and the
+warnings. The previews follow. It follows the light or dark setting of the
+browser and prints without the contents list. The logo and the banner are
+drawn for the page and embedded as `data:` images, like the previews.
+Photos are grouped by EXIF camera and capture day. JPEG and PNG
 files get previews; CMYK JPEGs, interlaced PNGs and every other type (PDF,
 Office, ZIP, SQLite, MP4, RAR) get a placeholder.
 The page is a viewer for triage, not a selection tool, and it is not a

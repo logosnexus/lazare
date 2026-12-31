@@ -445,11 +445,16 @@ it without the method is a usage error (exit 2), not a silent no-op.
   head that `--recover fragments` joined alone.
 - **`--recover fragments`** joins a file split into two fragments when the gap
   between them is filler (zeroes, a few distinct bytes or a short repeating
-  pattern) or starts with another file's header. It works for every type; a
+  pattern) or starts with another file's header; of a gap that holds another
+  file only the cluster with its header counts as explained, so such gaps are
+  joined reliably up to two clusters. It works for every type; a
   join is written only if the validator proves the result, as `verified` for
   JPEG, PNG, PDF, ZIP, DOCX, XLSX, PPTX, RAR and SQLite, and as `structural`
-  for MP4, which nothing decodes (`--verified-only` withholds those). Its row
-  has `source: joined` and, for PNG, SQLite and MP4, a `join` block that says what
+  for MP4, which nothing decodes (`--verified-only` withholds those). A PDF
+  join must also read its tail, and a Flate stream across the junction must
+  inflate; a PDF that is whole without a join stays, and a join from its head
+  is `suspect`. Its row
+  has `source: joined` and, for PNG, SQLite, MP4 and PDF, a `join` block that says what
   proved it. `--fragment-max-gap`, `--fragment-max-candidates` and `--fragment-time-limit` bound
   it. With `--validate decode`, PNG pieces are also joined by chunk CRC-32, and
   `--fragment-max-pieces N` (up to 8) chains more than two PNG pieces.

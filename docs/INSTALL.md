@@ -52,7 +52,7 @@ curl -fsSLO https://raw.githubusercontent.com/logosnexus/lazare/v0.1.0/install.s
 less install.sh
 LAZARE_VERSION=0.1.0 bash install.sh
 lazare --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 Useful settings:
@@ -113,7 +113,7 @@ Extract and install:
 tar -xzf "$archive"
 sudo install -m 0755 lazare /usr/local/bin/lazare
 lazare --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 ### Windows PowerShell
@@ -128,7 +128,7 @@ $actual = (Get-FileHash .\$archive -Algorithm SHA256).Hash.ToLower()
 if ($actual -ne $expected) { throw "checksum mismatch" }
 Expand-Archive .\$archive -DestinationPath .\lazare
 .\lazare\lazare.exe --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 To install for the current user:
@@ -157,7 +157,7 @@ curl -fsSLO "$base/SHA256SUMS"
 grep "  $deb\$" SHA256SUMS | sha256sum -c -
 sudo apt install "./$deb"
 lazare --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 The package installs `/usr/bin/lazare` plus the README and copyright under
@@ -177,7 +177,7 @@ curl -fsSLO "$base/SHA256SUMS"
 grep "  $rpm\$" SHA256SUMS | sha256sum -c -
 sudo dnf install "./$rpm"
 lazare --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 The package installs `/usr/bin/lazare`, the README under

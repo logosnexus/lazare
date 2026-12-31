@@ -10994,3 +10994,122 @@ sequence numbers no other row of the reports changed, and nothing changed on
 FAT32, exFAT, NTFS and ext4.
 
 Tests: `xfs::d835_*`.
+
+## D-836. A file inside an old NTFS record is whole without a run list (2027-01-01)
+
+A small file lives inside its MFT record, as a resident `$DATA` value. The
+reading of an orphaned record checked every value against the coverage of its
+run list, which a resident value does not have, and called the file
+unsupported. `--recover orphans` left such files out, and `--recover metadata`
+kept the carved copy without its name. A resident value is now read as it is,
+and the carved file with the same hash inside the record gets its name.
+
+Tests: `metadata::d836_*`.
+
+## D-837. A cut ZIP counts the entries it found, not complete ones (2027-01-01)
+
+The note of a truncated ZIP said "N complete entries" when the content of the
+entries had not been read. It now says how many entries were found and that
+their content was not checked.
+
+Tests: `zip::d837_*`.
+
+## D-838. The first cluster of a deleted FAT32 file without its upper half (2027-01-01)
+
+Windows clears the upper 16 bits of the first cluster number of a deleted file
+on FAT32. On a volume of more than 65,536 clusters the lower half alone names
+another cluster, often one of another file. Every cluster `start + k * 65536`
+inside the volume is now tried, up to a bound, and the first one whose bytes
+form one whole file of the type the name's extension gives is used; the row
+carries the note `fat32_cluster_high_word_lost` and makes no claim about the
+clusters it did not read. An entry with no such cluster counts as one whose
+first cluster is not known. A name whose extension names another type than the
+bytes is no longer `verified`: the row is `suspect` with the note
+`name_extension_differs`.
+
+Tests: `metadata::d838_*`, `metadata` unit test `d838_*`.
+
+## D-839. A PDF join must read its tail and inflate across the junction (2027-01-01)
+
+A split PDF was joined when the cross-reference walk of the stitched bytes
+passed. That walk reads offsets and dictionaries, not stream content, so a gap
+of the wrong length or a cluster of another file inside a stream still passed,
+and the first such stitch was written as `verified`. Now:
+
+* The revision the walk selects must read something at or behind the junction:
+  its `startxref`, a `/Prev`, an `/XRefStm` or an object in use. A tail that
+  the document never reads is no join.
+* The last object in front of the junction is found. When its stream crosses
+  the junction and is Flate, it must inflate to its Adler-32 checksum; when it
+  does not, the stitch is dropped. A stream of another filter leaves the open
+  check `junction_stream`, so the result is `structural`.
+* A `/Linearized` dictionary whose `/L` differs from the joined length leaves
+  the open check `linearization`.
+* A second stitch of the same head that also passes, with other bytes, makes
+  the first `suspect` with `join_alternatives[]` and the check
+  `pdf_join_ambiguous`; `join.method` is `pdf_xref_walk`.
+
+Tests: `pdf_validate::d839_*`, `pdf_joins::d839_*`.
+
+## D-840. Behind one junction a PDF ends at its last revision (2027-01-01)
+
+An updated PDF has one `%%EOF` per revision. The first footer that passed ended
+the join, so the update was cut off, and a later footer that also passed was
+counted as a second solution. Behind one junction (same cut, tail start and
+gap) the last footer that passes now replaces the earlier one and is no second
+solution. When a later footer behind the same junction fails, the open check
+`later_revision` says that an update may be missing.
+
+Tests: `ambiguity_tests::d840_*`, `pdf_joins::d840_*`.
+
+## D-841. A whole PDF is never replaced by a join from its head (2027-01-01)
+
+A PDF that was carved in one piece and passes the full check could be replaced
+by a join of the same head with a later tail. The carve is now kept. A join
+with the same bytes still replaces it, as before; a join with other bytes is
+written beside it as `suspect` with the check `pdf_join_beside_whole_file`, and
+`--verified-only` withholds it.
+
+Tests: `pdf_joins::d841_*`.
+
+## D-842. With decode, a PDF that failed its full check is probed (2027-01-01)
+
+Fragment recovery probed a PDF only when it was truncated, had filler inside or
+more than one footer. With `--validate decode` a split PDF whose head ends in
+another file's cluster can carve as one piece with a broken object graph and
+none of these signs, so it was never joined. Such a carve is now probed too,
+and kept when no join passes.
+
+Tests: `pdf_joins::d839_*`.
+
+## D-843. The HTML report opens with a summary of the run (2027-01-01)
+
+The page was a gallery under one line of facts. It now opens with a banner
+with the Lazare logo, the image name and how the run ended, then the counts a
+reader looks for first (files, verified, structural, repaired, to review,
+bytes written), a bar of the labels, the evidence, the files by type and by how
+they were found, the volumes and the warnings; the gallery follows. The logo
+and banner are SVG drawn for the page in the colours of the README banner and
+embedded as `data:` images, so the content security policy and "loads
+nothing" stay as they were; no script was added. The page follows the light or
+dark setting and prints without the contents list. The JSON report is
+unchanged.
+
+Fragment-recovery limit, documented with this change: of a gap that holds
+another file, only the cluster with its header counts as explained, so from
+about three clusters on the right join can rank behind the 32 a head gets.
+Changing the rank would trade precision for recall, so only the documentation
+changed.
+
+Tests: `html_report::d843_*` and the existing page tests, which now allow the
+three brand images and the new tags.
+
+## D-844. `--version` names the commit (2027-01-01)
+
+`lazare --version` printed only the version, so a binary could be matched to
+its source only through a scan report. It now prints `lazare 0.1.0 (<commit>)`,
+the commit the build script records for the reports; a build that does not
+know it prints the version alone. `install.sh` matches the version anywhere in
+the line, so it is not affected.
+
+Tests: `cli_contract::d844_*`.

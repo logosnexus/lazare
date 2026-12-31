@@ -23,7 +23,7 @@ Confirm the version:
 
 ```bash
 lazare --version
-# lazare 0.1.0
+# lazare 0.1.0 (<commit>)
 ```
 
 ## Step 1: Record and verify the source
